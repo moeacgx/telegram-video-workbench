@@ -1,0 +1,541 @@
+"""操作员确认已保存的作品版本、查看逐步状态和授权最终公开。"""
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from . import store
+from . import r2_resolver
+from psycopg.types.json import Jsonb
+from .bunny import route_collection
+from .drafts import Route, Routes
+from .publish_capability import PublishAccess, PublishTarget
+from .publish_jobs import SnapshotKey, StepKey
+from .publish_jobs.service import Kind
+from .publish_jobs.snapshot import price_blocker, resolve_images, validate_image_route_template
+from .publish_pg.repository import ImageDefaultsConflict, PostgresPublishStore, PublicationUnsettled
+from .publish_runtime import originals_for
+from .site_publish.draft import MAX_SITE_VERSION
+
+
+class ImageRevision(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    defaultsRevision: Annotated[int, Field(strict=True, ge=0, le=9007199254740991)]
+
+
+class ConfirmVersion(ImageRevision):
+    serviceRevision: Annotated[int, Field(strict=True, ge=0, le=9007199254740991)] | None = None
+
+
+class PreparationRequest(ConfirmVersion):
+    makePublic: StrictBool
+    site: str
+    retry: StrictBool = False
+
+
+class ImageDefaultsUpdate(ImageRevision):
+    cover: Route
+    shots: Route
+
+
+def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, load_originals=originals_for, preparation=None):
+    router = APIRouter(prefix='/api/publish', dependencies=[Depends(authorize)])
+
+    def site():
+        target = PublishTarget.from_settings(settings)
+        if target.site is None:
+            raise HTTPException(503, '缺少有效的站点 HTTPS 地址。')
+        return target.site
+
+    def access(repo):
+        target = PublishTarget.from_settings(settings)
+        return PublishAccess(settings.publish_enabled, target, repo.capability() if settings.publish_enabled else None,
+                             revision=settings.service_revision,r2_account=settings.r2_account)
+
+    def service(repo, *, current=None):
+        return repo.job_service(download_registration=True, require_publication_approval=True,
+                                require_verified_originals=True, require_verified_site_preflight=True,
+                                write_allowed=lambda snapshot: (current if current is not None else access(repo)).allows(snapshot)
+                                and r2_resolver.valid_job(repo.conn,snapshot,settings),
+                                site_fence_allowed=lambda snapshot: (current if current is not None else access(repo)).allows_site_fence(snapshot))
+
+    def image_view(image):
+        uploaded = image.mode == 'site'
+        return {'id': image.step_subject, 'imageId': str(image.image_id), 'position': image.position, 'mode': image.mode,
+                'bucket': image.bucket, 'objectKey': image.object_key, 'url': image.url,
+                'frameOrigin': image.origin.model_dump(mode='json') if image.origin else None,
+                'uploadField': ('coverFile' if image.role == 'cover' else 'screenshotFiles') if uploaded else None,
+                'mayBeVisibleBeforePublication': not uploaded}
+
+    def preview_result(current, images, *, defaults_revision, has_episodes, route_blockers, draft_blockers=(), frozen=False):
+        reasons = list(dict.fromkeys((*current.configuration, *current.contract, *route_blockers, *draft_blockers)))
+        groups = {mode: list(dict.fromkeys('cover' if image['id'] == 'cover' else 'gallery'
+                                          for image in images if image['mode'] == mode)) for mode in ('site', 'r2')}
+        return {'canQueue': not (frozen or reasons), 'alreadyQueued': frozen, 'blockers': reasons, 'images': images,
+                'defaultsRevision': defaults_revision, 'serviceRevision': current.revision,
+                'mediaEffects': {'privateR2Originals': has_episodes, 'bunnyUpload': has_episodes,
+                                 'publicR2Images': groups['r2'], 'siteUploadedImages': groups['site'],
+                                 'siteDraft': True, 'siteDownloads': has_episodes, 'publicRequiresApproval': True}}
+
+    def plan(repo, conn, draft, config, current):
+        images, targets, reasons = [], [], []
+        originals = {}
+        try:
+            originals = load_originals(conn, draft)
+            repo.check_original_cache(draft, originals, settings.media_cache_dir)
+        except ValueError as exc:
+            reasons.append(str(exc))
+        try:
+            origins = store.frame_origins(conn, draft)
+        except ValueError as exc:
+            reasons.append(str(exc))
+            origins = {}
+        if not draft.cover:
+            reasons.append('请先保存作品封面。')
+        if problem := price_blocker(draft.permission, draft.metadata.price if draft.metadata else None):
+            reasons.append(problem)
+        if draft.mode != 'single' and any(not episode.title.strip() for episode in draft.episodes):
+            reasons.append('请为每一集保存标题。')
+        if not draft.bunnyPersonId:
+            reasons.append('请选择本作品的 Bunny 路由网红。')
+        elif config.bunny_library != 'mock-library':
+            try:
+                route_collection(draft.bunnyPersonId, repo.bunny_collections(config.bunny_library))
+            except ValueError as exc:
+                reasons.append(str(exc))
+        for image, problem in resolve_images(draft, originals, config, origins):
+            if problem is not None:
+                images.append(problem)
+                reasons.append(problem['blocker'])
+            else:
+                targets.append(image)
+                images.append(image_view(image))
+        cover = next((image['mode'] for image in images if image['id'] == 'cover'), 'site')
+        gallery = next((image['mode'] for image in images if image['id'] != 'cover'), 'site')
+        route_blockers = current.image_blockers(tuple(targets), (cover, gallery))
+        return originals, images, route_blockers, reasons
+
+    def defaults_view(revision, routes):
+        return {'defaultsRevision': revision, **routes.model_dump(mode='json', exclude_none=True)}
+
+    def view(repo, key, *, readonly=False):
+        try:
+            with repo.atomic(key.site, key.work_id):
+                current = access(repo)
+                jobs = service(repo, current=current)
+                status = jobs.status(key)
+                can_publish = jobs.can_approve_publication(key)
+                fenceable = {part.state.step for part in status.states if part.status == 'unknown'
+                             and jobs.can_fence_site_write(key, part.state.step)}
+                snapshot = repo.get(key)
+        except KeyError:
+            raise HTTPException(404, '这个版本尚未提交发布。') from None
+        public = status.by_step(StepKey(kind='publish'))
+        draft_state = status.by_step(StepKey(kind='site_draft')).state
+        draft_evidence = draft_state.receipt.data if draft_state.receipt else {}
+        route_blockers = current.snapshot_blockers(snapshot)
+        if not r2_resolver.valid_job(repo.conn,snapshot,settings):
+            route_blockers.append('冻结的 R2 账户、桶或授权身份待核对。')
+
+        def recovery(part):
+            if current.configuration:
+                return None
+            if part.status == 'unknown' and part.action in ('reconcile', 'wait'):
+                return 'reconcile'
+            if (part.status == 'retry' and not (current.contract or route_blockers or status.superseded)
+                    and part.action in ('execute', 'wait')):
+                return 'retry'
+            if (part.status == 'failed' and (part.state.step.kind == 'bunny_ready'
+                                            or part.state.checkpoint.get('original_unavailable') is True)
+                    and not (current.contract or route_blockers or status.superseded)):
+                return 'retry'
+            return None
+
+        def progress(state):
+            values = {field: state.checkpoint[field] for field in
+                      ('offset', 'uploaded_bytes', 'size', 'encode_progress') if field in state.checkpoint}
+            if state.step.kind == 'r2_original' and state.receipt is not None:
+                size = state.receipt.data['size']
+                values.update(size=size, uploaded_bytes=size)
+            return values
+
+        def evidence(state):
+            if state.checkpoint.get('site_write_fenced') is True:
+                return {'site_write_fence': state.checkpoint['site_fence'],
+                        'site_fence_owner_key_id': state.checkpoint['site_fence_verified_owner']}
+            if state.checkpoint.get('obsolete_site_version'):
+                return {'site_work_id': state.checkpoint['obsolete_site_work_id'],
+                        'obsolete_site_version': state.checkpoint['obsolete_site_version']}
+            if state.receipt:
+                return {field: value for field, value in state.receipt.data.items()
+                        if field in ('site_work_id', 'site_episode_id', 'resource_id', 'video_id', 'size',
+                                     'duration_ms', 'ready', 'draft_version', 'revision', 'disposition')}
+            return None
+
+        return {
+            'workId': str(key.work_id), 'version': key.version, 'title': snapshot.title,'site':key.site,'readonly':readonly,
+            'defaultsRevision': snapshot.image_defaults_revision,
+            'episodes': [{'id': str(ep.episode_id), 'number': ep.number, 'title': ep.title,
+                          'assetId': ep.asset_id, 'originalCacheUrl': f'/api/assets/{ep.asset_id}/original-cache'}
+                         for ep in snapshot.episodes],
+            'images': [image_view(image) for image in (snapshot.cover, *snapshot.gallery)],
+            'superseded': status.superseded, 'published': status.published,
+            'workUrl': public.state.receipt.data['url'] if status.published else None,
+            'sourceDateUnsynced': snapshot.source_updated_on is not None and draft_evidence.get('source_updated_on_synced') is not True,
+            'configurationMissing': current.configuration,
+            'contractBlockers': current.contract,
+            'routeBlockers': route_blockers,
+            'canPublish': can_publish and not readonly,
+            'publicApproved': status.approved_at is not None,
+            'publicApprovedAt': status.approved_at,
+            'steps': [{
+                'kind': part.state.step.kind, 'subject': part.state.step.subject,
+                'status': part.state.status, 'action': part.action, 'reason': part.reason,
+                'updatedAt': part.state.updated_at,
+                'retryAt': part.state.retry_at, 'attempts': part.state.attempts,
+                'recoveryAction': None if readonly else recovery(part),
+                'canFenceSiteWrite': not readonly and part.state.step in fenceable,
+                'originalUnavailable': part.state.status == 'failed' and part.state.checkpoint.get('original_unavailable') is True,
+                'progress': progress(part.state),
+                'evidence': evidence(part.state),
+            } for part in status.states],
+        }
+
+    @router.get('/local-sites')
+    def local_sites():
+        with db() as conn:
+            return {'sites':[r['site'] for r in conn.execute('SELECT site FROM publish_jobs UNION SELECT site FROM publish_preparations ORDER BY site')]}
+
+    @router.get('/local-preparations')
+    def local_preparations(frozenSite: str):
+        with db() as conn:
+            rows = conn.execute('''SELECT d.slot,d.title,p.state,p.stage,p.version,p.error,p.make_public AS "makePublic"
+                                   FROM publish_preparations p JOIN drafts d ON (p.work_id,p.version)=(d.id,d.version)
+                                   WHERE p.site=%s AND p.state IN ('active','failed') ORDER BY p.due DESC''', (frozenSite,))
+            return {'items': rows.fetchall()}
+
+    @router.get('/local-records')
+    def local_records(frozenSite:str,after:UUID|None=None,limit:int=Query(20,ge=1,le=50),state:str|None=None):
+        if state not in (None,'','pending','failed','unknown'):
+            raise HTTPException(422,'未知发布筛选状态。')
+        with db() as conn:
+            repo=repository(conn)
+            keys=repo.list_latest_local(frozenSite,after=after,limit=limit+1,state=state)
+            items=[view(repo,key,readonly=True) for key in keys[:limit]]
+        return {'items':items,'next':str(keys[limit-1].work_id) if len(keys)>limit else None}
+
+    @router.get('/local-records/{work_id}/{version}')
+    def local_record(work_id:UUID,version:int,frozenSite:str):
+        if version<1:raise HTTPException(422,'版本必须大于零。')
+        with db() as conn:
+            return view(repository(conn),SnapshotKey(site=frozenSite,work_id=work_id,version=version),readonly=True)
+
+    @router.get('/local-versions/{work_id}')
+    def local_versions(work_id:UUID,frozenSite:str,before:int|None=None,limit:int=Query(20,ge=1,le=50)):
+        with db() as conn:
+            repo=repository(conn)
+            with repo.atomic(frozenSite,work_id):
+                rows=repo.list_versions(frozenSite,work_id,before=before,limit=limit+1)
+                latest=repo.latest(frozenSite,work_id)
+        return {'items':[{'workId':str(work_id),'version':r['version'],'title':r['title'],'confirmedAt':r['confirmed_at'],
+                          'published':r['published'],'superseded':r['version']!=latest} for r in rows[:limit]],
+                'next':rows[limit-1]['version'] if len(rows)>limit else None}
+
+    @router.get('')
+    def list_jobs(response: Response, after: UUID | None = None, limit: int = Query(20, ge=1, le=50)):
+        response.headers['Cache-Control'] = 'private, no-store'
+        target = site()
+        with db() as conn:
+            repo = repository(conn)
+            keys = repo.list_latest(target, after=after, limit=limit + 1)
+            items = [view(repo, key) for key in keys[:limit]]
+        return {'items': items, 'next': str(keys[limit - 1].work_id) if len(keys) > limit else None}
+
+    @router.get('/capability')
+    def capability(response: Response):
+        response.headers['Cache-Control'] = 'private, no-store'
+        with db() as conn:
+            current = access(repository(conn))
+        ready = not (current.configuration or current.contract)
+        return {'site': current.target.site, 'enabled':current.enabled, 'serviceRevision': current.revision, 'ready': ready, 'configurationMissing': current.configuration,
+                'contractBlockers': current.contract, 'confirmedUrlRoutes': current.confirmed_url_routes}
+
+    @router.get('/image-defaults')
+    def read_image_defaults(response: Response):
+        response.headers['Cache-Control'] = 'private, no-store'
+        with db() as conn:
+            return defaults_view(*repository(conn).image_defaults())
+
+    @router.put('/image-defaults')
+    def save_image_defaults(body: ImageDefaultsUpdate, response: Response):
+        response.headers['Cache-Control'] = 'private, no-store'
+        try:
+            for route in (body.cover, body.shots):
+                validate_image_route_template(route)
+            routes = Routes(cover=body.cover, shots=body.shots)
+            with db() as conn, conn.transaction():
+                from .r2_store import lock, save_routes, catalog
+                from .r2_settings import Media, preview
+                service = lock(conn)
+                view = catalog(conn,service['revision'])
+                if view['media']:
+                    for role in ('cover','shots'):
+                        route = getattr(body,role)
+                        old = view['media'][role]
+                        if route.mode != old['mode'] or (route.targetId and str(route.targetId)!=old.get('targetId')):
+                            raise HTTPException(409,'请在媒体去向修改存储位置。')
+                        if old.get('targetId'):
+                            setattr(body,role,route.model_copy(update={'targetId':UUID(old['targetId'])}))
+                    media = Media(**body.model_dump(),serviceRevision=service['revision'],videoTargetId=view['media']['videoTargetId'])
+                    preview(view,media)
+                    save_routes(conn,media)
+                    return defaults_view(*repository(conn).image_defaults())
+                return defaults_view(*repository(conn).save_image_defaults(body.defaultsRevision, routes))
+        except ImageDefaultsConflict:
+            raise HTTPException(409, '共享图片默认值已变更，请读取最新配置后再保存。') from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @router.get('/{work_id}')
+    def latest(work_id: UUID, response: Response):
+        response.headers['Cache-Control'] = 'private, no-store'
+        target = site()
+        with db() as conn:
+            repo = repository(conn)
+            with repo.atomic(target, work_id):
+                version = repo.latest(target, work_id)
+                if version is None:
+                    raise HTTPException(404, '这个作品尚未提交发布。')
+                return view(repo, SnapshotKey(site=target, work_id=work_id, version=version))
+
+    @router.get('/{work_id}/versions')
+    def versions(work_id: UUID, response: Response, before: int | None = Query(None, ge=1, le=2147483647),
+                 limit: int = Query(20, ge=1, le=50)):
+        response.headers['Cache-Control'] = 'private, no-store'
+        origin = site()
+        with db() as conn:
+            repo = repository(conn)
+            with repo.atomic(origin, work_id):
+                rows = repo.list_versions(origin, work_id, before=before, limit=limit + 1)
+                newest = repo.latest(origin, work_id)
+        return {'items': [{'workId': str(work_id), 'version': row['version'], 'title': row['title'],
+                           'confirmedAt': row['confirmed_at'], 'published': row['published'],
+                           'superseded': row['version'] != newest} for row in rows[:limit]],
+                'next': rows[limit - 1]['version'] if len(rows) > limit else None}
+
+    @router.get('/{work_id}/{version}')
+    def get_version(work_id: UUID, response: Response, version: int = Path(ge=1)):
+        response.headers['Cache-Control'] = 'private, no-store'
+        key = SnapshotKey(site=site(), work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            return view(repo, key)
+
+    @router.post('/{work_id}/{version}/preflight')
+    def read_preflight(work_id: UUID, response: Response, version: int = Path(ge=1, le=MAX_SITE_VERSION),
+                       makePublic: bool = False):
+        response.headers['Cache-Control'] = 'private, no-store'
+        key = SnapshotKey(site=site(), work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            try:
+                with repo.atomic(key.site, key.work_id):
+                    current = access(repo)
+                    snapshot = repo.get(key)
+                    if snapshot is not None:
+                        blockers = current.snapshot_blockers(snapshot)
+                        if not r2_resolver.valid_job(conn,snapshot,settings):
+                            blockers.append('冻结的 R2 身份待核对。')
+                        return preview_result(current, [image_view(image) for image in (snapshot.cover, *snapshot.gallery)],
+                                              defaults_revision=snapshot.image_defaults_revision,
+                                              has_episodes=bool(snapshot.episodes), frozen=True,
+                                              route_blockers=blockers)
+                    draft = repo.saved_draft(key)
+                    repo.lock_service_revision()
+                    revision, defaults = repo.image_defaults(lock=True)
+                    intent = conn.execute('SELECT * FROM publish_preparations WHERE work_id=%s AND version=%s',
+                                          (work_id,version)).fetchone()
+                    try:
+                        config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
+                        r2_resolver.require_delivery_mode(config,intent['make_public'] if intent else makePublic)
+                    except ValueError as exc:
+                        return preview_result(current,[],has_episodes=bool(draft.episodes),defaults_revision=revision,
+                                              route_blockers=[str(exc)])
+                    _, images, route_blockers, reasons = plan(repo, conn, draft, config, current)
+                    return preview_result(current, images, has_episodes=bool(draft.episodes),
+                                          defaults_revision=revision, route_blockers=route_blockers, draft_blockers=reasons)
+            except store.Conflict:
+                raise HTTPException(409, '草稿版本已变化，请重新加载。') from None
+
+    @router.get('/{work_id}/{version}/prepare')
+    def preparation_status(work_id: UUID, version: int):
+        with db() as conn:
+            row = conn.execute('''SELECT state,stage,error,make_public AS "makePublic",site,version
+                                  FROM publish_preparations WHERE work_id=%s AND version=%s''', (work_id, version)).fetchone()
+            if row:
+                return row
+            legacy = conn.execute('''SELECT j.site,j.version,'submitted' AS state,'已交给发布队列' AS stage,
+                                     a.work_id IS NOT NULL AS "makePublic" FROM publish_jobs j
+                                     LEFT JOIN publish_approvals a USING(site,work_id,version)
+                                     WHERE j.work_id=%s AND j.version=%s AND j.site=%s''',
+                                  (work_id, version, PublishTarget.from_settings(settings).site)).fetchone()
+            return legacy or {'state': 'idle', 'version': version}
+
+    @router.post('/{work_id}/{version}/prepare', status_code=202)
+    def enqueue_preparation(work_id: UUID, body: PreparationRequest, version: int = Path(ge=1, le=MAX_SITE_VERSION)):
+        if preparation is None or body.site != site():
+            raise HTTPException(409, '发布目标不可用或已变更，请重新核对。')
+        key = SnapshotKey(site=body.site, work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            with repo.atomic(key.site, work_id):
+                prior = conn.execute('SELECT * FROM publish_preparations WHERE work_id=%s AND version=%s FOR UPDATE',
+                                     (work_id, version)).fetchone()
+                if prior:
+                    if prior['site'] != key.site or prior['make_public'] != body.makePublic:
+                        raise HTTPException(409, '本版已按其他方式提交，请核对任务。')
+                    if prior['state'] != 'failed' or not body.retry:
+                        return {'state': prior['state'], 'version': version}
+                if repo.get(key) is not None:
+                    raise HTTPException(409, '此版本已进入发布队列，请查看发布任务。')
+                try:
+                    draft = repo.saved_draft(key)
+                except store.Conflict:
+                    raise HTTPException(409, '草稿版本已变化，请重新加载。') from None
+                current = access(repo)
+                if current.configuration or current.contract:
+                    raise HTTPException(503, ' '.join((*current.configuration, *current.contract)))
+                service_revision = repo.lock_service_revision()
+                revision, defaults = repo.image_defaults(lock=True)
+                if (body.serviceRevision != current.revision or service_revision != current.revision
+                        or body.defaultsRevision != revision or (prior and prior['service_revision'] != current.revision)):
+                    raise HTTPException(409, '发布配置已变更，请核对后保存新版本。')
+                if not draft.frames or not draft.cover or (draft.mode != 'single' and any(not ep.title.strip() for ep in draft.episodes)):
+                    raise HTTPException(422, '请填写合集分集标题、添加截图或手传图片并选择封面。')
+                if not draft.bunnyPersonId:
+                    raise HTTPException(422, '请选择本作品的 Bunny 路由网红。')
+                if problem := price_blocker(draft.permission, draft.metadata.price if draft.metadata else None):
+                    raise HTTPException(422, problem)
+                try:
+                    config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,prior)
+                    r2_resolver.require_delivery_mode(config,body.makePublic)
+                except ValueError as exc:
+                    raise HTTPException(409,str(exc)) from None
+                conn.execute('''INSERT INTO publish_preparations(work_id,version,site,make_public,defaults_revision,service_revision,storage_plan)
+                                VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (work_id,version) DO UPDATE SET
+                                state='active',stage='等待重试',error=NULL,waiting_for=NULL,waiting_since=NULL,due=now()
+                                WHERE publish_preparations.state='failed' ''',
+                             (work_id, version, key.site, body.makePublic, revision, current.revision,Jsonb(config.model_dump(mode='json'))))
+        return {'state': 'active', 'version': version}
+
+    def freeze_version(work_id, body, version, prepared=None):
+        key = SnapshotKey(site=site(), work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            with repo.atomic(key.site, key.work_id):
+                intent = conn.execute('SELECT * FROM publish_preparations WHERE work_id=%s AND version=%s FOR UPDATE',
+                                      (work_id, version)).fetchone()
+                if prepared is not None and (not intent or intent['state'] != 'active' or intent['site'] != key.site):
+                    raise HTTPException(409, '后台处理任务或发布目标已变更。')
+                if repo.get(key) is None:
+                    if intent and prepared is None:
+                        raise HTTPException(409, '本版已提交后台处理，请在原任务中继续。')
+                    current = access(repo)
+                    if current.configuration or current.contract:
+                        raise HTTPException(503, ' '.join((*current.configuration, *current.contract)))
+                    if (body is None or body.serviceRevision != current.revision
+                            or repo.lock_service_revision() != current.revision):
+                        raise HTTPException(409, '服务配置已变化或缺少修订，请重新预检并核对发布目标。')
+                    try:
+                        draft = repo.saved_draft(key)
+                        revision, defaults = repo.image_defaults(lock=True)
+                        if intent is None and body.defaultsRevision != revision:
+                            raise HTTPException(409, '请重新预检共享图片默认值，核对图片去向后再确认。')
+                        config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
+                        r2_resolver.require_delivery_mode(config,bool(intent and intent['make_public']))
+                        if any(not frame.image or (prepared is not None and frame.source != 'upload' and not frame.originId) for frame in draft.frames):
+                            raise ValueError('仍有待截帧时间点，请提交后台处理。')
+                        originals, _, blockers, reasons = plan(repo, conn, draft, config, current)
+                        if blockers:
+                            raise HTTPException(503, ' '.join(blockers))
+                        if reasons:
+                            raise ValueError(' '.join(dict.fromkeys(reasons)))
+                        repo.confirm_saved(key.site, work_id, version, originals, config,
+                                           reload_originals=lambda saved: load_originals(conn, saved),
+                                           media_cache_dir=settings.media_cache_dir,
+                                            write_allowed=lambda snapshot: access(repo).allows(snapshot)
+                                            and r2_resolver.valid_job(conn,snapshot,settings))
+                    except (store.Conflict, PublicationUnsettled):
+                        raise HTTPException(409, '草稿版本已变化，或上一版公开仍待对账。') from None
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from None
+                    if prepared is not None:
+                        # The operator chose this exact version and destination at submission.
+                        # JobService still gates the final write on all readiness receipts.
+                        if intent['make_public']:
+                            conn.execute('INSERT INTO publish_approvals(site,work_id,version) VALUES (%s,%s,%s)',
+                                         (key.site, work_id, version))
+                        conn.execute("UPDATE publish_preparations SET state='submitted',stage='已交给发布队列' WHERE work_id=%s AND version=%s",
+                                     (work_id, version))
+                        return
+                elif prepared is not None:
+                    raise HTTPException(409, '本版已有发布任务，请核对任务状态。')
+                return view(repo, key)
+
+    if preparation is not None:
+        def finish(row):
+            freeze_version(row['work_id'], ConfirmVersion(defaultsRevision=row['defaults_revision'],
+                           serviceRevision=row['service_revision']), row['version'], prepared=row)
+        preparation.finish = finish
+
+    @router.post('/{work_id}/{version}/confirm', status_code=202)
+    def confirm(work_id: UUID, body: ConfirmVersion | None = None, version: int = Path(ge=1, le=MAX_SITE_VERSION)):
+        return freeze_version(work_id, body, version)
+
+    @router.post('/{work_id}/{version}/public', status_code=202)
+    def authorize_publication(work_id: UUID, version: int = Path(ge=1)):
+        key = SnapshotKey(site=site(), work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            jobs = service(repo)
+            try:
+                with repo.atomic(key.site, key.work_id):
+                    current = access(repo)
+                    if current.configuration or current.contract:
+                        raise HTTPException(409, ' '.join((*current.configuration, *current.contract)))
+                    snapshot = repo.get(key)
+                    if snapshot is None:
+                        raise KeyError(key)
+                    blockers = current.snapshot_blockers(snapshot)
+                    if blockers:
+                        raise HTTPException(409, ' '.join(blockers))
+                    repo.approve_publication(key, jobs)
+            except KeyError:
+                raise HTTPException(404, '这个版本尚未提交发布。') from None
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+            return view(repo, key)
+
+    @router.post('/{work_id}/{version}/recover', status_code=202)
+    def recover(work_id: UUID, kind: Kind, subject: str = Query('', max_length=128), version: int = Path(ge=1),
+                fenceSiteWrite: bool = Query(False)):
+        key = SnapshotKey(site=site(), work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            current = access(repo)
+            if current.configuration:
+                raise HTTPException(503, ' '.join(current.configuration))
+            jobs = service(repo)
+            try:
+                jobs.request_recovery(key, StepKey(kind=kind, subject=subject), reconcile_only=bool(current.contract),
+                                      fence_site_write=fenceSiteWrite)
+            except KeyError:
+                raise HTTPException(404, '未找到这个发布步骤。') from None
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+            return view(repo, key)
+
+    return router

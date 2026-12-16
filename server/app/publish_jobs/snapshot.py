@@ -1,0 +1,335 @@
+"""Capture a confirmed draft and resolve routes without touching external storage."""
+from __future__ import annotations
+
+import re
+from datetime import date
+from decimal import Decimal
+from hashlib import sha256
+from typing import Annotated, Literal, Mapping
+from urllib.parse import quote
+from uuid import UUID, uuid5
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from ..drafts import Draft, DraftSiteMetadata, Frame, FrameOrigin, Route, attachment_id
+from ..bunny import route_collection
+from ..site_metadata import SiteMetadata
+
+NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+PositiveInt = Annotated[int, Field(strict=True, gt=0)]
+Checksum = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{64}$')]
+_PERMISSIONS = {'公开': 'FREE', '会员': 'VIP', '付费': 'PAY'}
+_DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+_UNSAFE_SEGMENT = re.compile(r'[\\%?#\x00-\x1f\x7f{}]')
+
+
+class FrozenModel(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+
+class SnapshotKey(FrozenModel):
+    site: NonEmpty
+    work_id: UUID
+    version: PositiveInt  # server-side integer draft version, not the UI revision string
+
+
+class Original(FrozenModel):
+    """Immutable locator/version from the intake adapter, even if bytes are not cached yet."""
+
+    ref: NonEmpty
+    version: NonEmpty
+    size: PositiveInt | None = None
+    checksum: Checksum | None = None
+
+    def pinned_by(self, origin: FrameOrigin) -> Original:
+        if (self.version != origin.original_version or self.checksum not in (None, origin.original_sha256)
+                or self.size not in (None, origin.original_size)):
+            raise ValueError('截帧对应的原片版本已变化，请重新截取。')
+        return Original(ref=self.ref, version=self.version, size=origin.original_size, checksum=origin.original_sha256)
+
+
+class Storage(FrozenModel):
+    account: str = Field(pattern='^[a-f0-9]{32}$')
+    target_id: UUID
+    bucket_id: UUID
+    bucket: NonEmpty
+    endpoint: NonEmpty
+    domain: str | None = None
+    access: Literal['gateway','public','private']
+    purpose: Literal['original_write','image_write']
+    ref: UUID
+    generation: PositiveInt
+    reader_ref: UUID | None = None
+    reader_generation: PositiveInt | None = None
+    grant_id: UUID | None = None
+
+
+class Settings(FrozenModel):
+    route_set_id: UUID | None = None
+    storage: Storage | None = None
+    image_targets: dict[str, Storage] = Field(default_factory=dict)
+    publication_id: str | None = None
+    download_bucket: NonEmpty | None
+    bunny_library: NonEmpty
+    bunny_collections: dict[str, NonEmpty] = Field(default_factory=dict)
+    work_root_template: str = 'works/{workId}'
+    image_bucket: NonEmpty | None = None
+    image_domain: str | None = None
+    cover: Route = Field(default_factory=lambda: Route(mode='site', path=''))
+    shots: Route = Field(default_factory=lambda: Route(mode='site', path=''))
+    image_defaults_revision: int | None = None
+
+
+class FrozenEpisode(FrozenModel):
+    episode_id: UUID
+    asset_id: str
+    title: str
+    number: PositiveInt
+    original: Original
+    object_key: str
+    media_revision: Checksum | None = None
+
+
+class FrozenImage(FrozenModel):
+    storage: Storage | None = None
+    role: Literal['cover', 'shot']
+    position: int | None = None
+    name: str | None = None
+    image_id: UUID
+    attachment_id: UUID
+    extension: Literal['jpg', 'png', 'webp']
+    frame_id: UUID | None = None
+    episode_id: UUID | None = None
+    asset_id: str | None = None
+    ms: int | None = None
+    origin: FrameOrigin | None = None
+    mode: Literal['site', 'r2']
+    directory: Literal['work', 'custom'] | None = None
+    path_template: str
+    bucket: str | None = None
+    domain: str | None = None
+    object_key: str | None = None
+    url: str | None = None
+
+    @property
+    def step_subject(self) -> str:
+        return 'cover' if self.role == 'cover' else str(self.image_id)
+
+
+class FrozenSnapshot(FrozenModel):
+    storage: Storage | None = None
+    route_set_id: UUID | None = None
+    key: SnapshotKey
+    title: str
+    note: str
+    permission: Literal['FREE', 'VIP', 'PAY']
+    source_updated_on: date | None
+    price: Decimal | None = None
+    metadata_json: str  # immutable canonical JSON for the validated site metadata
+    work_root: str
+    download_bucket: str
+    bunny_library: str
+    bunny_collection_id: str | None = None  # old persisted jobs may have no route
+    episodes: tuple[FrozenEpisode, ...]
+    cover: FrozenImage
+    gallery: tuple[FrozenImage, ...]
+    image_defaults_revision: int | None = None
+
+    @property
+    def source_key(self) -> str:
+        return f'workbench:{self.key.work_id}'
+
+    @property
+    def metadata(self) -> dict:
+        return SiteMetadata.model_validate_json(self.metadata_json).model_dump(exclude_none=True, mode='json')
+
+    @property
+    def site_metadata(self) -> dict:
+        fields = self.metadata
+        auxiliary = fields.pop('auxiliary', None)
+        fields = {key: [str(item) for item in ids] for key, ids in fields.items()}
+        if auxiliary is not None:
+            fields['auxiliary'] = {key: [str(item) for item in ids] for key, ids in auxiliary.items()}
+        if self.price is not None:
+            fields['price'] = float(self.price)
+        return fields
+
+    @property
+    def image_routes(self) -> tuple[Literal['site', 'r2'], Literal['site', 'r2']]:
+        return self.cover.mode, self.gallery[0].mode if self.gallery else 'site'
+
+
+def _path(template: str, work_id: UUID, episode_id: UUID | None = None) -> str:
+    resolved = template.replace('{workId}', str(work_id))
+    if episode_id is not None:
+        resolved = resolved.replace('{episodeId}', str(episode_id))
+    if any(not part.strip() or part.strip() in {'.', '..'} or _UNSAFE_SEGMENT.search(part)
+           for part in resolved.split('/')):
+        raise ValueError('R2 path has an empty, unsafe or unresolved segment')
+    return resolved
+
+
+def validate_image_route_template(route: Route) -> None:
+    if '\x00' in route.path or any(0xD800 <= ord(char) <= 0xDFFF for char in route.path):
+        raise ValueError('图片路径包含无效字符。')
+    if route.mode == 'r2' and route.directory != 'work':
+        example = UUID(int=0)
+        try:
+            _path(route.path, example, example)
+        except ValueError:
+            raise ValueError('R2 路径须为相对目录，路径段不可为空，仅支持 {workId} 和 {episodeId} 变量。') from None
+
+
+def image_domain(value: str | None) -> str:
+    if not value or value != value.strip():
+        raise ValueError('R2 图片需要公开的 HTTPS 展示域名。')
+    if value.startswith('https://'):
+        value = value.removeprefix('https://')
+    try:
+        domain = value.encode('idna').decode('ascii').lower()
+    except UnicodeError as exc:
+        raise ValueError('R2 图片展示域名无效。') from exc
+    labels = domain.split('.')
+    if (len(domain) > 253 or len(labels) < 2 or labels[-1].isdigit()
+            or any(not _DNS_LABEL.fullmatch(label) for label in labels)):
+        raise ValueError('R2 图片展示域名须为纯主机名，可带 https://。')
+    return domain
+
+
+def r2_bucket(value: str | None) -> str | None:
+    return value if value and 3 <= len(value) <= 63 and _DNS_LABEL.fullmatch(value) else None
+
+
+def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, route: Route, work_id: UUID,
+           root: str, settings: Settings, frame: Frame | None = None, position: int | None = None,
+           name: str | None = None, original: Original | None = None,
+           origin: FrameOrigin | None = None) -> FrozenImage:
+    att_id = attachment_id(attachment)
+    extension = attachment.rsplit('.', 1)[1]
+    episode_id = frame.episode if frame else None
+    info = dict(role=role, image_id=image_id, attachment_id=att_id, extension=extension, position=position, name=name,
+                frame_id=frame.id if frame else None, episode_id=episode_id, asset_id=frame.asset if frame else None,
+                ms=frame.ms if frame else None, origin=origin, mode=route.mode, path_template=route.path)
+    if route.mode == 'site':
+        return FrozenImage(**info)
+
+    target = settings.image_targets.get(role)
+    if settings.storage and not target:
+        raise ValueError('缺少冻结图片目标。')
+    if target:
+        if target.purpose != 'image_write' or target.access == 'private' or (target.access != 'gateway' and
+                (target.account,target.bucket) == (settings.storage.account,settings.download_bucket)):
+            raise ValueError('图片目标访问方式不匹配。')
+    elif not r2_bucket(settings.image_bucket) or settings.image_bucket == settings.download_bucket:
+        raise ValueError('公开图片需要有效且独立于私有原片的 R2 桶。')
+    domain = image_domain(target.domain if target else settings.image_domain)
+    directory = route.directory or 'custom'
+    if directory == 'work':
+        prefix = f'{root}/cover' if role == 'cover' else f'{root}/episodes/{episode_id}/screenshots'
+    else:
+        prefix = _path(route.path, work_id, episode_id)
+    # Attachment UUID identifies the image revision; include source revision/time for derived images.
+    # The draft version and display positions are intentionally not part of the object name.
+    image_version = str(att_id)
+    if frame and frame.source != 'upload':
+        if original is None:
+            raise ValueError('图片来源素材缺少已登记的版本。')
+        version = origin.original_sha256 if origin else original.version
+        image_version = sha256(f'{att_id}:{frame.asset}:{version}:{frame.ms}'.encode()).hexdigest()
+    key = f'{prefix}/{role}-{image_id}-{image_version}.{extension}'
+    url = f'https://{domain}/' + '/'.join(quote(part, safe='') for part in key.split('/'))
+    if target and target.access == 'gateway':
+        if not target.reader_ref or not settings.publication_id:
+            raise ValueError('图片代理尚未核验。')
+        key = f'images/{work_id}/{key}'
+        gid = uuid5(target.reader_ref, f'{settings.publication_id}/{target.target_id}/{key}')
+        target = target.model_copy(update={'grant_id':gid})
+        url = f'https://{domain}/images/{gid.hex}'
+    if len(key.encode()) > 1024 or len(url)>2048:
+        raise ValueError('R2 对象路径或地址过长。')
+    return FrozenImage(**info, directory=directory, bucket=target.bucket if target else settings.image_bucket,
+                       storage=target, domain=domain, object_key=key, url=url)
+
+
+def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Settings,
+                   origins: Mapping[UUID, FrameOrigin] | None = None):
+    """预检与冻结共用目标解析，逐图保留路由错误。"""
+    root = _path(settings.work_root_template, draft.id)
+    cover_route = draft.routes.cover if draft.routes and draft.routes.cover else settings.cover
+    shot_route = draft.routes.shots if draft.routes and draft.routes.shots else settings.shots
+    entries = []
+    if draft.cover:
+        cover_frame = next((f for f in draft.frames if f.id == draft.cover.frameId), None)
+        cover_id = draft.cover.id or (cover_frame.id if cover_frame else attachment_id(draft.cover.image))
+        entries.append(('cover', cover_id, draft.cover.image, cover_route, cover_frame, None, draft.cover.name))
+    entries.extend(('shot', f.id, f.image, shot_route, f, position, f.name) for position, f in enumerate(draft.frames, 1))
+    known = dict(originals)
+    for role, image_id, attachment, route, frame, position, name in entries:
+        try:
+            origin = (origins or {}).get(frame.originId) if frame and frame.originId else None
+            original = known.get(frame.asset) if frame else None
+            if frame and frame.originId is not None:
+                if origin is None or origin.id != frame.originId or not origin.matches(frame):
+                    raise ValueError('找不到与图片一致的服务端截帧记录。')
+                if original is None:
+                    raise ValueError('截图来源素材缺少已登记的版本。')
+                known[frame.asset] = original.pinned_by(origin)
+            yield _image(role=role, image_id=image_id, attachment=attachment, route=route, work_id=draft.id,
+                         root=root, settings=settings, frame=frame, position=position, name=name,
+                         original=original, origin=origin), None
+        except ValueError as exc:
+            yield None, {'id': 'cover' if role == 'cover' else str(image_id), 'imageId': str(image_id),
+                         'position': position, 'mode': route.mode, 'blocker': str(exc)}
+
+
+def price_blocker(permission: str, price: Decimal | None) -> str | None:
+    if permission in ('付费', 'PAY') and price is None:
+        return '付费作品需要先在草稿站点元数据中保存有效价格。'
+    return None
+
+
+def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], settings: Settings,
+           metadata: Mapping | None, *, origins: Mapping[UUID, FrameOrigin] | None = None) -> FrozenSnapshot:
+    # Draft editing models are mutable; revalidate at the confirmation boundary.
+    draft = Draft.model_validate(draft.doc())
+    collection = route_collection(draft.bunnyPersonId, settings.bunny_collections) if draft.bunnyPersonId is not None else None
+    site_metadata = draft.metadata if draft.metadata is not None else DraftSiteMetadata.model_validate(metadata or {})
+    if problem := price_blocker(draft.permission, site_metadata.price):
+        raise ValueError(problem)
+    if not draft.cover:
+        raise ValueError('choose a cover before confirming publication')
+    if not settings.download_bucket:
+        raise ValueError('请先配置 R2 私有原片桶。')
+    if any(e.asset not in originals for e in draft.episodes):
+        raise ValueError('each episode needs a pinned original locator and version')
+    images = []
+    pinned = dict(originals)
+    for image, problem in resolve_images(draft, originals, settings, origins):
+        if problem is not None:
+            raise ValueError(problem['blocker'])
+        images.append(image)
+        if origin := image.origin:
+            asset_id = str(origin.asset_id)
+            pinned[asset_id] = pinned[asset_id].pinned_by(origin)
+    root = _path(settings.work_root_template, key.work_id)
+    episodes = []
+    for number, e in enumerate(draft.episodes, 1):
+        original = pinned[e.asset]
+        media_revision = original.checksum
+        identity = f'{e.asset}:{original.version}'
+        if media_revision is not None:
+            identity = f'{identity}:{media_revision}'
+        fingerprint = sha256(identity.encode()).hexdigest()
+        episodes.append(FrozenEpisode(episode_id=e.id, asset_id=e.asset, title=e.title if e.title.strip() or draft.mode != 'single' else draft.title, number=number, original=original,
+                                      object_key=f'{root}/episodes/{e.id}/original-{fingerprint}',
+                                      media_revision=media_revision))
+    cover, *gallery = images
+    return FrozenSnapshot(key=key, storage=settings.storage, route_set_id=settings.route_set_id,
+                          title=draft.title, note=draft.note, permission=_PERMISSIONS[draft.permission],
+                          source_updated_on=date.fromisoformat(draft.date) if draft.date else None,
+                          price=site_metadata.price,
+                          metadata_json=site_metadata.model_dump_json(exclude_none=True, exclude={'price'}),
+                          work_root=root, download_bucket=settings.download_bucket, bunny_library=settings.bunny_library,
+                          bunny_collection_id=collection,
+                          episodes=tuple(episodes), cover=cover, gallery=gallery,
+                          image_defaults_revision=settings.image_defaults_revision)

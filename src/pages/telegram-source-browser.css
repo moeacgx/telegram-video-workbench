@@ -1,0 +1,22 @@
+.telegram-binding-link.button{min-height:44px;height:auto;padding:4px 0;white-space:normal;text-align:left;justify-content:flex-start;color:var(--ink)}
+.telegram-binding-link.button:hover{text-decoration:underline}
+.telegram-bindings-dialog.dialog{width:min(560px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto}
+.telegram-bindings-dialog input{width:100%;min-width:0}
+.telegram-bindings-scroll{max-height:45dvh;overflow:auto;overscroll-behavior:contain}
+.telegram-bindings-scroll table{width:100%;border-collapse:collapse;text-align:left}
+.telegram-bindings-scroll th,.telegram-bindings-scroll td{padding:12px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;vertical-align:top}
+.telegram-bindings-scroll th{position:sticky;top:0;background:var(--surface-2)}
+.telegram-bindings-scroll small{display:block;color:var(--ink-2);margin-top:4px}
+.telegram-bindings-footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.source-page .source-account-heading{flex-wrap:wrap}
+.source-account-switch{display:grid;gap:5px;min-width:0;max-width:100%;font-size:13px}
+.source-account-switch select{width:100%;max-width:360px;min-height:44px}
+.source-bound-filter{display:flex!important;align-items:center;gap:8px;min-height:44px}
+.source-bound-filter input{width:16px;height:16px;margin:0}
+.source-directory-status{padding:0 20px 16px;color:var(--ink-2);overflow-wrap:anywhere}
+.source-binding-actions{display:grid;gap:8px;min-width:0}
+.source-binding-actions small{display:block;overflow-wrap:anywhere;color:var(--ink-2)}
+.source-page .source-row strong{overflow-wrap:anywhere}
+.telegram-bindings-dialog .button,.source-page .source-account-heading .button{min-height:44px;height:auto}
+.telegram-bindings-dialog :focus-visible,.source-page .source-account-switch :focus-visible,.telegram-binding-link:focus-visible{outline:2px solid var(--ink-2);outline-offset:3px}
+@media(max-width:620px){.source-account-switch{width:100%}.source-account-switch select{max-width:none}.telegram-bindings-dialog.dialog{padding:18px}.telegram-bindings-scroll th,.telegram-bindings-scroll td{padding:10px 5px}.telegram-bindings-footer .button{flex:1}.source-binding-actions .actions{flex-wrap:wrap}.source-page .source-account-heading h2{margin:0}}

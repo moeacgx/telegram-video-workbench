@@ -1,0 +1,17 @@
+**/.env*
+**/*.session*
+**/*.pem
+**/*.key
+**/key
+**/*.sealed
+**/grants.json
+**/publication-evidence
+**/backups
+**/__pycache__
+**/.pytest_cache
+**/.venv
+node_modules
+dist
+.tmp
+.git
+**/data

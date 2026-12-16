@@ -1,0 +1,82 @@
+# Optional overlay for docker-compose.test.yml. No profile enables publishing automatically.
+x-r2-service: &service
+  image: ${TVW_API_IMAGE:-tvw-test-api:local}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 192m
+  memswap_limit: 192m
+  tmpfs: ['/tmp:rw,noexec,nosuid,nodev,mode=1777']
+  restart: on-failure:3
+
+services:
+  api:
+    environment:
+      WVB_R2_GRANTS_FILE: /etc/wvb/r2/grants.json
+      WVB_R2_PUBLIC_KEYS: /etc/wvb/r2/public
+      WVB_R2_CREDENTIAL_INPUT: ${WVB_R2_CREDENTIAL_INPUT:-0}
+      WVB_R2_ADMIN_ORIGIN: ${WVB_R2_ADMIN_ORIGIN:-}
+      WVB_R2_EDGE_MARKER: ${WVB_R2_EDGE_MARKER:-}
+      WVB_R2_CREATE_ENABLED: ${WVB_R2_CREATE_ENABLED:-0}
+    volumes:
+      - ${WVB_R2_CONFIG_DIR:?Set WVB_R2_CONFIG_DIR}/evidence:/etc/wvb/r2:ro
+  publish:
+    environment:
+      WVB_R2_ROLE: publisher
+      WVB_R2_GRANTS_FILE: /etc/wvb/r2/grants.json
+      WVB_R2_VAULT: /etc/wvb/role
+      WVB_R2_PRIVATE_KEY: /etc/wvb/role/private.pem
+    volumes:
+      - ${WVB_R2_CONFIG_DIR}/evidence:/etc/wvb/r2:ro
+      - ${WVB_R2_CONFIG_DIR}/publisher:/etc/wvb/role:ro
+  r2-creator:
+    <<: *service
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    profiles: [r2-create]
+    command: [python, -m, app.r2_operations]
+    networks: [backend]
+    environment:
+      WVB_DATABASE_URL: ${WVB_R2_CREATOR_DATABASE_URL:-}
+      WVB_R2_ROLE: creator
+      WVB_R2_GRANTS_FILE: /etc/wvb/r2/grants.json
+      WVB_R2_CREATE_ENABLED: ${WVB_R2_CREATE_ENABLED:-0}
+      WVB_R2_VAULT: /etc/wvb/role
+      WVB_R2_PRIVATE_KEY: /etc/wvb/role/private.pem
+    volumes:
+      - ${WVB_R2_CONFIG_DIR}/evidence:/etc/wvb/r2:ro
+      - ${WVB_R2_CONFIG_DIR}/creator:/etc/wvb/role:ro
+  image-reader:
+    <<: *service
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    profiles: [r2-images]
+    command: [python, -m, app.image_reader]
+    networks: [backend]
+    environment:
+      WVB_DATABASE_URL: ${WVB_IMAGE_READER_DATABASE_URL:-}
+      WVB_R2_ROLE: reader
+      WVB_R2_GRANTS_FILE: /etc/wvb/r2/grants.json
+      WVB_R2_VAULT: /etc/wvb/role
+      WVB_R2_PRIVATE_KEY: /etc/wvb/role/private.pem
+      WVB_IMAGE_HOSTS: ${WVB_IMAGE_HOSTS:-}
+    volumes:
+      - ${WVB_R2_CONFIG_DIR}/evidence:/etc/wvb/r2:ro
+      - ${WVB_R2_CONFIG_DIR}/reader:/etc/wvb/role:ro
+      - ${WVB_R2_CONFIG_DIR}/socket:/run/wvb-images
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.socket(socket.AF_UNIX).connect('/run/wvb-images/reader.sock')"]
+      interval: 10s
+      timeout: 3s
+  image-gateway:
+    <<: *service
+    profiles: [r2-images]
+    command: [python, -m, app.image_gateway]
+    networks: [edge]
+    depends_on:
+      image-reader: {condition: service_healthy}
+    environment:
+      WVB_IMAGE_HOSTS: ${WVB_IMAGE_HOSTS:-}
+    volumes:
+      - ${WVB_R2_CONFIG_DIR}/socket:/run/wvb-images:ro
+    ports: ['127.0.0.1:${WVB_IMAGE_PORT:-18081}:8080']

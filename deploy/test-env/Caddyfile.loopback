@@ -1,0 +1,11 @@
+{
+	auto_https disable_redirects
+	admin off
+}
+
+https://localhost:8443 {
+	tls internal
+	@internal path /internal /internal/*
+	respond @internal 404
+	reverse_proxy web:8080
+}

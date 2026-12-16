@@ -1,0 +1,18 @@
+# Import only for the verified image domain. Never point this host at the bucket.
+{$WVB_IMAGE_DOMAIN} {
+    @image {
+        method GET HEAD
+        expression `{http.request.orig_uri}.matches('^/images/[0-9a-f]{32}$')`
+    }
+    handle @image {
+        reverse_proxy 127.0.0.1:{$WVB_IMAGE_PORT:18081} {
+            header_up -Cookie
+            header_up -Authorization
+            header_up -Range
+            header_down -Set-Cookie
+        }
+    }
+    handle {
+        respond 404
+    }
+}

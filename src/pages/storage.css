@@ -1,0 +1,18 @@
+.r2-page{display:grid;gap:18px;max-width:960px;margin-inline:auto;font-size:14px;overflow-wrap:anywhere}
+.r2-page h2{font-size:16px;letter-spacing:0}.r2-page h3{font-size:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.r2-page code{font:13px/1.6 var(--mono);color:#505f73}.r2-page p,.r2-page small{font-size:13px;color:#525f71;line-height:1.6}
+.r2-page [role=alert],.r2-form [role=alert]{color:var(--danger)}.r2-page [role=status]{color:#12694e}
+.r2-page a[aria-current]{font-weight:650;background:#edf5ff;border-radius:8px;padding:8px 10px}
+.r2-heading,.r2-page .actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.r2-heading{justify-content:space-between}
+.r2-heading>*{min-width:0}.r2-panel{min-inline-size:0;border:1px solid #e3e7ed;border-radius:13px;overflow:visible}
+.r2-line{padding:18px 22px}.r2-line+.r2-line{border-top:1px solid #e6e8ed}.r2-bucket-card{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}.r2-bucket-card>.r2-heading{min-width:0}.r2-bucket-card>.r2-heading>div:first-child{min-width:0;flex:1 1 360px}.r2-bucket-card>.actions{min-width:0;justify-content:flex-start}.r2-account-advanced{flex-basis:100%;font-size:13px}.r2-account-advanced summary{cursor:pointer;padding:8px 0;color:#48566b}
+.r2-choice{display:grid;grid-template-columns:minmax(140px,1fr) minmax(200px,2fr);gap:14px;align-items:baseline}
+.r2-choice>label,.r2-tag{display:inline-flex;gap:8px;align-items:center;font-weight:600}.r2-choice svg{color:#165fc9}
+.r2-tag{color:#125f4d;background:#edf9f4;border-radius:6px;font-size:12px;padding:4px 8px}
+.r2-choice .route-form,.r2-form{min-width:0}.r2-form label,.r2-choice .route-form label{font-size:13px}
+.r2-choice select,.r2-choice input,.r2-form select,.r2-form input:not([type=checkbox]){min-width:0;width:100%;min-height:42px;font-size:14px}
+.r2-note{padding:14px 18px;background:#f5f8fc;border-radius:10px}
+.r2-bindings{flex-basis:100%;font-size:13px;color:#48566b}.r2-bindings summary{cursor:pointer;padding-block:6px}
+.r2-path{margin:8px 0 0 5px;border-left:2px solid #c7d7f1;padding-left:14px;display:grid;gap:4px;font-size:13px}
+.r2-page .button.primary,.r2-form .button.primary{background:#165fc9;border-color:#165fc9;color:white}
+@media(max-width:850px){.r2-choice{grid-template-columns:minmax(0,1fr)}.r2-line{padding:14px}.r2-page .button,.r2-form .button{min-height:44px;white-space:normal;height:auto}.r2-bucket-card>.r2-heading>div:first-child{flex-basis:100%}}

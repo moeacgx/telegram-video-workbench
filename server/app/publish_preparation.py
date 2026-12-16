@@ -1,0 +1,167 @@
+"""Durable local preparation. Remote writes belong exclusively to the publication queue."""
+import asyncio
+import logging
+import subprocess
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from fastapi import HTTPException
+
+from . import store, telegram_application
+from .drafts import attachment_id
+from .frames import NoFrameError, frame_jpeg
+from .intake import PgIntakeStore
+from .library_cleanup import reader
+from .media_preview.original import OriginalDamaged, OriginalUnverified, PreviewFailed
+from .telegram.jobs import PgOriginalJobs
+from .telegram.originals import CacheRejected, original_target, relay_channel
+from .telegram.runtime import SourceDenied
+
+
+class Preparation:
+    def __init__(self, db, media, sources, source_store, active, load_settings, record_frame):
+        self.db, self.media, self.sources = db, media, sources
+        self.source_store, self.active, self.load_settings = source_store, active, load_settings
+        self.record_frame = record_frame
+        self.stop = asyncio.Event()
+
+    async def start(self):
+        self.stop.clear()
+        self.task = asyncio.create_task(self.run())
+
+    async def shutdown(self):
+        self.stop.set()
+        await self.task
+
+    async def run(self):
+        while not self.stop.is_set():
+            try:
+                if await asyncio.to_thread(self.tick):
+                    continue
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Preparation queue unavailable: %s', type(exc).__name__)
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+
+    def tick(self):
+        # Session lock dies with the connection. No transaction spans download or FFmpeg.
+        with self.db() as conn:
+            rows = conn.execute("""SELECT work_id,version FROM publish_preparations
+                                   WHERE state='active' AND due<=now() ORDER BY due LIMIT 16""")
+            for candidate in rows.fetchall():
+                key = candidate['work_id'], candidate['version']
+                if not conn.execute('SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS ok',
+                                    (f'wvb-prepare:{key[0]}',)).fetchone()['ok']:
+                    continue
+                row = conn.execute("""SELECT p.*,d.slot FROM publish_preparations p JOIN drafts d
+                                      ON (d.id,d.version)=(p.work_id,p.version)
+                                      WHERE p.work_id=%s AND p.version=%s AND p.state='active' AND due<=now()""", key).fetchone()
+                if not row:
+                    continue
+                try:
+                    self.process(conn, row, key)
+                except Exception as exc:
+                    if isinstance(exc, HTTPException):
+                        reason = str(exc.detail)
+                    elif isinstance(exc, (CacheRejected, SourceDenied, PreviewFailed, NoFrameError)):
+                        reason = str(exc)
+                    elif isinstance(exc, LookupError):
+                        reason = '素材或原片记录不存在，请核对素材库。'
+                    elif isinstance(exc, (ValueError, subprocess.SubprocessError, OSError)):
+                        reason = '无法读取或解码原片，请检查缓存、时间点和 FFmpeg。'
+                    else:
+                        reason = '后台处理暂时不可用，请重试。'
+                    conn.execute("""UPDATE publish_preparations SET state='failed',error=%s
+                                    WHERE work_id=%s AND version=%s AND state='active'""", (reason[:600], *key))
+                return True
+        return False
+
+    def process(self, conn, row, key):
+        if not row.get('storage_plan'):
+            raise HTTPException(409,'历史准备任务缺少冻结的存储身份，待核对。')
+        from .publish_jobs.snapshot import Settings
+        from .r2_resolver import require_delivery_mode
+        config = Settings.model_validate(row['storage_plan'])
+        try:
+            require_delivery_mode(config,row['make_public'])
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from None
+        def stage(text):
+            conn.execute('UPDATE publish_preparations SET stage=%s WHERE work_id=%s AND version=%s', (text, *key))
+
+        jobs = PgOriginalJobs(conn)
+        waiting = row['waiting_for']
+        if waiting:
+            job = jobs.get(waiting)
+            if job and job['state'] in ('queued', 'claimed'):
+                if datetime.now(timezone.utc) - row['waiting_since'] > timedelta(hours=2):
+                    raise HTTPException(409, '原片下载等待超时，请检查采集进程后重试。')
+                conn.execute("UPDATE publish_preparations SET due=now()+interval '4 seconds' WHERE work_id=%s AND version=%s", key)
+                return
+        _, _, draft = store.load_draft(conn, row['slot'])
+        app = telegram_application.load(self.db)
+        if not app.enabled or not app.relay or self.media is None:
+            raise HTTPException(503, '请先启用 Telegram 并配置中转频道和原片缓存。')
+        relay = relay_channel(int(app.relay))
+        self.sources.refresh(self.source_store.all())
+        for number, episode in enumerate(draft.episodes, 1):
+            if self.stop.is_set():
+                return
+            stage(f'第 {number} 集 · 获取并核验原片')
+            try:
+                asset = UUID(episode.asset)
+            except ValueError:
+                raise HTTPException(422, '分集未绑定有效的服务端素材。') from None
+            if str(asset) != episode.asset:
+                raise HTTPException(422, '请重新选择已登记的素材。')
+            with reader(self.db, asset):
+                with jobs.recovery_request(asset):
+                    job = jobs.get(asset)
+                    verified = job['verified'] if job else None
+                    original_target(PgIntakeStore(conn), self.sources, relay, asset, verified=verified)
+                    original = None
+                    if job and job['state'] == 'ready':
+                        try:
+                            original = self.media.verified_content(asset, verified, jobs.frozen_identity(asset))
+                        except (OriginalDamaged, OriginalUnverified):
+                            pass
+                    if original is None:
+                        if row['waiting_for'] == asset:
+                            if not job or job['state'] not in ('queued', 'claimed'):
+                                raise HTTPException(409, (job or {}).get('error') or '原片获取失败，核对中转回执后重试。')
+                        else:
+                            jobs.request(asset)
+                        conn.execute("""UPDATE publish_preparations SET waiting_for=%s,
+                                        waiting_since=CASE WHEN waiting_for=%s THEN waiting_since ELSE now() END,
+                                        due=now()+interval '4 seconds' WHERE work_id=%s AND version=%s""",
+                                     (asset, asset, *key))
+                        return
+                checksum = original.verify_checksum(reuse=True)
+                for frame in draft.frames:
+                    if frame.episode != episode.id or frame.originId or frame.source == 'upload':
+                        continue
+                    if self.stop.is_set():
+                        return
+                    stage(f'第 {number} 集 · 截帧 {frame.ms // 60000:02}:{frame.ms % 60000 / 1000:06.3f}')
+                    image = frame_jpeg(original.path, frame.ms)
+                    original.verify_checksum(reuse=True)
+                    origin, url = self.record_frame(asset, checksum, original.size, frame.ms, image)
+                    conn.execute('''UPDATE frames SET origin_id=%s,image_attachment_id=%s
+                                    WHERE draft_id=%s AND id=%s AND origin_id IS NULL''',
+                                 (UUID(origin), attachment_id(url), draft.id, frame.id))
+        stage('核对图片去向与发布配置')
+        latest = telegram_application.load(self.db)
+        if not latest.enabled or latest.relay != app.relay:
+            raise HTTPException(409, '中转配置发生变化，请重新核对原片。')
+        self.sources.refresh(self.source_store.all())
+        for episode in draft.episodes:
+            asset = UUID(episode.asset)
+            job = jobs.get(asset)
+            original_target(PgIntakeStore(conn), self.sources, relay, asset, verified=job['verified'] if job else None)
+        token = self.active.current.set(self.load_settings())
+        try:
+            self.finish(row)
+        finally:
+            self.active.current.reset(token)

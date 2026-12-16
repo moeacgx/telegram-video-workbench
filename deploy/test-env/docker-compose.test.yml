@@ -1,0 +1,234 @@
+name: tvw-test
+
+x-runtime: &runtime
+  image: ${TVW_API_IMAGE:-tvw-test-api:local}
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs: ['/tmp:rw,noexec,nosuid,nodev,mode=1777']
+
+x-worker-db-health: &worker-db-health
+  test: [CMD, python, -c, "import os; from app.db import connect; connect(os.environ['WVB_DATABASE_URL']).execute('SELECT 1').fetchone()"]
+  interval: 5s
+  timeout: 4s
+  retries: 12
+
+x-telegram: &telegram
+  WVB_TELEGRAM_ENABLED: ${WVB_TELEGRAM_ENABLED:-0}
+  WVB_TELEGRAM_API_ID: ${WVB_TELEGRAM_API_ID:-}
+  WVB_TELEGRAM_API_HASH: ${WVB_TELEGRAM_API_HASH:-}
+  WVB_TELEGRAM_RELAY: ${WVB_TELEGRAM_RELAY:-}
+  WVB_TELEGRAM_BOT_SOCKET: /run/wvb-bot/original.sock
+  WVB_SOURCES: ${WVB_SOURCES:-}
+
+x-user-session: &user-session
+  WVB_SESSION_KEYS: ${WVB_SESSION_KEYS:-}
+  WVB_SESSION_KEY_ACTIVE: ${WVB_SESSION_KEY_ACTIVE:-}
+  WVB_TELEGRAM_ACCOUNT_ID: ${WVB_TELEGRAM_ACCOUNT_ID:-}
+  WVB_TELEGRAM_AGENT_INTERNAL_TOKEN: ${WVB_TELEGRAM_AGENT_INTERNAL_TOKEN:-}
+
+x-publish: &publish
+  WVB_PUBLISH_ENABLED: ${WVB_PUBLISH_ENABLED:-0}
+  WVB_SERVICE_CONFIG_KEYS: ${WVB_SERVICE_CONFIG_KEYS:-}
+  WVB_SITE_BASE_URL: ${WVB_SITE_BASE_URL:-}
+  WVB_BUNNY_LIBRARY: ${WVB_BUNNY_LIBRARY:-}
+  WVB_R2_DOWNLOAD_BUCKET: ${WVB_R2_DOWNLOAD_BUCKET:-}
+  WVB_R2_IMAGE_BUCKET: ${WVB_R2_IMAGE_BUCKET:-}
+  WVB_R2_IMAGE_DOMAIN: ${WVB_R2_IMAGE_DOMAIN:-}
+  WVB_ATTACHMENT_DIR: /data/attachments
+  WVB_MEDIA_CACHE_DIR: /data/media
+
+services:
+  postgres:
+    image: ${TVW_POSTGRES_IMAGE:-postgres:17-alpine}
+    restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 512m
+    command: [postgres, -c, shared_buffers=128MB, -c, effective_cache_size=256MB, -c, max_connections=25, -c, work_mem=2MB, -c, maintenance_work_mem=32MB]
+    networks: [backend]
+    environment:
+      POSTGRES_DB: workbench
+      POSTGRES_USER: workbench_admin
+      POSTGRES_PASSWORD: ${WVB_DB_PASSWORD:?Set WVB_DB_PASSWORD}
+      WVB_MIGRATE_DB_PASSWORD: ${WVB_MIGRATE_DB_PASSWORD:?Set WVB_MIGRATE_DB_PASSWORD}
+      WVB_API_DB_PASSWORD: ${WVB_API_DB_PASSWORD:?Set WVB_API_DB_PASSWORD}
+      WVB_AGENT_DB_PASSWORD: ${WVB_AGENT_DB_PASSWORD:?Set WVB_AGENT_DB_PASSWORD}
+      WVB_BOT_DB_PASSWORD: ${WVB_BOT_DB_PASSWORD:?Set WVB_BOT_DB_PASSWORD}
+      WVB_PUBLISH_DB_PASSWORD: ${WVB_PUBLISH_DB_PASSWORD:?Set WVB_PUBLISH_DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./postgres-roles.sql:/docker-entrypoint-initdb.d/01-workbench-roles.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *runtime
+    restart: 'no'
+    mem_limit: 384m
+    memswap_limit: 384m
+    networks: [backend]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        python -m app.migrate
+        python -c 'import os, pathlib, psycopg; conn = psycopg.connect(os.environ["WVB_DATABASE_URL"], autocommit=True, connect_timeout=5); conn.execute(pathlib.Path("/etc/tvw-test/postgres-grants.sql").read_text()); conn.close(); print("PostgreSQL 运行角色授权完成")'
+    environment:
+      WVB_DATABASE_URL: ${WVB_MIGRATE_DATABASE_URL:?Set WVB_MIGRATE_DATABASE_URL}
+    volumes:
+      - ./postgres-grants.sql:/etc/tvw-test/postgres-grants.sql:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  api:
+    <<: *runtime
+    mem_limit: 384m
+    memswap_limit: 384m
+    build: {context: ../.., target: api}
+    networks: [backend, frontend]
+    environment:
+      <<: [*telegram, *user-session, *publish]
+      WVB_DATABASE_URL: ${WVB_API_DATABASE_URL:?Set WVB_API_DATABASE_URL}
+      WVB_BUSINESS_TIMEZONE: ${WVB_BUSINESS_TIMEZONE:-Asia/Shanghai}
+      WVB_TELEGRAM_BOT_INTERNAL_TOKEN: ${WVB_TELEGRAM_BOT_INTERNAL_TOKEN:-}
+      WVB_TELEGRAM_OPERATOR_TOKEN: ${WVB_TELEGRAM_OPERATOR_TOKEN:-}
+      WVB_AUTH_SECRET: ${WVB_AUTH_SECRET:?Set WVB_AUTH_SECRET}
+      WVB_AUTH_COOKIE_SECURE: '1'
+      WVB_AUTH_TRUST_WEB: ${WVB_AUTH_TRUST_WEB:-0}
+      WVB_SITE_SCRIPT_TOKEN: ${WVB_SITE_METADATA_TOKEN:-}
+      WVB_BUNNY_ACCESS_KEY: ${WVB_BUNNY_DIRECTORY_ACCESS_KEY:-}
+      # Public target and presence bits only. Dedicated secrets stay with their workers.
+      WVB_R2_ACCOUNT: ${WVB_R2_ACCOUNT:-}
+      WVB_HAS_SITE_SCRIPT_TOKEN: "${WVB_SITE_SCRIPT_TOKEN:+1}"
+      WVB_HAS_BUNNY_ACCESS_KEY: "${WVB_BUNNY_ACCESS_KEY:+1}"
+      WVB_HAS_R2_KEY_ID: "${WVB_R2_KEY_ID:+1}"
+      WVB_HAS_R2_SECRET_KEY: "${WVB_R2_SECRET_KEY:+1}"
+      WVB_HAS_BOT_TOKEN: "${WVB_TELEGRAM_BOT_TOKEN:+1}"
+      WVB_HAS_BOT_SENDERS: "${WVB_TELEGRAM_BOT_SENDERS:+1}"
+      WVB_HAS_BOT_SESSION: "${WVB_BOT_SESSION_KEYS:+1}"
+      WVB_COMPAT_PREVIEW_DIR: /data/compat-previews
+      WVB_COMPAT_CACHE_MAX_BYTES: ${WVB_COMPAT_CACHE_MAX_BYTES:-}
+    ports: ['127.0.0.1:${TVW_API_PORT:-18787}:8787']
+    volumes: [attachments:/data/attachments, media:/data/media:rw, compat-previews:/data/compat-previews, bot-socket:/run/wvb-bot:ro]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  agent:
+    <<: *runtime
+    mem_limit: 256m
+    memswap_limit: 256m
+    command: [python, -m, app.agent_entry]
+    networks: [backend]
+    environment:
+      <<: [*telegram, *user-session]
+      WVB_DATABASE_URL: ${WVB_AGENT_DATABASE_URL:?Set WVB_AGENT_DATABASE_URL}
+      WVB_SERVICE_CONFIG_KEYS: ${WVB_SERVICE_CONFIG_KEYS:-}
+      WVB_MEDIA_CACHE_DIR: /data/media
+      WVB_ORIGINAL_CACHE_MAX_BYTES: ${WVB_ORIGINAL_CACHE_MAX_BYTES:-}
+      WVB_INTERNAL_API: http://api:8787
+    volumes: [media:/data/media, bot-socket:/run/wvb-bot:ro]
+    depends_on: &worker-deps
+      migrate: {condition: service_completed_successfully}
+      api: {condition: service_healthy}
+    healthcheck: *worker-db-health
+
+  bot:
+    <<: *runtime
+    mem_limit: 256m
+    memswap_limit: 256m
+    command: [python, -m, app.bot_entry]
+    networks: [backend]
+    environment:
+      <<: *telegram
+      WVB_DATABASE_URL: ${WVB_BOT_DATABASE_URL:?Set WVB_BOT_DATABASE_URL}
+      WVB_SERVICE_CONFIG_KEYS: ${WVB_SERVICE_CONFIG_KEYS:-}
+      WVB_TELEGRAM_BOT_INTERNAL_TOKEN: ${WVB_TELEGRAM_BOT_INTERNAL_TOKEN:-}
+      WVB_SESSION_KEYS: ${WVB_BOT_SESSION_KEYS:-}
+      WVB_SESSION_KEY_ACTIVE: ${WVB_BOT_SESSION_KEY_ACTIVE:-}
+      WVB_TELEGRAM_BOT_TOKEN: ${WVB_TELEGRAM_BOT_TOKEN:-}
+      WVB_TELEGRAM_BOT_SENDERS: ${WVB_TELEGRAM_BOT_SENDERS:-}
+      WVB_INTERNAL_API: http://api:8787
+    volumes: [bot-socket:/run/wvb-bot]
+    depends_on: *worker-deps
+    healthcheck: *worker-db-health
+
+  publish:
+    <<: *runtime
+    mem_limit: 384m
+    memswap_limit: 384m
+    profiles: [publish]
+    command: [python, -m, app.publish_entry]
+    networks: [backend]
+    environment:
+      <<: *publish
+      WVB_DATABASE_URL: ${WVB_PUBLISH_DATABASE_URL:?Set WVB_PUBLISH_DATABASE_URL}
+      WVB_SITE_SCRIPT_TOKEN: ${WVB_SITE_SCRIPT_TOKEN:-}
+      WVB_SITE_PUBLICATION_EVIDENCE_FILE: ${WVB_SITE_PUBLICATION_EVIDENCE_FILE:-}
+      WVB_BUNNY_ACCESS_KEY: ${WVB_BUNNY_ACCESS_KEY:-}
+      WVB_R2_ACCOUNT: ${WVB_R2_ACCOUNT:-}
+      WVB_R2_KEY_ID: ${WVB_R2_KEY_ID:-}
+      WVB_R2_SECRET_KEY: ${WVB_R2_SECRET_KEY:-}
+    volumes:
+      - attachments:/data/attachments:ro
+      - media:/data/media:ro
+      - ./publication-evidence:/etc/wvb/publication-evidence:ro
+    depends_on: *worker-deps
+    healthcheck: *worker-db-health
+
+  web:
+    image: ${TVW_WEB_IMAGE:-tvw-test-web:local}
+    build: {context: ../.., target: web}
+    restart: unless-stopped
+    mem_limit: 64m
+    memswap_limit: 64m
+    networks: [frontend, edge]
+    ports: ['127.0.0.1:${WVB_WEB_PORT:-18080}:8080']
+    depends_on:
+      api: {condition: service_healthy, restart: true}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/']
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  caddy:
+    image: ${TVW_CADDY_IMAGE:-caddy:2-alpine}
+    restart: unless-stopped
+    mem_limit: 64m
+    memswap_limit: 64m
+    networks: [edge]
+    ports: ['127.0.0.1:${TVW_TLS_PORT:-18443}:8443']
+    volumes:
+      - ./Caddyfile.loopback:/etc/caddy/Caddyfile:ro
+      - tls-data:/data
+      - tls-config:/config
+    depends_on:
+      web: {condition: service_healthy, restart: true}
+    healthcheck:
+      test: [CMD-SHELL, 'wget -q -O /dev/null --no-check-certificate https://localhost:8443/healthz']
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+networks:
+  backend:
+  frontend:
+  edge:
+
+volumes:
+  db-data:
+  attachments:
+  media:
+  compat-previews:
+  bot-socket:
+  tls-data:
+  tls-config:

@@ -1,0 +1,206 @@
+import {useEffect,useRef,useState} from 'react';
+import {Clock,ExternalLink} from 'lucide-react';
+import {parseTime,time} from './model';
+import type {Card,Draft} from './model';
+import {Button,Modal} from './ui';
+import {TelegramThumbnail} from './telegram-thumbnail';
+import {readPreflight,readPreparation,readPublishCapability,submitPreparation} from './publication-api';
+import type {Preflight,Preparation,PublishCapability} from './publication-api';
+import {JobPanel} from './publication';
+import {loadServerDraft,type Slot} from './persist';
+
+type Input=Record<string,string>;
+type Options={draft:Draft;cardOf:(id:string)=>Card;raw:Input;setRaw:(v:Input)=>void;
+  switchTo:(id:string)=>void;setIssue:(s:string)=>void;setNotice:(s:string)=>void;
+  edit:(patch:Partial<Draft>)=>void;save:(draft:Draft)=>Promise<number|undefined>;
+  savedVersion:number|null;dirty:boolean;busy:boolean;formal:boolean;defaults?:number;slot:Slot;
+  publicMode:boolean;choosePublicMode:(next:boolean)=>void;
+  receive:(draft:Draft)=>void};
+
+function PreparationReview({workId,version,makePublic,defaults,serviceRevision,disabled,confirm}:{
+  workId:string;version:number;makePublic:boolean;defaults:number;serviceRevision:number;disabled:boolean;confirm:()=>void;
+}){
+  const [result,setResult]=useState<Preflight>();
+  const [error,setError]=useState('');
+  useEffect(()=>{
+    const controller=new AbortController();
+    readPreflight(workId,version,controller.signal,makePublic).then(value=>{
+      if(!controller.signal.aborted)setResult(value);
+    }).catch(reason=>{if(!controller.signal.aborted)setError(reason.message)});
+    return ()=>controller.abort();
+  },[workId,version,makePublic]);
+  if(error)return <p role="alert">预检失败：{error} 请关闭后重试。</p>;
+  if(!result)return <p role="status">正在预检第 {version} 版{makePublic?'公开发布':'站点草稿'}…</p>;
+  if(result.alreadyQueued)return <p role="alert">该版本已入队，请查看原任务。</p>;
+  if(result.serviceRevision!==serviceRevision||result.defaultsRevision!==defaults)return <p role="alert">配置已更新，请重新打开作品核对去向。</p>;
+  return <>
+    {!!result.blockers.length&&<ul className="publish-checklist" role="alert">{result.blockers.map(reason=><li key={reason}>{reason}</li>)}</ul>}
+    {!result.canQueue&&result.images.length>0&&<p>后台准备可以补齐原片和截帧，完成后仍需重新通过入队检查。</p>}
+    <Button variant="primary" disabled={disabled||!result.images.length} onClick={confirm}>{makePublic?'确认提交并公开':'确认提交站点草稿'}</Button>
+  </>;
+}
+
+export function useTimepoints(options:Options){
+  const {draft,raw,setRaw,edit,setIssue,setNotice,switchTo,cardOf,save,dirty,busy,formal,savedVersion,defaults,slot}=options;
+  const {publicMode,choosePublicMode}=options;
+  const [info,setInfo]=useState<Preparation>();
+  const [target,setTarget]=useState<PublishCapability>();
+  const [problem,setProblem]=useState('');
+  const [attempt,setAttempt]=useState(0);
+  const [sending,setSending]=useState(false);
+  const [confirming,setConfirming]=useState(false);
+  const lock=useRef(false);
+  const receive=useRef(options.receive);
+  receive.current=options.receive;
+  const status=info?.version===savedVersion?info:undefined;
+  const active=status?.state==='active';
+  const paused=active&&target?.enabled===false;
+  const sameVersion=!dirty&&!draft.episodes.some(e=>raw[e.id]?.trim());
+  const retry=sameVersion&&status?.state==='failed';
+  const submitted=sameVersion&&status?.state==='submitted';
+  const mode=(retry||submitted||active)?status?.makePublic===true:publicMode;
+
+  useEffect(()=>{
+    if(!formal)return;
+    const controller=new AbortController(),{signal}=controller;
+    let timer:number|undefined;
+    async function read(){
+      try{
+        const [cap,task]=await Promise.all([readPublishCapability(signal),savedVersion===null?undefined:readPreparation(draft.id,savedVersion,signal)]);
+        if(signal.aborted)return;
+        setProblem('');setTarget(cap);setInfo(task);
+        if(task?.state==='active'&&cap.enabled)timer=window.setTimeout(read,3000);
+        if(task?.state==='submitted'||task?.state==='failed'){
+          const saved=await loadServerDraft(slot);
+          if(!signal.aborted&&saved?.version===savedVersion&&saved.draft.id===draft.id)receive.current(saved.draft);
+        }
+      }catch(e){if(!signal.aborted)setProblem((e as Error).message)}
+    }
+    void read();
+    return ()=>{controller.abort();window.clearTimeout(timer)};
+  },[formal,draft.id,savedVersion,attempt,slot]);
+
+  function collect(only?:string){
+    const frames=[...draft.frames],remaining={...raw};
+    for(const [i,episode] of draft.episodes.entries()){
+      if(only&&only!==episode.id)continue;
+      const values=(raw[episode.id]??'').split(/[\s,，、;；]+/).filter(Boolean).map(parseTime);
+      const duration=cardOf(episode.asset).duration*1000;
+      if((only&&!values.length)||values.some(ms=>!Number.isSafeInteger(ms)||ms<0||ms>=86400000||duration>0&&ms>=duration)){
+        switchTo(episode.id);
+        setIssue(`第 ${i+1} 集：请按 00:06 或 00:12.5 输入，时间须早于 ${duration?time(duration,true):'24:00:00'}。`);
+        requestAnimationFrame(()=>document.getElementById('episode-points')?.focus());return;
+      }
+      for(const ms of new Set(values)){
+        if(frames.some(f=>f.episode===episode.id&&f.ms===ms))continue;
+        if(frames.length===200){setIssue('全作品最多保留 200 张图片或时间点。');return}
+        frames.push({id:crypto.randomUUID(),episode:episode.id,asset:episode.asset,ms,image:''});
+      }
+      delete remaining[episode.id];
+    }
+    setIssue('');setRaw(remaining);
+    if(frames.length===draft.frames.length){if(only)setNotice('这些时间点已存在，没有重复添加。');return draft}
+    const order=(id:string)=>draft.episodes.findIndex(e=>e.id===id);
+    if(!draft.fixedGalleryOrder)frames.sort((a,b)=>order(a.episode)-order(b.episode)||(a.ms??0)-(b.ms??0));
+    const first=frames[0];
+    const cover=draft.cover??{frameId:first.id,image:first.image,name:`第 ${order(first.episode)+1} 集 · ${time(first.ms,true)}`};
+    const next={...draft,frames,cover,revision:crypto.randomUUID()};
+    edit(next);
+    if(only)setNotice(`已添加 ${frames.length-draft.frames.length} 个时间点，提交后截帧。`);
+    return next;
+  }
+
+  async function commit(queue:boolean){
+    if(lock.current||busy||active)return;
+    const next=collect();if(!next)return;
+    if(queue){
+      if(!next.title.trim()||!slot.startsWith('single:')&&next.episodes.some(e=>!e.title.trim())){setIssue('请填写作品和分集标题。');return}
+      if(!next.frames.length){setIssue('请添加截图时间点或手传图片。');return}
+      if(!next.cover){setIssue('请从截图时间点选择封面，或上传海报。');return}
+      if(!next.bunnyPersonId){setIssue('请在「推送设置」中选择 Bunny 路由网红。');return}
+    }
+    lock.current=true;setSending(true);
+    try{
+      const version=queue&&!dirty&&next===draft&&savedVersion!==null?savedVersion:await save(next);
+      if(!queue||!version)return;
+      if(!target?.site||defaults===undefined)throw Error('请先核对发布目标与图片默认值。');
+      const result=await submitPreparation(next.id,version,target,defaults,mode,retry);
+      setInfo({...result,site:target.site,makePublic:mode});
+      setNotice(result.state==='active'?`第 ${version} 版已提交，可关闭弹窗，后台会继续处理。`:`已找到第 ${version} 版原任务，请查看处理状态。`);
+    }catch(e){setIssue((e as Error).message)}
+    finally{lock.current=false;setSending(false);setAttempt(n=>n+1)}
+  }
+
+  const blocked=!!problem||!!target&&(!target.ready||!target.site||defaults===undefined);
+  const cannotSubmit=busy||sending||active||blocked||!target||!!savedVersion&&!status;
+  const action=mode?'提交并公开':'提交站点草稿';
+  const confirm=()=>{setConfirming(false);void commit(true)};
+  const controls=formal&&<>
+    <select aria-label="站点发布方式" disabled={busy||sending||active||retry||submitted} value={mode?'public':'draft'} onChange={e=>{setConfirming(false);choosePublicMode(e.target.value==='public')}}>
+      <option value="public">公开发布</option><option value="draft">站点草稿</option>
+    </select>
+    {!submitted&&<Modal open={confirming} onOpenChange={setConfirming} label={retry?'重试处理':action}
+      description={`提交到 ${target?.site}，后台获取原片、截帧并上传，成功后${mode?'公开发布':'仅保存站点草稿'}。公开图片桶中的图片可能提前可见。`}
+      trigger={<Button variant="primary" disabled={cannotSubmit}>
+        {paused?'准备已暂停':active?'后台处理中':retry?'重试处理':action}</Button>}>
+      {!mode&&<p>站点草稿不能使用私有桶代理图。请将对应封面或截图改为站点托管；存工作台草稿不受影响。</p>}
+      {confirming&&sameVersion&&savedVersion!==null&&target&&defaults!==undefined?
+        <PreparationReview key={`${draft.id}:${savedVersion}:${mode}:${target.serviceRevision}:${defaults}`} workId={draft.id} version={savedVersion}
+          makePublic={mode} defaults={defaults} serviceRevision={target.serviceRevision} disabled={cannotSubmit} confirm={confirm}/>:
+        <><p>将先保存当前编辑内容，再由服务器核对新版本的发布方式和图片去向。</p>
+          <Button variant="primary" disabled={cannotSubmit} onClick={confirm}>确认{action}</Button></>}
+    </Modal>}
+  </>;
+  const progress=formal&&<>
+    {blocked&&<details className="publish-warning"><summary>{problem?'发布状态读取失败':!target?.enabled?'发布未启用':!target.site?'站点未连接':'发布配置不完整'}{active?'，当前版本已锁定。':'，可先存工作台草稿。'}</summary>
+      <p>{problem||[...(target?.configurationMissing??[]),...(target?.contractBlockers??[]),defaults===undefined?'图片默认值不可用':''].filter(Boolean).join('；')}</p>
+      <Button disabled={sending} onClick={()=>setAttempt(n=>n+1)}>重查发布配置与任务</Button></details>}
+    {!blocked&&target?.site&&<small>发布到 {target.site}</small>}
+    {status&&status.state!=='idle'&&<div role="status">第 {status.version} 版 · {status.makePublic?'公开发布':'站点草稿'} · {paused?'准备已暂停，原任务已保留。':status.stage}
+      {status.error&&<p role="alert">{status.error} 字段和时间点已保留。</p>}
+      {status.state==='submitted'&&<JobPanel key={status.version} workId={draft.id} fixedVersion={status.version}
+        frozenSite={target?.site!==status.site?status.site:undefined}/>}
+    </div>}
+  </>;
+  return {controls,progress,collect,commit,canResave:status?.state==='failed',locked:sending||active||!!(formal&&savedVersion&&!status&&!problem)};
+}
+
+export function PointSource({asset}:{asset:Card}){
+  const [message,setMessage]=useState<{url:string;location:string}>();
+  const [copy,setCopy]=useState('');
+  useEffect(()=>{
+    if(!asset.real)return;
+    const controller=new AbortController();
+    fetch(`/api/assets/${encodeURIComponent(asset.id)}/message-link`,{signal:controller.signal,cache:'no-store'})
+      .then(r=>r.ok?r.json():null).then(v=>{if(!controller.signal.aborted&&/^https:\/\/t\.me\/c\/[1-9]\d*\/[1-9]\d*$/.test(v?.url))setMessage(v)})
+      .catch(()=>{});
+    return ()=>controller.abort();
+  },[asset.id,asset.real]);
+  async function copyLink(){
+    if(!message)return;
+    try{await navigator.clipboard.writeText(message.url);setCopy('已复制消息链接。')}catch{setCopy(message.url)}
+  }
+  return <div className="point-source">
+      <div className="point-thumb">{asset.real?<TelegramThumbnail assetId={asset.id}/>:<img src={asset.still} alt=""/>}
+        <small>{asset.duration?time(asset.duration*1000,true):'时长未知'}</small></div>
+      <div><strong title={asset.title}>{asset.title}</strong><p>{message?.location||asset.sourceName}</p>
+        {message&&<div className="point-links">
+          <Button variant="ghost" asChild><a href={message.url} target="_blank" rel="noreferrer"><ExternalLink size={14}/>打开 Telegram</a></Button>
+          <Button variant="ghost" onClick={()=>void copyLink()}>复制链接</Button></div>}
+        {copy&&<p role="status">{copy}</p>}
+      </div>
+  </div>;
+}
+
+export function PointInput({value,onChange,add,busy}:{value:string;onChange:(text:string)=>void;add:()=>void;busy:boolean}){
+  const input=useRef<HTMLTextAreaElement>(null);
+  function append(){input.current?.focus();add()}
+  return <div className="point-form">
+    <label htmlFor="episode-points"><Clock size={15}/> 截图时间点</label>
+    <div className="point-entry"><textarea ref={input} id="episode-points" rows={1} value={value} onChange={e=>onChange(e.target.value)} disabled={busy}
+      onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();append()}}}
+      aria-describedby="points-help" placeholder="00:06，00:12.5，00:24"/>
+    <Button disabled={busy} onClick={append}>添加</Button></div>
+    <small id="points-help">用逗号、空格或换行分隔，回车添加。点时间设封面，提交后截图。</small>
+  </div>;
+}

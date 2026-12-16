@@ -1,0 +1,8 @@
+{"code":0,"data":{"dimensions":[
+  {"key":"category","name":"分类","source":"builtin","isActive":true,"options":[{"id":"category-snow","name":"冬日外景","isActive":true},{"id":"category-life","name":"日常记录","isActive":true}]},
+  {"key":"tag","name":"标签","source":"builtin","isActive":true,"options":[{"id":"tag-snow","name":"飘雪","isActive":true},{"id":"tag-sunset","name":"暮色","isActive":true}]},
+  {"key":"person","name":"主演 / 人物","source":"builtin","isActive":true,"options":[{"id":"person-a","name":"阿禾","isActive":true},{"id":"person-b","name":"小岚","isActive":true},{"id":"person-c","name":"双同名","isActive":true}]},
+  {"key":"playstyle","name":"玩法","source":"builtin","isActive":true,"options":[{"id":"style-hike","name":"徒步","isActive":true}]},
+  {"key":"outfit","name":"服装","source":"builtin","isActive":true,"options":[{"id":"outfit-winter","name":"冬装","isActive":true}]},
+  {"key":"release_region","name":"发行地区","source":"custom","isActive":true,"options":[{"id":"region-local","name":"本地区","isActive":true},{"id":"region-overseas","name":"海外","isActive":true}]}
+]}}

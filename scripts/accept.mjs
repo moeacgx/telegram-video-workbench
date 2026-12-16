@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import {mkdir,writeFile} from 'node:fs/promises';
+import {chromium} from 'playwright';
+
+const browser=await chromium.launch({channel:'msedge',headless:true});
+const lines=[`Microsoft Edge ${browser.version()} — offline file:// acceptance`];
+try {
+  const context=await browser.newContext({viewport:{width:1440,height:1000},offline:true});
+  const page=await context.newPage();page.setDefaultTimeout(7000);
+  const errors=[],external=[];
+  page.on('pageerror',e=>errors.push(e.message));page.on('request',r=>{if(/^https?:/.test(r.url()))external.push(r.url())});
+  const button=name=>page.getByRole('button',{name,exact:true});
+  const episodes=page.getByTestId('episodes').locator('li');
+  const gallery=page.getByTestId('gallery').locator('li');
+  const clip=page.locator('.screen video');
+  const editor=page.locator('.workbench-dialog');
+  const notice=text=>editor.getByRole('status').filter({hasText:text});
+  const order=items=>items.evaluateAll(items=>items.map(item=>item.dataset.asset));
+  const bindings=items=>items.evaluateAll(items=>items.map(item=>({...item.dataset})));
+  await page.goto(new URL('../dist/index.html',import.meta.url).href);
+  for(const name of ['雪岭晨光','林间小屋','暮色冰河'])await page.getByRole('checkbox',{name:`选择${name}`}).check();
+  await button('创建临时小合集').click();
+  const initialEpisodes=await bindings(episodes);
+  const add=async text=>{await page.getByRole('textbox',{name:'截图时间点'}).fill(text);await button('添加时间点').click();};
+  for(const [index,name] of ['雪岭晨光','林间小屋','暮色冰河'].entries()){
+    await episodes.nth(index).getByRole('button',{name:new RegExp(name)}).click();
+    await page.getByText('可播放',{exact:true}).waitFor();
+    assert.equal(await clip.evaluate(v=>v.duration),[12,14,16][index]);
+    await clip.evaluate(v=>v.play());
+    await page.waitForFunction(()=>document.querySelector('.screen video').currentTime>.1);
+    await clip.evaluate(v=>v.pause());
+    const slider=page.getByRole('slider',{name:'播放定位'});const b=await slider.boundingBox();
+    await page.mouse.move(b.x+12,b.y+b.height/2);await page.mouse.down();await page.mouse.move(b.x+b.width*.35,b.y+b.height/2,{steps:9});await page.mouse.up();
+    await page.waitForFunction(()=>{const v=document.querySelector('.screen video');return v.currentTime>3&&!v.seeking});
+    if(index===0){await button('将当前画面加入截图').click(); await gallery.nth(0).waitFor();}
+    await add(['00:08','00:05.250','00:02, 00:07, 00:12'][index]);
+    await gallery.nth([1,2,5][index]).waitFor();
+  }
+  const base=await bindings(gallery);
+  assert.deepEqual(await order(gallery),['ridge','ridge','cabin','river','river','river']);
+  assert.equal(await gallery.locator('img').evaluateAll(images=>new Set(images.map(i=>i.src)).size),6);
+  lines.push('PASS: selected 3 from 2 sources; all three decoded, played, and were mouse-scrubbed; 6 distinct decoded frames in 2/1/3 distribution.');
+  await episodes.nth(1).locator('.handle').dragTo(episodes.first());
+  assert.deepEqual(await order(episodes),['cabin','ridge','river']);
+  assert.deepEqual(await bindings(gallery),base);
+  await gallery.last().locator('.handle').dragTo(gallery.first());
+  assert.deepEqual(await order(episodes),['cabin','ridge','river']);
+  const sorted=[base[5],...base.slice(0,5)];assert.deepEqual(await bindings(gallery),sorted);
+  const episodeBindings=await bindings(episodes);
+  assert.deepEqual(episodeBindings,[initialEpisodes[1],initialEpisodes[0],initialEpisodes[2]]);
+  await episodes.first().getByRole('button',{name:/林间小屋/}).click();
+  await gallery.first().getByRole('button',{name:/定位图/}).click();
+  await page.waitForFunction(()=>{const v=document.querySelector('.screen video');return v.getAttribute('aria-label')==='暮色冰河'&&Math.abs(v.currentTime-12)<.05&&!v.seeking});
+  lines.push('PASS: episode drag cabin/ridge/river; independent gallery drag river @ 00:12 to #1; all stable IDs and cross-episode jump verified.');
+  await page.getByLabel('选择本地海报').setInputFiles('public/winter-poster.jpg');
+  const cover=page.getByAltText('手传海报');await cover.waitFor();
+  const coverData=await cover.getAttribute('src');
+  const frameImages=await gallery.locator('img').evaluateAll(images=>images.map(i=>i.src));
+  await button('保存草稿').click();await notice('已保存到本机浏览器（离线样机），刷新后可恢复').waitFor();
+  await page.reload();await notice('已恢复本机草稿').waitFor();
+  assert.deepEqual(await bindings(episodes),episodeBindings);assert.deepEqual(await bindings(gallery),sorted);
+  assert.deepEqual(await gallery.locator('img').evaluateAll(images=>images.map(i=>i.src)),frameImages);
+  assert.equal(await cover.getAttribute('src'),coverData);
+  await mkdir('.tmp',{recursive:true});await page.screenshot({path:'.tmp/212-restored.png',fullPage:true});
+  lines.push('PASS: reload reopened the saved work with identical episode order, gallery order, timestamps, frame images and cover.');
+  if(process.argv.includes('--restore-only')){
+    assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
+    console.log(lines.join('\n'));
+    process.exitCode=0;
+  }else{
+  await button('预览作品').click();const dialog=page.getByRole('dialog',{name:'作品预览'});await dialog.waitFor();
+  assert.equal(await dialog.getByAltText('预览海报').getAttribute('src'),coverData);
+  assert.deepEqual(await order(dialog.locator('.preview-frames li')),sorted.map(x=>x.asset));
+  await dialog.getByRole('button',{name:/暮色冰河/}).click();
+  await dialog.locator('video').evaluate(v=>v.play());
+  await page.waitForFunction(()=>document.querySelector('.preview video').currentTime>.1);
+  await dialog.getByRole('button',{name:'关闭'}).click();
+  lines.push('PASS: local JPG chosen with file input, saved, reloaded, and previewed as independent cover; 3 ordered episodes, 6 sorted frames, and preview playback verified.');
+  const open=async name=>{await button(name).click();return page.getByRole('dialog',{name,exact:true})};
+  const close=d=>d.getByRole('button',{name:'关闭',exact:true}).click();
+  let d=await open('系统设置');
+  assert.equal(await d.getByLabel('封面默认方式').inputValue(),'site');
+  assert.equal(await d.getByLabel('截图默认方式').inputValue(),'site');
+  await d.getByLabel('公开图片桶').fill('demo-public-images');
+  await d.getByLabel('图片访问域名').fill('assets.example.invalid');
+  await d.getByLabel('截图默认方式').selectOption('r2');
+  await d.getByLabel('截图默认路径').fill('冬日 图集/{workId}/{episodeId}');
+  await d.getByRole('button',{name:'保存系统设置'}).click();await d.getByText('系统默认已保存').waitFor();await close(d);
+  d=await open('发布预览');
+  assert.equal(await d.getByText('coverFile',{exact:true}).count(),1);
+  const rows=d.locator('.route-list li');
+  assert.equal(await rows.count(),7);
+  const shotKeys=await d.locator('[data-key]').allTextContents();
+  const shotUrls=await d.locator('[data-url]').allTextContents();
+  assert.equal(new Set(shotKeys).size,6);
+  for(let i=0;i<6;i++){
+    assert.match(shotKeys[i],new RegExp(`^冬日 图集/[^/]+/${sorted[i].episode}/shots-`));
+    assert.equal(shotUrls[i],`https://assets.example.invalid/${shotKeys[i].split('/').map(encodeURIComponent).join('/')}`);
+  }
+  await page.screenshot({path:'.tmp/212-routing-shots.png'});await close(d);
+  d=await open('作品图片去向');await d.getByLabel('封面覆盖方式').selectOption('r2');await d.getByLabel('截图覆盖方式').selectOption('site');
+  await d.getByLabel('封面覆盖路径').fill('posters/{episodeId}');await close(d);
+  d=await open('发布预览');await d.getByRole('alert').filter({hasText:'手传封面不能使用'}).waitFor();await close(d);
+  d=await open('从截图选封面');await d.getByRole('button',{name:/图 1 ·/}).click();await close(d);
+  d=await open('发布预览');assert.match(await d.locator('[data-key]').textContent(),new RegExp(`^posters/${sorted[0].episode}/cover-`));await close(d);
+  await page.getByLabel('选择本地海报').setInputFiles('public/winter-poster.jpg');await page.getByText('海报已选，保存后刷新可恢复').waitFor();
+  d=await open('作品图片去向');await d.getByLabel('封面覆盖路径').fill('posters/winter');await close(d);
+  await button('保存草稿').click();await notice('已保存到本机浏览器（离线样机），刷新后可恢复').waitFor();
+  await page.reload();await notice('已恢复本机草稿').waitFor();
+  d=await open('发布预览');
+  const coverKey=await d.locator('[data-key]').textContent();assert.match(coverKey,/^posters\/winter\/cover-/);
+  assert.equal(await d.locator('[data-url]').textContent(),`https://assets.example.invalid/${coverKey}`);
+  assert.equal(await d.getByText('screenshotFiles',{exact:true}).count(),6);
+  assert.deepEqual(await d.locator('li[data-mode=site] strong').allTextContents(),sorted.map((f,i)=>{const s=Math.floor(+f.ms/1000);const ms=+f.ms%1000;return `截图 ${i+1} · 第 ${episodeBindings.findIndex(e=>e.episode===f.episode)+1} 集 · 00:${String(s).padStart(2,'0')}${ms?'.'+String(ms).padStart(3,'0'):''}`}));
+  await page.screenshot({path:'.tmp/212-routing-cover.png'});await close(d);
+  d=await open('作品图片去向');await d.getByLabel('截图覆盖方式').selectOption('');await close(d);
+  d=await open('发布预览');assert.equal(await d.getByText('screenshots[]',{exact:true}).count(),6);await close(d);
+  lines.push('PASS: both mixed routes with seven rows, stable episode template, encoded HTTPS, separate prefix, uploaded-cover template error and screenshot cover; settings and overrides restored after reload.');
+  await page.setViewportSize({width:375,height:812});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),375);
+  await button('重新试用').click();await button('清空草稿并重新选片').click();await button('创建临时小合集').waitFor();
+  assert.equal(await page.getByRole('checkbox',{checked:true}).count(),0);
+  assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
+  lines.push('PASS: 375px without horizontal overflow; reset returns to unselected library; zero HTTP(S) requests and zero page errors.');
+  await writeFile('.tmp/212-routing-browser.txt',lines.join('\n')+'\n');console.log(lines.join('\n'));
+  }
+} catch(error){await mkdir('.tmp',{recursive:true});await writeFile('.tmp/212-routing-browser.txt',[...lines,String(error.stack??error)].join('\n'));throw error} finally {await browser.close()}

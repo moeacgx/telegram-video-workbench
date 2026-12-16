@@ -1,0 +1,134 @@
+.console{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100dvh;background:#fff;color:#17191e}
+.console>aside{position:sticky;top:0;height:100dvh;overflow:auto;border-right:1px solid #e6e8ed;padding:0 12px 20px}
+.console>aside strong,.console-body>header,.console-body summary,.console-nav a{display:flex;align-items:center;gap:10px}
+.console>aside strong,.console-body>header{height:60px;padding:0 12px;font-size:16px}
+.console-body>header{position:sticky;top:0;background:white;border-bottom:1px solid #e6e8ed;z-index:31}
+.console-body>header h1{font-size:17px;letter-spacing:0;font-weight:600}
+.console-body details{margin-left:auto;position:relative;font-size:14px}
+.console-body summary{cursor:pointer;padding:10px}
+.console-body details>div{position:absolute;right:0;display:grid;background:white;padding:8px;border:1px solid #e6e8ed;border-radius:8px;min-width:144px;box-shadow:0 6px 14px #15192012}
+.console-nav small{display:block;color:#5d6574;padding:18px 12px 4px}
+.console-nav a{color:#424958;text-decoration:none;padding:10px 12px;border-radius:8px;min-height:40px;font-size:14px}
+.console-nav a:hover{background:#f5f6f8}.console-nav a[aria-current]{color:#165fc9;background:#edf5ff;font-weight:600}
+.console-body{min-width:0}.console-body main{padding:26px clamp(16px,3vw,56px);overflow-wrap:anywhere}
+.console-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:18px;border-block:1px solid #e6e8ed;padding-block:20px}
+.console-stats b{display:block;margin-top:6px;font-size:22px}.console main a{color:#165fc9}
+@media(min-width:641px) and (max-width:850px){.console{grid-template-columns:178px minmax(0,1fr)}.console>aside strong{padding:0 4px;font-size:14px;gap:6px}.console-nav a{padding-inline:8px}}
+@media(min-width:641px){.console .console-mobile{display:none}.console.compact{grid-template-columns:72px minmax(0,1fr)}.compact>aside :is(span,small){display:none}.compact>aside nav>div+div{border-top:1px solid #e6e8ed;padding-top:8px;margin-top:8px}}
+@media(max-width:640px){.console{display:block}.console>aside,.console .console-wide{display:none}.console-nav a{min-height:44px}.console-body>header{gap:4px;padding:0 6px}.console-body>header h1{font-size:15px}.console-body summary{padding-inline:6px;gap:5px}}
+.dialog.console-drawer{inset:0 auto 0 0;transform:none;width:min(310px,90vw);height:100dvh;max-height:100dvh;border-radius:0 14px 14px 0;overflow-y:auto;padding:20px 14px}
+.console-nav a:focus-visible{outline:2px solid #165fc9;outline-offset:-2px}
+.connection-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,345px),1fr));gap:24px;align-items:start}
+.connection-grid form{border:1px solid #e6e8ed;border-radius:12px;padding:18px;min-width:0}
+.connection-grid .connection-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:14px;min-inline-size:0;margin:0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2)}
+.connection-grid .connection-fields>*,.connection-grid label{min-width:0;overflow-wrap:anywhere}
+.connection-grid .connection-fields legend{padding-inline:6px;font-weight:600;font-size:13px}
+.connection-grid input:not([type=checkbox]){width:100%;min-width:0;max-width:100%}
+.connection-grid .connection-clear{display:flex;align-items:center;gap:8px;margin-top:8px;font-weight:400}
+.connection-grid .connection-actions{display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:10px}
+.connection-grid .connection-actions .button{max-width:100%;white-space:normal;height:auto;min-height:40px}
+.connection-grid .connection-actions small{flex-basis:100%;overflow-wrap:anywhere}
+.connection-grid .connection-diagnostic{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
+.connection-grid .connection-diagnostic p{margin:4px 0}
+.telegram-account-entry{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.telegram-account-entry p{margin:0;max-width:72ch}
+.telegram-account-summary{display:grid;gap:10px;border:1px solid var(--line);border-radius:12px;padding:16px;overflow-wrap:anywhere}
+.console main a.button.primary{color:white}.console-stats svg{display:inline;margin-right:8px;width:18px;height:18px;vertical-align:middle}
+.source-heading,.source-toolbar,.source-identity,.source-route,.source-setup-footer{display:flex;align-items:center;gap:12px;min-width:0}
+.overview-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}.overview-metrics>a{display:grid;gap:9px;border:1px solid var(--line);border-radius:14px;padding:18px;color:var(--ink)!important}.overview-metrics>a>span{display:flex;align-items:center;gap:8px}.overview-metrics strong{font-size:26px;font-variant-numeric:tabular-nums}.overview-metrics svg{color:#165fc9}.overview-recent{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;padding:16px 20px;border-top:1px solid var(--line)}.overview-recent small{display:block}.overview-recent>span{font-size:12px;color:var(--ink-3)}
+/* Telegram settings and login have their own measure. Other editors keep their grids. */
+.telegram-accounts-page{width:100%;max-width:940px;margin-inline:auto;gap:20px}
+.service-connections-page{width:100%;max-width:1100px;margin-inline:auto;gap:20px}
+.telegram-accounts-page .telegram-account-entry{display:block}
+.telegram-accounts-page .telegram-account-entry h2{font-size:18px;margin-bottom:6px}
+.telegram-form-actions{display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:8px;margin:0}
+.telegram-accounts-page .telegram-channel-settings .route-fields{grid-template-columns:minmax(0,1fr);max-width:100%;min-inline-size:0;gap:12px;padding:18px}
+.telegram-accounts-page .telegram-channel-settings .route-fields>label{width:100%;max-width:420px}
+.telegram-accounts-page .telegram-channel-settings .route-fields>small{max-width:68ch}
+.telegram-accounts-page .telegram-channel-settings legend{font-size:13px;letter-spacing:0;text-transform:none}
+.telegram-accounts-page .telegram-channel-settings p{margin:0}
+.telegram-accounts-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.telegram-accounts-toolbar h2{font-size:18px;margin:0;letter-spacing:0}
+.telegram-accounts-toolbar .button.primary{background:#165fc9;border-color:#165fc9;color:white}
+.telegram-accounts-toolbar .button.primary:hover:not(:disabled){background:#124fa7;border-color:#124fa7}
+.telegram-accounts-list{min-width:0;border-block:1px solid var(--line)}
+.telegram-accounts-table caption{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.telegram-accounts-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:13px}
+.telegram-accounts-table th,.telegram-accounts-table td{text-align:left;vertical-align:middle;padding:12px 10px;overflow-wrap:anywhere;border-bottom:1px solid var(--line);white-space:normal}
+.telegram-accounts-table th{font-weight:600;color:var(--ink-2);background:var(--surface-2)}
+.telegram-accounts-table th:last-child,.telegram-accounts-table td:last-child{text-align:right;width:90px}
+.telegram-accounts-table tbody tr:last-child td{border-bottom:0}
+.telegram-accounts-table small,.telegram-account-bindings a{display:block;margin-top:4px}
+.telegram-accounts-table .telegram-account-mobile-name{display:none}
+.telegram-accounts-page .telegram-account-delete,.telegram-account-remove-dialog .telegram-account-delete{color:#b42332;border-color:#e8b2b9;background:transparent;gap:5px;min-height:32px;height:auto;padding:5px 9px;font-size:12px;white-space:normal}
+.telegram-accounts-page .telegram-account-delete:hover,.telegram-account-remove-dialog .telegram-account-delete:hover{background:#fff1f2}
+.telegram-accounts-page .telegram-account-delete:focus-visible,.telegram-account-remove-dialog .telegram-account-delete:focus-visible{outline:3px solid #7faff2;outline-offset:3px}
+.telegram-session-state{color:var(--ink-2)}.telegram-session-state.invalid{color:#b42332}.telegram-session-state.authorized{color:#24633f}
+.telegram-accounts-page .telegram-accounts-secondary{margin:0;border-top:1px solid var(--line);padding-top:14px;position:static}
+.telegram-accounts-page .telegram-accounts-secondary>summary{display:flex;justify-content:flex-start;padding:4px 0;font-size:13px}
+.telegram-accounts-page .telegram-accounts-secondary>.telegram-channel-settings{display:grid;position:static;min-width:0;margin-top:12px;padding:0;gap:14px;border:0;border-radius:0;background:transparent;box-shadow:none}
+.telegram-accounts-page .telegram-channel-settings .route-fields{padding:12px 0;border:0;border-radius:0;background:transparent;gap:10px}
+.telegram-accounts-page .telegram-channel-settings .button{min-height:34px;height:auto;font-size:13px;white-space:normal}
+.telegram-accounts-empty{padding:24px 10px;margin:0;color:var(--ink-2)}
+.dialog.telegram-account-remove-dialog{width:min(480px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto}
+.telegram-account-remove-dialog .telegram-removal-choice{display:flex;align-items:flex-start;gap:9px;font-size:13px;min-height:44px}
+.telegram-account-remove-dialog input[type=checkbox]{flex:none;width:16px;height:16px;margin-top:3px}
+@media(max-width:600px){
+  .telegram-accounts-table .telegram-account-name{display:none}
+  .telegram-accounts-table .telegram-account-mobile-name{display:block}
+  .telegram-accounts-table th,.telegram-accounts-table td{padding:10px 5px;font-size:12px}
+  .telegram-accounts-table th:last-child,.telegram-accounts-table td:last-child{width:74px}
+  .telegram-accounts-toolbar .button{min-height:44px}
+  .telegram-accounts-page .telegram-account-delete,.telegram-account-remove-dialog .telegram-account-delete{min-height:44px}
+  .telegram-accounts-table .telegram-account-bindings{width:24%}
+}
+.telegram-application{align-content:start}
+.telegram-application h2{font-size:16px;letter-spacing:0;margin:0}
+.telegram-api-modes{border:0;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:10px 18px;min-inline-size:0}
+.telegram-api-modes legend{font-size:13px;font-weight:600;margin-bottom:7px}
+.telegram-application .telegram-api-modes label{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:13px;font-weight:500}
+.telegram-api-modes input[type=radio]{width:16px;height:16px;accent-color:#165fc9;margin:0;flex-shrink:0}
+.telegram-api-inputs{display:grid;grid-template-columns:minmax(120px,180px) minmax(0,380px);gap:12px;align-items:end;max-width:100%}
+.telegram-api-inputs label{min-width:0}.telegram-api-inputs input{width:100%;min-width:0}
+.telegram-application .telegram-enable{display:inline-flex;align-items:center;justify-self:start;gap:8px;position:relative;min-height:44px;font-size:13px;cursor:pointer;font-weight:500}
+.telegram-enable input[role=switch]{position:absolute;opacity:0;width:36px;height:44px;margin:0;inset:0 auto auto 0;cursor:pointer}
+.telegram-switch-track{display:inline-block;position:relative;flex:none;width:36px;height:20px;border:1px solid #8b96a7;border-radius:20px;background:#c8ced7;pointer-events:none}
+.telegram-switch-track::after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:white;box-shadow:0 1px 2px #0002}
+.telegram-enable input:checked+.telegram-switch-track{background:#165fc9;border-color:#165fc9}
+.telegram-enable input:checked+.telegram-switch-track::after{transform:translateX(16px)}
+.telegram-enable input:focus-visible+.telegram-switch-track{outline:3px solid #7faff2;outline-offset:3px}
+.telegram-enable:has(input:disabled){opacity:.55;cursor:default}
+.dialog.telegram-login-dialog{width:min(432px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:22px}
+.telegram-login-dialog .telegram-account-summary{border:0;padding:0}
+.telegram-login-dialog .telegram-api-inputs{grid-template-columns:minmax(0,1fr)}
+.telegram-login-dialog .telegram-api-id{max-width:180px}
+.telegram-login-dialog .telegram-login-methods{display:flex;gap:4px;padding:4px;border-radius:10px;background:#f0f3f7}
+.telegram-login-dialog .telegram-login-methods .button{flex:1;min-width:0;border:1px solid transparent;background:transparent;color:#384458;box-shadow:none;white-space:normal}
+.telegram-login-dialog .telegram-login-methods .button[aria-pressed=true]{background:#165fc9;border-color:#165fc9;color:#fff}
+.telegram-login-dialog .telegram-login-methods .button:disabled{opacity:.45;background:#e4e8ef;border-color:#d7dde7;color:#687487;cursor:not-allowed}
+.telegram-login-dialog .button:focus-visible{outline:3px solid #7faff2;outline-offset:2px}
+.telegram-login-dialog .actions{margin-left:0;width:100%;justify-content:center;gap:8px}
+.telegram-login-dialog .route-form>label,.telegram-login-dialog .route-form input{width:100%;min-width:0}
+.telegram-login-dialog .telegram-api-modes label,.telegram-login-dialog .telegram-enable{width:auto}
+.telegram-login-dialog .telegram-api-modes input[type=radio]{width:16px}
+.telegram-login-dialog .telegram-enable input[role=switch]{width:36px}
+.telegram-login-dialog .topic-state{display:grid;gap:10px}
+.telegram-login-dialog img{display:block;margin-inline:auto;max-width:100%}
+.intake-history-results>.intake-history-more{display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:10px}
+.intake-history-more>.button{flex:0 0 auto;width:auto;justify-self:start;white-space:normal}
+.telegram-bot-settings h2{font-size:16px;margin:0}
+.telegram-bot-settings .telegram-bot-token{width:100%;max-width:520px}
+.telegram-bot-settings .telegram-bot-token input{width:100%;min-width:0}
+@media(max-width:680px){.telegram-api-inputs{grid-template-columns:minmax(0,1fr)}.telegram-api-inputs .telegram-api-id{max-width:180px}.telegram-accounts-page,.service-connections-page{gap:16px}.dialog.telegram-login-dialog{padding:18px}}
+.source-heading{justify-content:space-between;margin-bottom:8px}.source-heading h2{font-size:25px;letter-spacing:-.035em}
+.source-directory{border:1px solid var(--line);border-radius:16px;overflow:hidden}.source-toolbar{justify-content:space-between;flex-wrap:wrap;padding:16px 20px}
+.source-search{display:flex!important;align-items:center;position:relative;max-width:100%;width:240px}.source-search svg{position:absolute;left:10px;color:var(--ink-3)}.source-search input{padding-left:34px;width:100%;min-width:0}
+.source-row{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto;align-items:center;gap:16px;padding:20px;border-top:1px solid var(--line)}
+.source-avatar{width:38px;height:38px;border-radius:11px;background:#e4ecfa;color:#234a81;display:grid;place-items:center;flex-shrink:0;font-weight:600}.source-identity>div,.source-identity>span:last-child{min-width:0}.source-identity small{display:block;margin-top:3px}.source-route small{display:block}.source-route svg{flex-shrink:0;color:var(--ink-3)}.source-empty{padding:40px 20px;text-align:center}
+.source-setup-dialog.dialog{display:flex;flex-direction:column;width:min(610px,calc(100% - 32px));max-height:92dvh;padding:20px 0 0;overflow:hidden}
+.source-setup-dialog>h2,.source-setup-dialog>p{padding-inline:22px}.source-setup-dialog>h2{padding-right:54px}.source-setup-dialog>p{margin-bottom:12px}
+.source-steps{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 22px 16px;color:var(--ink-3);font-size:12px;flex-shrink:0}
+.source-steps span{display:flex;align-items:center;gap:5px}.source-steps i{display:grid;place-items:center;font-style:normal;background:var(--surface-2);width:22px;height:22px;border-radius:50%}.source-steps [aria-current]{color:#165fc9;font-weight:600}.source-steps [aria-current] i{background:#165fc9;color:white}
+.source-setup-scroll{overflow:auto;padding:4px 22px 20px;min-height:0;overscroll-behavior:contain}.source-setup-scroll .source-toolbar{padding:0}.source-candidates{display:grid;gap:6px;max-height:248px;overflow:auto;padding:3px}.source-candidate.button{justify-content:space-between;text-align:left;white-space:normal;min-height:59px;padding:9px 12px;max-width:100%}.source-candidate[aria-pressed=true]{background:#f4f8ff;border-color:#4788ee;color:#165fc9;box-shadow:none}.source-candidate .source-identity{flex:1}.source-setup-scroll input{min-width:0;max-width:100%}.source-setup-scroll details>summary{color:#165fc9;cursor:pointer;font-size:13px}.source-setup-footer{border-top:1px solid var(--line);padding:14px 22px;justify-content:flex-end;flex-wrap:wrap;flex-shrink:0}.source-range{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:840px){.source-row{grid-template-columns:1fr auto}.source-row .source-route{grid-row:2;grid-column:1/-1}.source-toolbar{padding:14px}.source-setup-footer .button{min-height:44px}}
+@media(max-width:620px){.source-setup-dialog.dialog{position:fixed;top:auto;left:0;bottom:0;transform:none;width:100%;max-height:96dvh;border-radius:18px 18px 0 0}.source-setup-scroll{padding-inline:14px}.source-steps{padding-inline:14px}.source-setup-footer{padding:14px 14px calc(14px + env(safe-area-inset-bottom))}.source-toolbar .source-search,.source-toolbar .segments{width:100%}.source-toolbar .segments>.button{flex:1}.source-heading h2{font-size:21px}.source-setup-scroll input,.source-setup-scroll select{font-size:16px}}

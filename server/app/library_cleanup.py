@@ -1,0 +1,279 @@
+"""Administrator-only library changes. Each confirmation names one inspected version."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import stat
+import time
+from contextlib import ExitStack, contextmanager
+from typing import Literal
+from uuid import UUID, uuid4
+
+import psycopg
+from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from . import store
+from .assets_api import CacheDirLocator
+from .intake.store import collection_key
+from .media_preview.original import PreviewFailed, expected_original
+from .telegram.jobs import PgOriginalJobs, hold_history
+
+log = logging.getLogger(__name__)
+MAX_ITEMS = 100
+Action = Literal['remove', 'cache']
+
+
+class Target(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: UUID
+    proof: str | None = Field(None, pattern=r'^[0-9]{10}:[0-9a-f]{64}$')
+
+
+class Batch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Action
+    items: list[Target] = Field(min_length=1, max_length=MAX_ITEMS)
+
+    @model_validator(mode='after')
+    def unique_ids(self):
+        if len({item.id for item in self.items}) != len(self.items):
+            raise ValueError('素材 ID 不能重复。')
+        return self
+
+
+class Skip(Exception):
+    pass
+
+
+@contextmanager
+def reader(db, asset_id):
+    # Dedicated connection: no idle transaction during a Range stream. Closing releases the lock.
+    with db() as conn:
+        conn.execute('SELECT pg_advisory_lock_shared(hashtextextended(%s, 0))',
+                     (f'wvb-library-reader:{asset_id}',))
+        if conn.execute('SELECT 1 FROM intake_assets WHERE id=%s AND trashed_at IS NOT NULL', (asset_id,)).fetchone():
+            raise HTTPException(409, '素材已移除。')
+        yield
+
+
+def _check_use(conn, asset_id, row, *, removing):
+    chat, message = row['source_chat_id'], row['source_message_id']
+    if chat is not None:
+        if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked',
+                            (collection_key(chat, message),)).fetchone()['locked']:
+            raise Skip('来源正在登记采集任务')
+        if not hold_history(conn, chat, message, apply=removing):
+            raise Skip('采集任务正在执行或等待重试')
+    if conn.execute("SELECT 1 FROM intake_receipts WHERE asset_id=%s AND status='pending' AND lane NOT IN ('forward','resend') "
+                    "UNION ALL SELECT 1 FROM asset_titles WHERE asset_id=%s AND (queued OR state='running') "
+                    "UNION ALL SELECT 1 FROM telegram_intake_events e JOIN intake_receipts r "
+                    "ON r.dedupe_key=concat('bot:',e.bot_id,':',e.chat_id,':',e.message_id) "
+                    "WHERE e.kind='dm' AND e.state='queued' AND r.asset_id=%s LIMIT 1",
+                    (asset_id, asset_id, asset_id)).fetchone():
+        raise Skip('收片、回执核对或标题同步中')
+    if conn.execute("SELECT 1 FROM telegram_original_jobs WHERE asset_id=%s AND state IN ('queued','claimed')",
+                    (asset_id,)).fetchone():
+        raise Skip('原片正在下载或等待下载')
+    if store.has_unfinished_media_use(conn, asset_id):
+        raise Skip('发布任务尚未完成')
+    # Older episodes can have non-UUID references. Never cast arbitrary text to uuid.
+    if conn.execute("SELECT 1 FROM episodes WHERE asset_id=%s OR lower(replace(asset_id,'-',''))=%s LIMIT 1",
+                    (str(asset_id), asset_id.hex)).fetchone():
+        raise Skip('被单片或合集草稿引用')
+
+
+def _lock(conn, asset_id, *, removing):
+    # Never compete with a queued worker's nonblocking claim or promotion lock.
+    if conn.execute("SELECT 1 FROM telegram_original_jobs WHERE asset_id=%s AND state IN ('queued','claimed')",
+                    (asset_id,)).fetchone():
+        raise Skip('原片正在下载或等待下载')
+    if not store.lock_media_retention(conn, str(asset_id), wait=False):
+        raise Skip('素材正在更新或清理')
+    if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked',
+                        (f'wvb-library-reader:{asset_id}',)).fetchone()['locked']:
+        raise Skip('素材正在读取')
+    row = conn.execute('SELECT trashed_at, cleanup_revision, source_chat_id, source_message_id, media_kind '
+                       'FROM intake_assets WHERE id=%s FOR UPDATE NOWAIT', (asset_id,)).fetchone()
+    if not row:
+        raise Skip('素材不存在')
+    if row['trashed_at'] is not None:
+        raise Skip('素材已移除')
+    _check_use(conn, asset_id, row, removing=removing)
+    if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked',
+                        (f'wvb-telegram-original:{asset_id}',)).fetchone()['locked']:
+        raise Skip('原片正在下载')
+    return row
+
+
+def _identity(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size <= 0:
+        raise Skip('不是独占的普通原片文件')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _directory(root, stack):
+    if os.name != 'posix' or not root.is_absolute() or '..' in root.parts or not root.name:
+        raise Skip('当前原片目录不支持安全清理')
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    directory = os.open('/', flags)
+    stack.callback(os.close, directory)
+    for part in root.parts[1:]:
+        directory = os.open(part, flags, dir_fd=directory)
+        stack.callback(os.close, directory)
+    return directory
+
+
+@contextmanager
+def _cache_file(cache, asset_id, jobs, *, optional=False):
+    if not isinstance(cache, CacheDirLocator):
+        if optional and cache is None:
+            yield None
+            return
+        raise Skip('未配置本地原片缓存')
+    with ExitStack() as stack:
+        try:
+            directory = _directory(cache.root, stack)
+        except FileNotFoundError:
+            if optional:
+                yield None
+                return
+            raise Skip('未缓存原片') from None
+        candidates = []
+        for path in cache.candidates(asset_id):
+            try:
+                info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            candidates.append((path, _identity(info)))
+        if not candidates:
+            if optional:
+                yield None
+                return
+            raise Skip('未缓存原片')
+        if len(candidates) != 1:
+            raise Skip('存在多个候选，无法确认归属')
+        path, identity = candidates[0]
+        job = jobs.get(asset_id)
+        verified = job and job['verified']
+        if not verified or verified.get('extension') != path.suffix or verified.get('size') != identity[2]:
+            raise Skip('缺少匹配的原片核验记录')
+        expected = expected_original(verified, jobs.frozen_identity(asset_id))
+        if not expected.get('checksum'):
+            raise Skip('缺少原片摘要')
+        if not os.access('.', os.W_OK, dir_fd=directory):
+            raise Skip('原片目录不可写')
+        import fcntl
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        file = stack.enter_context(os.fdopen(fd, 'rb'))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Skip('原片正在读取') from None
+        if _identity(os.fstat(fd)) != identity:
+            raise Skip('原片已变更')
+        yield directory, file, path.name, identity, expected['checksum']
+
+
+def _remove(conn, candidate):
+    directory, file, name, identity, checksum = candidate
+    if hashlib.file_digest(file, 'sha256').hexdigest() != checksum or _identity(os.fstat(file.fileno())) != identity:
+        raise Skip('原片与核验记录不一致，已保留')
+    # A long hash must not outlive the transaction owning the advisory and row locks.
+    conn.execute('SELECT 1')
+    if _identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity:
+        raise Skip('原片路径已变化，请重新检查')
+    # Move atomically to a fresh private directory before unlink. A swapped source is never deleted.
+    temp = f'.cleanup-{uuid4().hex}'
+    os.mkdir(temp, 0o700, dir_fd=directory)
+    try:
+        private = os.open(temp, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=directory)
+        try:
+            os.rename(name, name, src_dir_fd=directory, dst_dir_fd=private)
+            try:
+                moved = _identity(os.stat(name, dir_fd=private, follow_symlinks=False))
+                # rename changes ctime. The original descriptor is still pinned and locked.
+                if moved[:4] != identity[:4] or moved != _identity(os.fstat(file.fileno())):
+                    raise Skip('清理期间文件已变更')
+                os.unlink(name, dir_fd=private)
+            except BaseException:
+                # Never overwrite a new occupant when restoring the previous name.
+                try:
+                    os.link(name, name, src_dir_fd=private, dst_dir_fd=directory, follow_symlinks=False)
+                    os.unlink(name, dir_fd=private)
+                except FileExistsError:
+                    # A replacement appeared at the original name; leave the private inode isolated.
+                    pass
+                raise
+        finally:
+            os.close(private)
+    finally:
+        os.rmdir(temp, dir_fd=directory)
+
+
+def _one(conn, auth, cache, target, action, apply):
+    asset_id = target.id
+    with conn.transaction(), ExitStack() as stack:
+        row = _lock(conn, asset_id, removing=apply and action == 'remove')
+        candidate = None
+        if row['media_kind'] == 'video':
+            candidate = stack.enter_context(_cache_file(cache, asset_id, PgOriginalJobs(conn), optional=action == 'remove'))
+        elif action == 'cache':
+            raise Skip('不是视频素材')
+        size = candidate[3][2] if candidate else 0
+        now = int(time.time())
+        expiry = int(target.proof.split(':')[0]) if apply else now + 600
+        digest = repr(('library-cleanup-v1', expiry, action, asset_id, row['cleanup_revision'],
+                       candidate[2:] if candidate else None)).encode()
+        proof = f'{expiry}:{auth.sign_field_preview(digest)}'
+        if not apply:
+            return {'status': 'ready', 'bytes': size, 'proof': proof}
+        if expiry < now or not hmac.compare_digest(proof, target.proof):
+            raise Skip('预检已过期或素材已变化，请重新检查')
+        if candidate:
+            changed = conn.execute("UPDATE telegram_original_jobs SET state='missing', error=NULL "
+                                   "WHERE asset_id=%s AND state IN ('ready','failed','missing')", (asset_id,))
+            if changed.rowcount != 1:
+                raise Skip('原片任务已变化')
+        if action == 'remove':
+            conn.execute('UPDATE intake_assets SET cleanup_revision=cleanup_revision+1, '
+                         'trashed_at=clock_timestamp() WHERE id=%s', (asset_id,))
+            conn.execute('DELETE FROM asset_thumbnails WHERE asset_id=%s', (asset_id,))
+        if candidate:
+            _remove(conn, candidate)
+    return {'status': 'success', 'bytes': size}
+
+
+def cleanup_router(db, auth, cache):
+    router = APIRouter()
+
+    def process(phase, body, request):
+        auth.require(request)
+        apply = phase == 'apply'
+        if any((item.proof is not None) != apply for item in body.items):
+            raise HTTPException(422, '执行前必须先完成本次预检。')
+        items = []
+        with db() as conn:
+            for item in body.items:
+                try:
+                    result = _one(conn, auth, cache, item, body.action, apply)
+                except Skip as exc:
+                    result = {'status': 'skipped', 'reason': str(exc)}
+                except PreviewFailed:
+                    result = {'status': 'skipped', 'reason': '原片与冻结记录不一致'}
+                except psycopg.errors.LockNotAvailable:
+                    result = {'status': 'skipped', 'reason': '素材正由其他任务处理'}
+                except (OSError, psycopg.Error, ValueError):
+                    log.exception('Library %s %s failed for %s', phase, body.action, item.id)
+                    result = {'status': 'failed', 'reason': '无法确认结果，请刷新并检查数据库或缓存目录'}
+                items.append({'id': str(item.id), **result})
+        return {'action': body.action, 'items': items}
+
+    @router.post('/api/assets/cleanup/{phase}')
+    async def cleanup(phase: Literal['preview', 'apply'], body: Batch, request: Request):
+        return await run_in_threadpool(process, phase, body, request)
+
+    return router

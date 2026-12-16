@@ -1,0 +1,844 @@
+import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import type {ChangeEvent, DragEvent, KeyboardEvent, ReactNode} from 'react';
+import {createRoot} from 'react-dom/client';
+import {AlertCircle,ArrowDown,ArrowUp,Check,Film,FolderOpen,GripVertical,ImagePlus,Images,Pencil,RotateCcw,Save,Search,Send,SlidersHorizontal,Upload,X} from 'lucide-react';
+import {channels,groups,itemIds,library,reorder,restore,draftKey,sampleCard,sourceById,sourceName,storageKey,time,topicName,loadTopics,frameLabel} from './model';
+import type {Card,Draft,Frame,Topic} from './model';
+import {Button,Modal} from './ui';
+import './style.css';
+import {useLibraryCleanup} from './library-cleanup';
+import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
+import type {LibraryCounts} from './persist';
+import {detectMode,listAssets,listServerDrafts,listSources,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
+import {readSession} from './admin-auth';
+import {useSyncExternalStore} from 'react';
+import {resolveRoute,subscribeRoute,writeRoute} from './app-routes';
+import {AppShell} from './app-shell';
+import {OverviewPage} from './pages/overview';
+import {SourcesPage} from './pages/sources';
+import {TelegramAccountsPage} from './pages/telegram-accounts';
+import {TasksPage} from './pages/collection-tasks';
+import {IntakePage} from './pages/intake';
+import {LibraryPage} from './pages/library';
+import {DraftsPage} from './pages/drafts';
+import {PublishQueuePage} from './pages/publish-queue';
+import {PublishHistoryPage} from './pages/publish-history';
+import {FieldRulesPage} from './pages/field-rules';
+import {ConnectionsPage,TelegramConnectionsPage} from './pages/connections';
+import {StoragePage,useStorage} from './pages/r2-buckets';
+import {OperationsPage} from './pages/operations';
+import type {AssetFilter,IntakeStatus,Mode,ServerAsset,ServerSource,TopicFetchStatus} from './persist';
+import {ImageSettings,PublishPreview,SharedImageSettings,WorkRoutes,loadSettings,summarizeDestination} from './routes';
+import type {Overrides} from './routes';
+import {readImageDefaults} from './publication-api';
+import type {SharedImageDefaults} from './publication-api';
+import {PublishOptions,PushSettings,useSiteDirectory} from './push';
+import {PointInput,PointSource,useTimepoints} from './timepoints';
+import {AssetTitleEditor,AssetTitleStatus} from './asset-title';
+import {AssetFieldsEditor} from './asset-fields-editor';
+import {FieldRulesBatch,FieldRulesSettings} from './field-rules';
+import {latestAssetTitle,startAssetTitleRequest,updateKnownAssetTitle} from './asset-title-state';
+import type {AssetTitleSnapshot,KnownAsset} from './asset-title-state';
+
+type Dimension='all'|'channel'|'group';
+type AssetStatus='idle'|'loading'|'ready'|'more'|'auth_required'|'auth_not_configured'|'error';
+type TopicState={key:string;items:Topic[];status:TopicFetchStatus|'ready';message:string;stale:boolean};
+const ORIGIN_LABEL:Record<string,string>={bot_dm:'Bot 私聊收件',relay:'直接投到中转频道',source:'来源采集'};
+const DELIVERY:Record<string,string>={pending:'投递中',unknown:'结果未知，待核对',absent:'核对为未送达',permission_denied:'权限拒绝',content_protected:'内容受保护',unsupported_form:'发送形式不支持'};
+function cardOfAsset(a:ServerAsset):Card{
+  const d=a.delivery;
+  return {id:a.id,title:a.title,source:a.sourceId??'',sourceName:a.sourceName??ORIGIN_LABEL[a.origin]??'来源不明',kind:a.sourceKind,
+    topicId:a.topicId??undefined,received:a.receivedAt?a.receivedAt.slice(0,10):'',still:'',
+    duration:(a.media.durationMs??0)/1000,real:true,note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
+}
+const unloaded=(id:string):Card=>({id,title:`素材 ${id.slice(0,8)}`,source:'',sourceName:'未在当前列表中',kind:null,received:'',still:'',duration:0,real:true});
+function sourceStrip(st:IntakeStatus|null){
+  if(!st)return '正在读取服务器的收片状态…';
+  const on=(v:string)=>v==='not_configured'?'未接入':'已接入';
+  const labels:Record<string,string>={online:'在线',offline:'无近期心跳',not_configured:'未接入',
+    disabled:'未启用',incomplete:'配置未齐，请查看服务连接',stale:'等待最新配置心跳',
+    no_accounts:'在线，暂无可领取账号',partial:'在线，部分来源可领取',unavailable:'状态暂不可读'};
+  return `素材来自服务器登记的收片（${st.store==='postgres'?'PostgreSQL':'进程内存储'}），已配置来源 ${st.sources.configured} 个 · 采集 Worker ${labels[st.transports.source]??on(st.transports.source)} · Bot ${labels[st.transports.bot]??on(st.transports.bot)} · 话题读取${on(st.transports.topics)}`;
+}
+import {targetForSlot,type DraftTarget as Target} from './persist';
+const targetKey=(t:Target)=>slotOf(t.kind==='single'?t.id:null,t.id);
+const resumeKey=`${storageKey}:open-editor`;
+
+function rememberEditor(target:Target|null){
+  try{
+    if(target)localStorage.setItem(resumeKey,targetKey(target));
+    else localStorage.removeItem(resumeKey);
+  }catch{/* An optional reopen pointer must not prevent editing or saving. */}
+}
+
+function savedEditor():Target|null{
+  try{
+    const key=localStorage.getItem(resumeKey);
+    if(key==='collection'&&restore())return {kind:'collection'};
+    if(key?.startsWith('single:')){
+      const id=key.slice(7);
+      if(itemIds.includes(id)&&restore(id))return {kind:'single',id};
+    }
+  }catch{/* Storage may be unavailable. */}
+  return null;
+}
+
+function Controls({name,index,count,move}:{name:string;index:number;count:number;move:(to:number)=>void}){
+  return <div className="sort-controls"><Button className="icon" variant="ghost" aria-label={`${name}前移`} disabled={!index} onClick={()=>move(index-1)}><ArrowUp size={14}/></Button><Button className="icon" variant="ghost" aria-label={`${name}后移`} disabled={index===count-1} onClick={()=>move(index+1)}><ArrowDown size={14}/></Button></div>;
+}
+function sortable(kind:string,id:string,drop:(id:string)=>void){return {
+  onDragStart:(e:DragEvent)=>{e.dataTransfer.setData(`application/x-winter-${kind}`,id);e.dataTransfer.effectAllowed='move'},
+  onDragOver:(e:DragEvent)=>{if(e.dataTransfer.types.includes(`application/x-winter-${kind}`))e.preventDefault()},
+  onDrop:(e:DragEvent)=>{e.preventDefault();const from=e.dataTransfer.getData(`application/x-winter-${kind}`);if(from)drop(from)},
+}}
+/** ← → on a focused gallery card reorders it; dragging is the pointer equivalent. */
+function keySort(index:number,count:number,move:(to:number)=>void){
+  return (e:KeyboardEvent)=>{if(e.target!==e.currentTarget)return;if(e.key==='ArrowLeft'&&index>0){e.preventDefault();move(index-1)}else if(e.key==='ArrowRight'&&index<count-1){e.preventDefault();move(index+1)}};
+}
+function App(){
+  const hash=useSyncExternalStore(subscribeRoute,()=>location.hash);
+  const {page,query}=resolveRoute(hash);
+  const [localDimension,setLocalDimension]=useState<Dimension>('all');
+  const [localChannel,setLocalChannel]=useState('');
+  const [localGroup,setLocalGroup]=useState('');
+  const [localTopic,setLocalTopic]=useState('');
+  const [topicState,setTopicState]=useState<TopicState|null>(null);
+  const [attempt,setAttempt]=useState(0);
+  const [serverSources,setServerSources]=useState<ServerSource[]>([]);
+  const [sourceError,setSourceError]=useState('');
+  const [sourcesLoading,setSourcesLoading]=useState(false);
+  const [sourceAttempt,setSourceAttempt]=useState(0);
+  const [authenticated,setAuthenticated]=useState(false);
+  // Formal mode: the grid is the server's registered intake, one page at a time.
+  const [assetIds,setAssetIds]=useState<string[]>([]);
+  const [assetView,setAssetView]=useState<{key:string;next:string|null;status:AssetStatus;error:string;counts?:LibraryCounts}|null>(null);
+  const [assetAttempt,setAssetAttempt]=useState(0);
+  const [sessionAttempt,setSessionAttempt]=useState(0);
+  // Every server asset seen this session, so picks made under another filter keep their titles.
+  const [known,setKnown]=useState<Map<string,KnownAsset>>(new Map());
+  const [intake,setIntake]=useState<IntakeStatus|null>(null);
+  const assetRequest=useRef<(AbortController&{paging:boolean})|null>(null);
+  const [settings,setSettings]=useState(loadSettings);
+  const [sharedSettings,setSharedSettings]=useState<SharedImageDefaults|null>(null);
+  const [sharedSettingsError,setSharedSettingsError]=useState('');
+  const [sharedSettingsAttempt,setSharedSettingsAttempt]=useState(0);
+  const [picked,setPicked]=useState<string[]>([]);
+  const [savedTick,setSavedTick]=useState(0);
+  const [target,setTarget]=useState<Target|null>(null);
+  const [drafts,setDrafts]=useState<Record<string,Draft>>({});
+  const [draft,setDraft]=useState<Draft|null>(null);
+  const publishChoices=useRef(new Map<string,boolean>());
+  const [publicMode,setPublicMode]=useState(false);
+  const [active,setActive]=useState('');
+  const [raw,setRaw]=useState<Record<string,string>>({});
+  const [busy,setBusy]=useState(false);
+  const [dirty,setDirty]=useState(false);
+  const [notice,setNotice]=useState('');
+  const [issue,setIssue]=useState('');
+  const [resetOpen,setResetOpen]=useState(false);
+  const [mode,setMode]=useState<Mode|null>(null);
+  // Server mode: slot -> saved version on the server, and the version each open draft was based on.
+  const [serverVersions,setServerVersions]=useState<Map<string,number>>(new Map());
+  const [bases,setBases]=useState<Record<string,number|null>>({});
+  const editorRequest=useRef(0);
+  const opener=useRef<HTMLElement|null>(null);
+  // Targets with unsaved edits, so reopening an in-memory draft keeps its 未保存 state honest.
+  const dirtyKeys=useRef<Set<string>>(new Set());
+  const server=mode?.kind==='server';
+  const formal=mode?.kind==='server'&&mode.ok;
+  const signedIn=formal&&authenticated;
+  const storage=useStorage(page==='settings/buckets'||page==='settings/media',signedIn);
+  const source=page==='library'?query.get('source')??'':'';
+  const kind=serverSources.find(s=>s.id===source)?.kind??query.get('dimension');
+  const dimension:Dimension=server?kind==='channel'||kind==='group'?kind:'all':localDimension;
+  const channelId=server?dimension==='channel'?source:'':localChannel;
+  const groupId=server?dimension==='group'?source:'':localGroup;
+  const topicId=server?query.get('topic')??'':localTopic;
+  function changeFilter(key:string,value:string){
+    if(key==='dimension')query.delete('source');
+    if(key==='source'||key==='dimension'){query.delete('batch');query.delete('topic')}
+    value?query.set(key,value):query.delete(key);
+    writeRoute('library',query);
+  }
+  const setDimension=server?(v:Dimension)=>changeFilter('dimension',v):setLocalDimension;
+  const setChannelId=server?(v:string)=>changeFilter('source',v):setLocalChannel;
+  const setGroupId=server?(v:string)=>changeFilter('source',v):setLocalGroup;
+  const setTopicId=server?(v:string)=>changeFilter('topic',v):setLocalTopic;
+  const acceptSharedSettings=useCallback((value:SharedImageDefaults)=>{
+    setSharedSettings(previous=>previous&&previous.defaultsRevision>value.defaultsRevision?previous:value);
+    setSharedSettingsError('');
+  },[]);
+  useEffect(()=>{
+    const view=storage.view;
+    if(signedIn&&view?.media)acceptSharedSettings({defaultsRevision:view.defaultsRevision,cover:view.media.cover,shots:view.media.shots});
+  },[storage.view,signedIn,acceptSharedSettings]);
+  useEffect(()=>{
+    if(!signedIn){publishChoices.current.clear();setSharedSettings(null);setSharedSettingsError('');return}
+    const abort=new AbortController();
+    readImageDefaults(abort.signal).then(result=>{
+      if(!abort.signal.aborted)acceptSharedSettings(result);
+    }).catch(reason=>{
+      if(!abort.signal.aborted)setSharedSettingsError(reason instanceof Error?reason.message:'无法读取共享图片默认值。');
+    });
+    return ()=>abort.abort();
+  },[signedIn,target,sharedSettingsAttempt,acceptSharedSettings]);
+  useEffect(()=>{if(!target)return;const k=targetKey(target);if(dirty)dirtyKeys.current.add(k);else dirtyKeys.current.delete(k)},[dirty,target]);
+
+  useEffect(()=>{
+    let live=true;
+    detectMode().then(m=>{
+      if(!live)return;
+      setMode(m);
+      if(m.kind==='local'){
+        const saved=savedEditor();
+        if(saved)void openTarget(saved);
+      }
+      if(m.kind==='server')document.title='视频中转工作台';
+    });
+    return ()=>{live=false};
+  },[]);
+
+  useEffect(()=>{
+    if(!formal)return;
+    let live=true;
+    const fail=(e:Error)=>{if(live)setIssue(e.message)};
+    let timer:ReturnType<typeof setTimeout>;
+    const refreshIntake=()=>void readIntakeStatus().then(status=>{if(live)setIntake(status)}).catch((e:Error)=>{
+      if(!live)return;
+      setIntake(previous=>previous&&{...previous,transports:{...previous.transports,source:'unavailable',bot:'unavailable'}});
+      if('status' in e&&e.status===401){clearTelegramThumbnails();location.replace('/');return}
+      if(!timer)fail(e);
+    }).finally(()=>{if(live)timer=setTimeout(refreshIntake,20000)});
+    void readSession().then(session=>{
+      if(!live)return;
+      setSourcesLoading(session.authenticated);
+      setAuthenticated(session.authenticated);
+      if(!session.authenticated){clearTelegramThumbnails();location.replace('/');return}
+      refreshIntake();
+      void listServerDrafts().then(list=>{if(live)setServerVersions(list)}).catch(fail);
+    }).catch(fail);
+    return ()=>{live=false;clearTimeout(timer)};
+  },[formal,sessionAttempt]);
+
+  useEffect(()=>{
+    if(!formal||!authenticated)return;
+    let live=true;
+    setSourcesLoading(true);
+    setSourceError('');
+    void listSources().then(list=>{if(live)setServerSources(list)}).catch(error=>{
+      if(live){setServerSources([]);setSourceError((error as Error).message)}
+    }).finally(()=>{if(live)setSourcesLoading(false)});
+    return ()=>{live=false};
+  },[formal,authenticated,sessionAttempt,sourceAttempt]);
+
+  const hasTopicPicker=(!server&&dimension==='group')||(dimension==='group'&&serverSources.some(source=>source.id===groupId&&source.topics==='forum'));
+  const topicKey=hasTopicPicker&&groupId?JSON.stringify([groupId,attempt,sessionAttempt,server]):'';
+  const currentTopics=topicState?.key===topicKey?topicState:null;
+  const topics=currentTopics?.items??[];
+  const topicStatus=currentTopics?.status??(topicKey?'loading':'idle');
+  const topicError=currentTopics?.message??'';
+  const topicStale=currentTopics?.stale??false;
+  useEffect(()=>{
+    if(!topicKey){setTopicState(null);return}
+    const controller=new AbortController();
+    const show=(result:Omit<TopicState,'key'>)=>{if(!controller.signal.aborted)setTopicState({key:topicKey,...result})};
+    const fail=(e:Error)=>show({items:[],status:'error',message:e.message,stale:false});
+    if(server){
+      void loadServerTopics(groupId,attempt>0,controller.signal)
+        .then(r=>show({items:r.topics,stale:r.stale,status:r.status==='ok'?'ready':r.status,
+          message:r.status==='rate_limited'&&r.retryAfter?`${r.message}（约 ${r.retryAfter} 秒后可重试）`:r.message}))
+        .catch(fail);
+    }else{
+      void loadTopics(groupId).then(list=>show({items:list,status:'ready',message:'',stale:false})).catch(fail);
+    }
+    return ()=>controller.abort();
+  },[topicKey,groupId,attempt,server]);
+
+  // The server filters by configured source id and stable topic id. A filter change starts a new query and the
+  // guard drops whatever the old one still returns; "load more" checks the same key before appending.
+  const filter:AssetFilter=dimension==='channel'?{dimension,source:channelId||undefined}
+    :dimension==='group'?{dimension,source:groupId||undefined,topic:groupId&&topicId?topicId:undefined}:{dimension:'all'};
+  if(server&&page==='library')Object.assign(filter,{source:source||undefined,batch:query.get('batch')||undefined,q:query.get('q')||undefined,received:query.get('received')||undefined});
+  const filterKey=JSON.stringify(filter);
+  const assetKey=JSON.stringify([filterKey,assetAttempt,sessionAttempt]);
+  const currentAssets=assetView?.key===assetKey?assetView:null;
+  const assetStatus=currentAssets?.status??'idle';
+  const assetNext=currentAssets?.next??null;
+  const assetError=currentAssets?.error??'';
+  const remember=(items:ServerAsset[],request:number)=>setKnown(previous=>{
+    const next=new Map(previous);
+    for(const asset of items){
+      const current=next.get(asset.id);
+      const title=asset.titleSync?latestAssetTitle(current?.title,{value:asset.titleSync,request}):current?.title;
+      next.set(asset.id,{asset,title,sourceText:asset.media.caption});
+    }
+    return next;
+  });
+  const updateAssetTitle=useCallback((id:string,incoming:AssetTitleSnapshot,sourceText:string|null)=>{
+    setKnown(previous=>updateKnownAssetTitle(previous,id,incoming,sourceText));
+  },[]);
+  useEffect(()=>{
+    if(!signedIn||page!=='library')return;
+    const controller=Object.assign(new AbortController(),{paging:false});
+    const request=startAssetTitleRequest();
+    assetRequest.current=controller;
+    setAssetIds([]);
+    setAssetView({key:assetKey,next:null,status:'loading',error:''});
+    void listAssets(JSON.parse(filterKey),null,controller.signal).then(page=>{
+      if(controller.signal.aborted)return;
+      if(page.status==='ok'){
+        remember(page.items,request);setAssetIds(page.items.map(item=>item.id));setAssetView({key:assetKey,next:page.next,status:'ready',error:'',counts:page.counts});
+      }else setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+    });
+    return ()=>controller.abort();
+  },[signedIn,filterKey,assetKey,page]);
+  const loadMore=async()=>{
+    const controller=assetRequest.current;
+    if(!controller||controller.paging||!currentAssets||!assetNext||assetStatus!=='ready')return;
+    controller.paging=true;
+    const request=startAssetTitleRequest();
+    setAssetView({...currentAssets,status:'more'});
+    const page=await listAssets(filter,assetNext,controller.signal);
+    if(controller.signal.aborted)return;
+    controller.paging=false;
+    if(page.status==='ok'){
+      remember(page.items,request);setAssetIds(ids=>[...new Set([...ids,...page.items.map(item=>item.id)])]);
+      setAssetView({key:assetKey,next:page.next,status:'ready',error:'',counts:page.counts});
+    }else setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+  };
+
+  useEffect(()=>{if(!target||!draft)return;const key=targetKey(target);setDrafts(m=>m[key]===draft?m:{...m,[key]:draft})},[draft,target]);
+
+  const savedIds=useMemo(()=>server
+    ?new Set([...serverVersions.keys()].filter(k=>k.startsWith('single:')).map(k=>k.slice(7)))
+    :new Set(itemIds.filter(id=>!!restore(id))),[savedTick,server,serverVersions]);
+  const savedCollection=useMemo(()=>server?serverVersions.has('collection'):!!restore(),[savedTick,server,serverVersions]);
+  const hasCollection=savedCollection||!!drafts.collection;
+  const draftCount=server?serverVersions.size:savedIds.size+(savedCollection?1:0);
+
+  const menu=(kind:'channel'|'group')=>server?serverSources.filter(s=>s.kind===kind):(kind==='channel'?channels:groups);
+  const channelOptions=menu('channel');
+  const groupOptions=menu('group');
+  const cardOf=(id:string):Card=>{
+    if(!server)return sampleCard(id);
+    const item=known.get(id);
+    const card=item?.asset?cardOfAsset(item.asset):unloaded(id);
+    return {...card,title:item?.title?.value.title??card.title,titleSync:item?.title?.value,sourceText:item?.sourceText};
+  };
+  const visible:Card[]=server?(currentAssets&&(assetStatus==='ready'||assetStatus==='more')?assetIds.map(cardOf):[]):library.filter(it=>{
+    if(dimension==='all')return true;
+    if(dimension==='channel')return sourceById[it.source]?.kind==='channel'&&(!channelId||it.source===channelId);
+    if(sourceById[it.source]?.kind!=='group')return false;
+    if(!groupId)return true;
+    if(it.source!==groupId)return false;
+    return !topicId||it.topicId===topicId;
+  }).map(it=>sampleCard(it.id));
+  const topicLabel=(sourceId:string,topicId?:string)=>
+    (sourceId===groupId?topics.find(t=>t.id===topicId)?.name:undefined)||(!server?topicName(sourceId,topicId):'')||(topicId?`话题 ${topicId}`:'');
+
+  const ep=draft?.episodes.find(e=>e.id===active)||draft?.episodes[0];
+  const number=(id:string)=>(draft?.episodes.findIndex(e=>e.id===id)??-1)+1;
+
+  // Keep the grid control that started the flow; a button inside another overlay is not a valid return target.
+  const rememberFocus=()=>{const el=document.activeElement as HTMLElement|null;if(el&&!el.closest('[role=dialog]'))opener.current=el};
+  const giveFocusBack=()=>requestAnimationFrame(()=>opener.current?.focus({preventScroll:true}));
+
+  const edit=(patch:Partial<Draft>,keepKeys=false)=>{
+    const revision=patch.revision??crypto.randomUUID();
+    setDraft(prev=>prev?{...prev,...patch,revision:keepKeys?prev.revision:revision}:prev);
+    setDirty(true);setNotice('');
+  };
+  const switchTo=(id:string)=>{
+    setIssue('');
+    setActive(id);
+  };
+  const freshSingle=(id:string):Draft=>{const item=cardOf(id);return {id:crypto.randomUUID(),title:item.title,note:'',date:server?'':'2026-12-06',permission:'公开',episodes:[{id:crypto.randomUUID(),asset:id,title:item.title}],frames:[],cover:null}};
+  const openTarget=async(next:Target,fresh=false)=>{
+    rememberFocus();
+    if(server&&fresh&&next.kind==='collection')next={kind:'collection',id:crypto.randomUUID()};
+    const request=++editorRequest.current;
+    const key=targetKey(next);
+    const single=next.kind==='single'?next.id:null;
+    const slot=key;
+    if(mode?.kind==='server'&&!mode.ok){setIssue(`服务器未就绪（${mode.reason}）：无法读取或保存草稿。`);return}
+    const inMemory=fresh?null:drafts[key]??null;
+    let stored:Draft|null=null;
+    let base:number|null=serverVersions.get(slot)??null;
+    if(!fresh&&server){
+      if(inMemory)stored=null;
+      else{
+        try{
+          const found=await loadServerDraft(slot);
+          if(request!==editorRequest.current)return;
+          stored=found?.draft??null;base=found?.version??null;
+          setServerVersions(m=>{const n=new Map(m);if(found)n.set(slot,found.version);else n.delete(slot);return n});
+        }catch(e){if(request===editorRequest.current)setIssue((e as Error).message);return}
+      }
+    }else if(!fresh){stored=restore(single)}
+    // Reopening keeps unsaved edits from this session; otherwise fall back to the saved draft.
+    let value:Draft|null=inMemory??stored;
+    const restored=!!value;
+    if(!inMemory)setBases(b=>({...b,[key]:base}));
+    if(!value&&next.kind==='collection'&&picked.length&&(!server||fresh)){
+      value={id:next.id??crypto.randomUUID(),title:`${picked.length} 条素材的临时小合集`,note:'',date:server?'':'2026-12-06',permission:'公开',episodes:picked.map(asset=>({id:crypto.randomUUID(),asset,title:cardOf(asset).title})),frames:[],cover:null};
+    }
+    if(!value&&next.kind==='single')value=freshSingle(next.id);
+    if(!value){setIssue('先勾选一条或多条素材，再创建小合集。');return}
+    value={...value,mode:next.kind};
+    const savedCopy=server?(inMemory?null:stored):restore(single);
+    if(!server)rememberEditor(savedCopy?next:null);
+    setPublicMode(publishChoices.current.get(value.id)??(server&&!restored&&base===null));
+    setDraft(value);setDirty(inMemory?dirtyKeys.current.has(key):!savedCopy||JSON.stringify(savedCopy)!==JSON.stringify(value));
+    setActive('');setIssue('');
+    setNotice(inMemory?'已回到上次的编辑内容':restored?(server?`已从服务器读回草稿（第 ${base} 版）`:'已恢复本机草稿'):'');
+    setTarget(next);
+    if(server&&page==='library'){
+      query.set('slot',slot);writeRoute('library',query);
+    }else if(server)writeRoute('drafts',new URLSearchParams({slot}));
+  };
+  useEffect(()=>{
+    if(!signedIn)return;
+    const slot=page==='drafts'||page==='library'?query.get('slot'):null;
+    if(target&&targetKey(target)===slot)return;
+    editorRequest.current++;setTarget(null);
+    const next=targetForSlot(slot);
+    if(next)void openTarget(next);
+  },[hash,signedIn]);
+  const closeEditor=()=>{
+    if(busy)return;
+    editorRequest.current++;
+    if(!server)rememberEditor(null);
+    else if(page==='library'){query.delete('slot');writeRoute('library',query)}
+    else writeRoute('drafts');
+    setTarget(null);setNotice('');setIssue('');giveFocusBack();
+  };
+  const moveEpisode=(from:number,to:number)=>{if(draft&&!busy&&from!==to){if(ep)setActive(ep.id);edit({episodes:reorder(draft.episodes,from,to),fixedGalleryOrder:!!draft.frames.length||draft.fixedGalleryOrder},true)}};
+  const moveFrame=(from:number,to:number)=>{if(draft&&!busy&&from!==to)edit({frames:reorder(draft.frames,from,to),fixedGalleryOrder:true},true)};
+  const save=async(draft:Draft):Promise<number|undefined>=>{
+    if(!draft||!target||busy)return;if(!draft.title.trim()){setIssue('请填写标题后保存。');return}
+    const key=targetKey(target);const single=target.kind==='single'?target.id:null;
+    if(mode?.kind==='server'){
+      // Server mode: only a successful API response counts as saved. No localStorage fallback.
+      if(!mode.ok){setIssue(`服务器未就绪（${mode.reason}）：本次未保存，编辑内容仍在页面中。`);return}
+      const price=draft.metadata?.price;
+      if(price!==undefined&&(!/^[0-9]{1,10}(?:\.[0-9]{1,2})?$/.test(price)||Number(price)<=0)){
+        setIssue('请填写大于 0 的价格，整数最多 10 位，小数最多 2 位。');return;
+      }
+      setBusy(true);setIssue('');setNotice('正在保存到服务器…');
+      try{
+        const saved=await saveServerDraft(key,draft,bases[key]??null);
+        setBases(b=>({...b,[key]:saved.version}));
+        setServerVersions(m=>new Map(m).set(key,saved.version));
+        setDraft(saved.draft);setDrafts(m=>({...m,[key]:saved.draft}));setSavedTick(n=>n+1);
+        setDirty(false);setNotice(`已保存到服务器（第 ${saved.version} 版）`);
+        return saved.version;
+      }catch(e){
+        setNotice('');
+        setIssue((e as Error).message);
+      }finally{setBusy(false)}
+      return;
+    }
+    try{
+      localStorage.setItem(draftKey(single),JSON.stringify(draft));
+      rememberEditor(target);
+      setDrafts(m=>({...m,[key]:draft}));setSavedTick(n=>n+1);
+      setDirty(false);setIssue('');setNotice('已保存到本机浏览器（离线样机），刷新后可恢复');
+    }
+    catch{setIssue('浏览器无法保存草稿，可能是存储空间不足或已禁用。当前编辑仍在页面中。')}
+  };
+  const reset=()=>{
+    if(mode?.kind!=='local')return;
+    try{localStorage.removeItem(draftKey(null));itemIds.forEach(id=>localStorage.removeItem(draftKey(id)))}catch{setIssue('浏览器未允许清除本地草稿。');setResetOpen(false);return}
+    rememberEditor(null);
+    dirtyKeys.current.clear();
+    setResetOpen(false);setRaw({});setDrafts({});setDraft(null);setTarget(null);setPicked([]);setActive('');setIssue('');setNotice('已清空本机草稿，可重新选片');setDirty(false);setSavedTick(n=>n+1);
+  };
+
+  const refreshAssets=()=>setAssetAttempt(n=>n+1);
+  const intakeProps={query,sources:serverSources,sourceError,sourcesLoading,reloadSources:()=>setSourceAttempt(n=>n+1),initialSource:query.get('source')??'',initialTopic:query.get('topic')??'',onAssetsChanged:refreshAssets,
+    workerReady:['online','partial'].includes(intake?.transports.source??''),batch:query.get('batch')??''};
+  const localDraftIds=new Set(Object.entries(drafts).filter(([key,d])=>dirtyKeys.current.has(key)||d.episodes.some(e=>raw[e.id]?.trim())).flatMap(([,d])=>d.episodes.map(ep=>ep.asset)));
+  const grid=mode?<Library
+        counts={currentAssets?.counts} filtered={!!(source||filter.batch||filter.q||filter.received||dimension!=='all')}
+        describe={id=>({id,title:cardOf(id).title,localDraft:localDraftIds.has(id)})} cacheState={id=>known.get(id)?.asset?.cacheState}
+        afterCleanup={(ids,cacheOnly)=>{
+          setPicked(previous=>previous.filter(id=>!ids.includes(id)));
+          if(!cacheOnly){refreshAssets();return}
+          setKnown(previous=>{
+            const next=new Map(previous);
+            for(const id of ids){
+              const current=next.get(id);
+              if(current?.asset)next.set(id,{...current,asset:{...current.asset,cacheState:'missing'}});
+            }
+            return next;
+          });
+        }}
+        {...{visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId:(id:string)=>{setGroupId(id);setTopicState(null);setAttempt(0)},
+        topicId,setTopicId,topics,topicStatus,topicError,topicStale,topicLabel,hasTopicPicker,channelOptions,groupOptions,retry:()=>setAttempt(n=>n+1),
+        picked,setPicked,savedIds,draftCount,openTarget,notice,issue,hasCollection,server,formal,
+        unavailable:mode.kind==='server'&&!mode.ok?mode.reason:'',assetStatus,assetError,hasMore:!!assetNext,loadMore,retryAssets:refreshAssets,intake}}
+        fieldTools={signedIn&&picked.length>0&&<FieldRulesBatch assets={picked.map(id=>({id,title:cardOf(id).title}))}/>}
+        intakeTools={server&&<div className="actions"><Search size={16}/><input type="search" aria-label="搜索视频" maxLength={128} placeholder="搜索标题、文件名或说明" value={query.get('q')??''} onChange={e=>changeFilter('q',e.target.value)}/>
+          {filter.batch&&<Button onClick={()=>changeFilter('batch','')}>本批 {filter.batch.slice(0,8)} <X size={14}/></Button>}</div>}/>:null;
+  if(!signedIn&&mode?.kind!=='local')return <main role="status">{issue||(mode?.kind==='server'&&!mode.ok?mode.reason:'正在核对后台会话…')}</main>;
+  return <>
+    {signedIn?<AppShell page={page} hash={hash} mediaDirty={storage.dirty}>{({
+      overview:<OverviewPage sources={sourcesLoading||sourceError?undefined:serverSources.length}/>,
+      'telegram/accounts':<TelegramAccountsPage onAccountsChanged={()=>{clearTelegramThumbnails();setSourceAttempt(n=>n+1)}}/>,sources:<SourcesPage {...intakeProps}/>,tasks:<TasksPage {...intakeProps}/>,
+      intake:<IntakePage onAssetsChanged={refreshAssets}/>,library:<LibraryPage>{grid}</LibraryPage>,
+      drafts:<><Feedback issue={issue} notice={notice}/><DraftsPage versions={new Map([...Object.keys(drafts).map(k=>[k,0] as const),...serverVersions])} open={slot=>{const next=targetForSlot(slot);if(next)void openTarget(next)}}/></>,
+      'publishing/queue':<PublishQueuePage/>,'publishing/history':<PublishHistoryPage/>,
+      'settings/site':<ConnectionsPage key="site" service="site"/>,
+      'settings/stream':<ConnectionsPage key="bunny" service="bunny"/>,
+      'settings/telegram':<TelegramConnectionsPage/>,
+      'settings/buckets':storage.legacy?<ConnectionsPage key="r2" service="r2"/>:<StoragePage storage={storage} media={false}/>,
+      'settings/media':storage.legacy?<div className="route-form service-connections-page">
+        <p role="status">当前 API 仅支持单一图片桶，升级后可分别选择存储桶。</p>
+        <div className="actions"><a href="#/settings/buckets">管理 R2 存储桶</a><a href="#/settings/stream">Bunny 视频库</a></div>
+        <SharedImageSettings onRead={acceptSharedSettings}/>
+      </div>:<StoragePage storage={storage} media/>,
+      'settings/fields':<FieldRulesPage><a href="#/settings/media">封面与截图去向</a></FieldRulesPage>,
+      'settings/operations':<OperationsPage status={sourceStrip(intake)}/>
+    })[page]}</AppShell>:<main><header className="bar">冬日剪辑台 · 离线样机<ImageSettings settings={settings} onSave={setSettings}/>
+      <Modal open={resetOpen} onOpenChange={setResetOpen} label="重新试用？" description="清空此浏览器保存的素材草稿与合集草稿。模拟素材会保留。" trigger={<Button variant="ghost" disabled={busy}><RotateCcw size={14}/>重新试用</Button>}><Button variant="primary" onClick={reset}>清空草稿并重新选片</Button></Modal></header>{grid}</main>}
+
+
+    <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog" label={target?.kind==='single'?'编辑单片':'编辑合集'} description="填写分集时间点和作品资料，保存草稿或提交处理。">
+      {draft&&target&&<Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
+        publicMode={publicMode} choosePublicMode={next=>{publishChoices.current.set(draft.id,next);setPublicMode(next)}}
+        retrySharedSettings={()=>{setSharedSettingsError('');setSharedSettingsAttempt(n=>n+1)}}
+        raw={raw} setRaw={setRaw} receive={saved=>{if(!dirty&&!busy)setDraft(old=>old?.id===saved.id?saved:old)}}
+        {...{draft,target,server,formal:signedIn,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,setNotice,setIssue,save}}/>}
+    </Modal>
+  </>;
+}
+
+type LibraryProps={visible:Card[];dimension:Dimension;setDimension:(d:Dimension)=>void;channelId:string;setChannelId:(v:string)=>void;
+  counts?:LibraryCounts;filtered:boolean;afterCleanup:(ids:string[],cacheOnly?:boolean)=>void;
+  describe:(id:string)=>{id:string;title:string;localDraft:boolean};cacheState:(id:string)=>ServerAsset['cacheState'];
+  groupId:string;setGroupId:(v:string)=>void;topicId:string;setTopicId:(v:string)=>void;topics:Topic[];
+  topicStatus:'idle'|'loading'|'ready'|TopicFetchStatus;topicError:string;topicStale:boolean;retry:()=>void;hasTopicPicker:boolean;
+  channelOptions:{id:string;name:string}[];groupOptions:{id:string;name:string}[];topicLabel:(groupId:string,topicId?:string)=>string;
+  picked:string[];setPicked:(p:string[])=>void;savedIds:Set<string>;draftCount:number;
+  openTarget:(t:Target,fresh?:boolean)=>void;notice:string;issue:string;hasCollection:boolean;
+  server:boolean;formal:boolean;unavailable:string;assetStatus:AssetStatus;assetError:string;hasMore:boolean;loadMore:()=>void;retryAssets:()=>void;intake:IntakeStatus|null;intakeTools:ReactNode;fieldTools:ReactNode};
+
+function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId,topicId,setTopicId,topics,topicStatus,topicError,topicStale,retry,hasTopicPicker,channelOptions,groupOptions,topicLabel,picked,setPicked,savedIds,draftCount,openTarget,notice,issue,hasCollection,
+  counts,filtered,describe,cacheState,afterCleanup,
+  server,formal,unavailable,assetStatus,assetError,hasMore,loadMore,retryAssets,intake,intakeTools,fieldTools}:LibraryProps){
+  const cleanup=useLibraryCleanup(picked,describe,afterCleanup);
+  const heartbeatTimes=(['source','bot'] as const).flatMap(role=>{
+    const time=intake?.workerLastSeenAt?.[role];
+    return time?[`${role==='source'?'采集 Worker':'Bot'} 最近心跳 ${new Date(time).toLocaleString('zh-CN')}`]:[];
+  }).join(' · ');
+  const toggle=(id:string)=>setPicked(picked.includes(id)?picked.filter(x=>x!==id):[...picked,id]);
+  return <>
+    <div className="page-head">
+      {formal&&<h1 className="library-status" tabIndex={-1}>素材库 {counts&&`(${counts.active})`}</h1>}
+      {!server&&<div><h1>素材库</h1><p>一位博主的全部收片在同一张网格里。</p>
+        </div>}
+      <div className="stat-row">
+        <div className="stat"><span>{server?'已载入':'素材'}</span><b>{server?visible.length:itemIds.length}<small>{server&&hasMore?'+ 条':'条'}</small></b></div>
+        <div className="stat"><span>已勾选</span><b>{picked.length}<small>{server?'条':`/ ${itemIds.length}`}</small></b></div>
+        <div className="stat"><span>{server?'服务器草稿':'本机草稿'}</span><b>{draftCount}<small>份</small></b></div>
+      </div>
+    </div>
+    <Feedback notice={notice} issue={issue}/>
+    {intakeTools}
+
+    <section className="panel library" aria-label="素材网格">
+      <div className="library-bar" role="group" aria-label="素材筛选">
+        <div className="segments">
+          {([['all','全部'],['channel','频道'],['group','群组']] as const).map(([value,label])=><Button key={value} aria-pressed={dimension===value} variant="ghost" onClick={()=>{setDimension(value);setChannelId('');setGroupId('');setTopicId('')}}>{label}</Button>)}
+        </div>
+        {dimension==='channel'&&<select aria-label="频道" value={channelId} onChange={e=>setChannelId(e.target.value)}><option value="">全部频道</option>{channelOptions.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>}
+        {dimension==='group'&&<>
+          <select aria-label="超级群组" value={groupId} onChange={e=>{setGroupId(e.target.value);setTopicId('')}}>
+            <option value="">全部群组</option>
+            {groupOptions.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}
+          </select>
+          {hasTopicPicker&&<><select aria-label="论坛话题" value={topicId} disabled={!groupId||topicStatus==='loading'||topicStatus==='no_account'||topicStatus==='no_permission'} onChange={e=>setTopicId(e.target.value)}>
+            <option value="">群内全部话题</option>
+            {topics.map(t=><option key={t.id} value={t.id}>{t.pinned?`📌 ${t.name}`:t.name}</option>)}
+          </select>
+          {groupId&&topicStatus==='loading'&&<span className="topic-state" role="status"><i className="spinner"/>正在读取该群话题…</span>}
+          {groupId&&(topicStatus==='error'||topicStatus==='rate_limited')&&<span className="topic-state error" role="alert"><AlertCircle size={13}/>{topicError}{topicStale&&' 以下是上次读到的列表，可能已过期。'}<Button className="small" onClick={retry}>重试</Button></span>}
+          {groupId&&topicStatus==='no_permission'&&<span className="topic-state error" role="alert"><AlertCircle size={13}/>{topicError||'当前账号没有读取该群话题的权限。'}<Button className="small" onClick={retry}>重试</Button></span>}
+          {groupId&&topicStatus==='no_account'&&<span className="topic-state warn" role="status"><AlertCircle size={13}/>{topicError||'服务端尚未接入可读取该群的账号。'}<Button className="small" onClick={retry}>重试</Button></span>}
+          {groupId&&(topicStatus==='empty'||(topicStatus==='ready'&&!topics.length))&&<span className="topic-state">{topicError||'该群没有开放论坛话题。'}</span>}
+          </>}
+        </>}
+        <span className="grow"/>
+        <span className="count" role="status">显示 {visible.length} 条 · 总计已选 {picked.length} 条</span>
+        {formal&&<Button className="small" disabled={!visible.length} onClick={()=>setPicked([...new Set([...picked,...visible.map(it=>it.id)])])}>全选已加载</Button>}
+      </div>
+
+      {server&&!formal?<div className="empty" role="alert"><AlertCircle size={20}/><strong>服务器未就绪</strong><span>{unavailable}：不显示任何样例素材来代替。</span></div>
+      :server&&(assetStatus==='loading'||assetStatus==='idle')?<div className="empty" role="status"><i className="spinner"/><strong>正在读取服务器登记的素材…</strong></div>
+      :server&&(assetStatus==='auth_required'||assetStatus==='auth_not_configured')?<div className="empty"><AlertCircle size={20}/><strong>{assetError}</strong><Button onClick={()=>location.replace('/')}>返回登录</Button></div>
+      :server&&assetStatus==='error'?<div className="empty" role="alert"><AlertCircle size={20}/><strong>素材列表没有读到</strong><span>{assetError}</span><Button className="small" onClick={retryAssets}>重试</Button></div>
+      :visible.length?<ul className="grid" data-testid="assets">{visible.map(it=>{
+        const on=picked.includes(it.id);
+        const cache=cacheState(it.id);
+        return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
+          <div className="card-media">
+            <button className="thumb" onClick={()=>openTarget({kind:'single',id:it.id})} aria-label={`编辑作品 ${it.title}`}>
+              {it.real?<TelegramThumbnail assetId={it.id}/>:it.still?<img src={it.still} alt="" loading="lazy"/>:<span className="thumb-blank"><Film size={24}/></span>}
+              {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
+            </button>
+            <label className="pick"><input type="checkbox" aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
+            {formal&&cleanup.more(it.id,it.title)}
+            {savedIds.has(it.id)&&<span className="draft-flag">有草稿</span>}
+          </div>
+          <div className="card-body">
+            <h3 className="card-title" title={it.title}>{it.title}</h3>
+            <p className="card-meta">{it.sourceName}{it.received&&` · ${it.received}`}</p>
+            <div className="card-tags">
+              {it.kind==='group'&&<span className="tag group">{it.sourceName}</span>}
+              {it.topicId&&<span className="tag"># {topicLabel(it.source,it.topicId)}</span>}
+              {it.note&&<span className="tag">{it.note}</span>}
+              {cache&&<span className="tag">{({ready:'已缓存',missing:'未缓存',queued:'等待下载',claimed:'下载中',failed:'缓存失败',unavailable:'缓存不可读'})[cache]}</span>}
+              <AssetTitleStatus value={it.titleSync}/>
+            </div>
+          </div>
+          <div className="card-foot">
+            <span className="card-id" title={it.id}>{it.real?it.id.slice(0,8):it.id}</span>
+            <span className="card-actions">
+              <Button className="small" aria-label={`编辑${it.title}`} onClick={()=>openTarget({kind:'single',id:it.id})}><Pencil size={13}/>编辑</Button>
+            </span>
+          </div>
+        </li>})}</ul>
+      :server&&!filtered?<div className="empty"><Search size={20}/><strong>素材库暂无素材</strong><span>可在采集历史中选择视频重新采集。</span></div>
+      :<div className="empty"><Search size={20}/><strong>这个筛选下没有素材</strong><span>换一个来源、群组或话题再看；群组筛选只统计该群的素材。</span></div>}
+      {server&&hasMore&&<div className="load-more"><Button disabled={assetStatus==='more'} onClick={loadMore}>{assetStatus==='more'?'正在载入…':'载入更多素材'}</Button></div>}
+
+      <div className="library-foot">
+        <span className="hint-inline"><Search size={13}/>{dimension==='all'?'全部来源':dimension==='channel'?'频道':'群组 / 论坛话题'} · {visible.length} 条</span>
+        <span className="grow"/>
+        {hasCollection&&<Button onClick={()=>openTarget({kind:'collection'})}><FolderOpen size={14}/>打开合集草稿</Button>}
+        <Button variant="primary" disabled={!picked.length} onClick={()=>openTarget({kind:'collection'},true)}><Images size={15}/>创建临时小合集</Button>
+      </div>
+      {!!picked.length&&<div className="bulk-bar"><span role="status">已勾选 <b>{picked.length}</b> 条 · 切换筛选也会保留</span>{fieldTools}<Button className="small ghost" onClick={()=>setPicked([])}>清空勾选</Button>
+        {formal&&cleanup.batch}
+        <Button className="small" variant="primary" onClick={()=>openTarget({kind:'collection'},true)}><Images size={13}/>用这 {picked.length} 条建小合集</Button></div>}
+      {formal&&cleanup.overlay}
+    </section>
+  </>;
+}
+
+type EditorProps={
+  server:boolean;formal:boolean;savedVersion:number|null;
+  publicMode:boolean;choosePublicMode:(next:boolean)=>void;
+  updateAssetTitle:(id:string,title:AssetTitleSnapshot,sourceText:string|null)=>void;
+  draft:Draft;target:Target;cardOf:(id:string)=>Card;ep:Draft['episodes'][number]|undefined;number:(id:string)=>number;
+  edit:(patch:Partial<Draft>,keepKeys?:boolean)=>void;switchTo:(id:string)=>void;
+  raw:Record<string,string>;setRaw:(v:Record<string,string>)=>void;receive:(draft:Draft)=>void;
+  moveEpisode:(from:number,to:number)=>void;moveFrame:(from:number,to:number)=>void;
+  busy:boolean;dirty:boolean;notice:string;issue:string;settings:ReturnType<typeof loadSettings>;
+  sharedSettings:SharedImageDefaults|null;sharedSettingsError:string;retrySharedSettings:()=>void;
+  setNotice:(s:string)=>void;setIssue:(s:string)=>void;
+  save:(draft:Draft)=>Promise<number|undefined>;
+};
+function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
+  const single=target.kind==='single';
+  const current=ep?cardOf(ep.asset):undefined;
+  const routes=server?null:summarizeDestination(D,settings);
+  const imageSettings=server?sharedSettings:settings;
+  const siteDirectory=useSiteDirectory(server);
+  const [readingImages,setReadingImages]=useState(false);
+  const [dropZone,setDropZone]=useState('');
+  const imageOperation=useRef(false),alive=useRef(true),latest=useRef(D);
+  const previewUrls=useRef(new Set<string>());
+  latest.current=D;
+  useEffect(()=>{alive.current=true;return ()=>{alive.current=false;previewUrls.current.forEach(url=>URL.revokeObjectURL(url));previewUrls.current.clear()}},[]);
+  const shotsInput=useRef<HTMLInputElement>(null),posterInput=useRef<HTMLInputElement>(null);
+  const pickerEpisode=useRef('');
+  const points=useTimepoints({draft:D,cardOf,raw,setRaw,switchTo,setIssue,setNotice,edit,save,savedVersion,dirty,publicMode,choosePublicMode,
+    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive});
+  const busy=saving||points.locked||readingImages;
+  function chooseFrameCover(f:Frame){
+    if(busy)return;
+    edit({cover:{frameId:f.id,image:f.image,name:`第 ${number(f.episode)} 集 · ${frameLabel(f)}`.slice(0,300)}});setIssue('');
+  }
+  async function addImages(files:File[],poster=false,episodeId=ep?.id){
+    if(!files.length||busy||imageOperation.current)return;
+    if(poster&&files.length!==1){setIssue('封面只接收一张图片，原封面已保留。');return}
+    const workId=D.id,episode=D.episodes.find(e=>e.id===episodeId);
+    if(!poster&&!episode)return;
+    const valid=()=>alive.current&&latest.current.id===workId&&(poster||latest.current.episodes.some(e=>e.id===episode!.id&&e.asset===episode!.asset));
+    imageOperation.current=true;setReadingImages(true);setIssue('');setNotice('正在读取图片…');
+    const added:Frame[]=[],errors:string[]=[];
+    let cover:Draft['cover']=null;
+    try{
+      for(const file of files){
+        if(!valid())return;
+        let url='';
+        try{
+          if(!['image/jpeg','image/png','image/webp'].includes(file.type)||!file.size||file.size>2*1024*1024)throw Error('须为不超过 2 MB 的 JPG、PNG 或 WebP');
+          if(!poster&&latest.current.frames.length+added.length>=200)throw Error('全作品最多 200 张图片或时间点');
+          const header=new Uint8Array(await file.slice(0,12).arrayBuffer());
+          const matches=(bytes:number[],offset=0)=>bytes.every((byte,i)=>header[offset+i]===byte);
+          const mime=matches([255,216,255])?'image/jpeg':matches([137,80,78,71,13,10,26,10])?'image/png':matches([82,73,70,70])&&matches([87,69,66,80],8)?'image/webp':'';
+          if(mime!==file.type)throw Error('声明格式与图片内容不一致');
+          url=URL.createObjectURL(file);
+          previewUrls.current.add(url);
+          const img=new Image();img.src=url;await img.decode();
+          if(!img.naturalWidth||!img.naturalHeight)throw Error('图片无法解码');
+          const image=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(Error('读取失败'));reader.onabort=()=>reject(Error('读取中断'));reader.readAsDataURL(file)});
+          if(!valid())return;
+          if(poster)cover={id:crypto.randomUUID(),name:file.name.slice(0,300),image};
+          else added.push({id:crypto.randomUUID(),episode:episode!.id,asset:episode!.asset,source:'upload',ms:null,name:file.name.slice(0,300),image});
+        }catch(e){errors.push(`${file.name}（${(e as Error).message||'无法打开'}）`)}
+        finally{if(url){URL.revokeObjectURL(url);previewUrls.current.delete(url)}}
+      }
+      if(!valid())return;
+      if(cover)edit({cover});
+      else if(added.length)edit({frames:[...latest.current.frames,...added],fixedGalleryOrder:true});
+      setNotice(poster?(cover?'已替换封面，图集保持原样':'原封面已保留'):`已向第 ${number(episode!.id)} 集追加 ${added.length} 张手传图片`);
+      setIssue(errors.length?`未添加 ${errors.length} 个文件，${errors.slice(0,3).join('、')}`:'');
+    }finally{imageOperation.current=false;if(alive.current)setReadingImages(false)}
+  }
+  function imageDrop(poster:boolean){return {
+    onDragOver:(e:DragEvent)=>{if(busy)return;const files=e.dataTransfer.types.includes('Files'),frame=poster&&e.dataTransfer.types.includes('application/x-winter-frame');if(files||frame){e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect=files?'copy':'move';setDropZone(poster?'cover':'shots')}},
+    onDragLeave:(e:DragEvent)=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setDropZone('')},
+    onDrop:(e:DragEvent)=>{e.preventDefault();e.stopPropagation();setDropZone('');if(busy)return;if(e.dataTransfer.types.includes('Files')){void addImages(Array.from(e.dataTransfer.files),poster);return}if(poster){const id=e.dataTransfer.getData('application/x-winter-frame'),f=D.frames.find(f=>f.id===id);if(f)chooseFrameCover(f)}}
+  }}
+  const unsaved=dirty||D.episodes.some(e=>raw[e.id]?.trim());
+  const coverFrame=D.frames.find(f=>f.id===D.cover?.frameId);
+  const coverAsset=coverFrame?.asset??current?.id;
+  function selectEpisode(id:string){
+    switchTo(id);
+    requestAnimationFrame(()=>document.getElementById('episode-points')?.focus());
+  }
+  const pendingPreview=(asset:string,label:string)=><b className="pending-point">
+    {server&&<TelegramThumbnail assetId={asset} size={16}/>}
+    <small>{label}</small>
+  </b>;
+  const gallery=<details className="gallery" open inert={busy}>
+    <summary><Images size={15}/> {single?'截图预览与图序':'跨集图集与图序'}（{D.frames.length}）</summary>
+    <p className="hint">拖动把手、点击箭头或聚焦后按 ← → 调整图序。{!single&&'图序独立于集序，点击图片切换分集。'}</p>
+    <ol className="contact" data-testid="gallery">{D.frames.map((f,i)=><li key={f.id} tabIndex={0}
+      aria-label={`图 ${i+1}，第 ${number(f.episode)} 集 ${frameLabel(f)}；按左右方向键移动`} data-asset={f.asset} data-episode={f.episode} data-ms={f.ms}
+      {...sortable('frame',f.id,from=>moveFrame(D.frames.findIndex(x=>x.id===from),i))} onKeyDown={keySort(i,D.frames.length,to=>moveFrame(i,to))}>
+      <button className="frame-pick" draggable={!busy} onClick={()=>selectEpisode(f.episode)} disabled={busy} aria-label={`定位图 ${i+1} 至${cardOf(f.asset).title} ${frameLabel(f)}`}>
+        {f.image?<img draggable={false} src={f.image} alt={`${cardOf(f.asset).title} ${frameLabel(f)}`}/>:pendingPreview(f.asset,'待截帧')}
+        <span>{String(i+1).padStart(2,'0')}</span>{D.cover?.frameId===f.id&&<em>封面</em>}
+      </button>
+      <div className="frame-info"><strong>第 {number(f.episode)} 集 · {frameLabel(f)}</strong><small>{cardOf(f.asset).title}</small></div>
+      <div className="frame-actions"><span draggable={!busy} className="handle" title="拖动图片"><GripVertical size={14}/></span>
+         <Controls name={`图 ${i+1}`} index={i} count={D.frames.length} move={to=>moveFrame(i,to)}/>
+          <Button className="small" variant="ghost" disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>chooseFrameCover(f)}>{D.cover?.frameId===f.id?'封面':'设封面'}</Button>
+         <Button className="icon danger" variant="ghost" disabled={busy||D.cover?.frameId===f.id} title={D.cover?.frameId===f.id?'请先更换封面':'移除截图'} aria-label={`移除图 ${i+1}`} onClick={()=>edit({frames:D.frames.filter(x=>x.id!==f.id)})}><X size={13}/></Button>
+      </div>
+    </li>)}</ol>
+  </details>;
+  return <div className="workbench" onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()}} onDrop={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()}}>
+    <div className="workbench-head">
+      <span className={`badge ${unsaved?'warn':'ok'}`} role="status">{saving?'处理中':unsaved?'未保存':'已保存'}</span>
+      <small>{D.frames.length} 张图或时间点 · 手传 {D.frames.filter(f=>f.source==='upload').length} 张</small>
+    </div>
+    <div className="editor-scroll">
+      <article className="panel editor-group">
+      {!single&&<aside className="bin" aria-label="分集列表" inert={busy}>
+        <div className="section-title"><Film size={15}/><h2>分集</h2><span>{D.episodes.length} 集</span></div>
+        <p className="hint">拖动把手或用箭头调集序，不改变图序与对象键。</p>
+        <ol data-testid="episodes">{D.episodes.map((e,i)=><li key={e.id} data-asset={e.asset} data-episode={e.id} className={`episode ${ep?.id===e.id?'current':''}`} {...sortable('episode',e.id,from=>moveEpisode(D.episodes.findIndex(x=>x.id===from),i))}><span draggable={!busy} className="handle" title="拖动分集"><GripVertical size={14}/></span><button className="episode-pick" disabled={busy} aria-pressed={ep?.id===e.id} onClick={()=>selectEpisode(e.id)}>
+          {cardOf(e.asset).real?<TelegramThumbnail assetId={e.asset} className="thumb-blank small" size={14}/>:cardOf(e.asset).still?<img alt="" src={cardOf(e.asset).still}/>:<span className="thumb-blank small"><Film size={14}/></span>}
+          <span><small>第 {i+1} 集 · {cardOf(e.asset).duration?time(cardOf(e.asset).duration*1000):'时长未知'}</small><b>{e.title}</b><i>{D.frames.filter(f=>f.episode===e.id).length} 张图或时间点{raw[e.id]?.trim()?' · 待添加':''}</i></span></button><Controls name={`第 ${i+1} 集`} index={i} count={D.episodes.length} move={to=>{if(!busy)moveEpisode(i,to)}}/></li>)}</ol>
+      </aside>}
+      {ep&&current&&<>
+        <section className="inspector-body" key={ep.id}>
+          <PointSource asset={current}/>
+          <details><summary>来源原文与素材字段</summary>
+            <p className="original">{current.real?<>来源：{current.sourceName}{current.received&&`｜${current.received} 收片`}<br/>源消息原文<br/><span className="asset-source-text">{current.sourceText||'无说明文字'}</span></>:<>模拟来源：{sourceName(current.source)}<br/>源文：{current.title}｜{current.received} 收片</>}</p>
+          {formal&&current.real&&<>
+            <AssetTitleEditor assetId={current.id} current={current.titleSync} disabled={busy} onChange={updateAssetTitle}/>
+            <AssetFieldsEditor assetId={current.id}/>
+          </>}
+          </details>
+          {!single&&<label>第 {number(ep.id)} 集 · 分集标题<input value={ep.title} disabled={busy} onChange={e=>edit({episodes:D.episodes.map(x=>x.id===ep.id?{...x,title:e.target.value}:x)})}/></label>}
+        </section>
+        <section className="point-editor">
+          <PointInput value={raw[ep.id]??''} onChange={text=>{setRaw({...raw,[ep.id]:text});setIssue('');setNotice('')}}
+            add={()=>points.collect(ep.id)} busy={busy}/>
+          <div className="point-list">{D.frames.filter(f=>f.episode===ep.id&&f.source!=='upload').map(f=>{
+            const selected=coverFrame===f,stamp=time(f.ms,true);
+            return <div className="point-chip" key={f.id}>
+              <Button variant="ghost" disabled={busy} aria-pressed={selected} aria-label={`设 ${stamp} 为封面`}
+                onClick={()=>{edit({cover:{frameId:f.id,image:f.image,name:`第 ${number(f.episode)} 集 · ${stamp}`}});setIssue('')}}>
+                {f.image&&<img src={f.image} alt=""/>}{stamp}{selected&&<b>封面</b>}</Button>
+              <Button variant="ghost" disabled={busy||selected} title={selected?'请先更换封面':'移除时间点'} aria-label={`移除 ${stamp}`}
+                onClick={()=>{edit({frames:D.frames.filter(x=>x.id!==f.id)});document.getElementById('episode-points')?.focus()}}><X size={14}/></Button>
+            </div>;
+          })}</div>
+        </section>
+      </>}
+        <section className="image-import">
+          <input hidden ref={shotsInput} type="file" multiple accept="image/jpeg,image/png,image/webp" aria-label="选择多张截图" onChange={e=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,false,pickerEpisode.current)}}/>
+          <Button className={`image-drop ${dropZone==='shots'?'drag-over':''}`} disabled={busy||!ep} {...imageDrop(false)} onClick={()=>{pickerEpisode.current=ep?.id??'';shotsInput.current?.click()}}><ImagePlus size={22}/><span><strong>拖入截图或点击选择</strong><small>追加到第 {ep?number(ep.id):'—'} 集 · JPG、PNG、WebP · 每张最多 2 MB · 全作品最多 200 张</small></span><span>选择多张</span></Button>
+        </section>
+        {gallery}
+      </article>
+      <aside className="panel editor-group" aria-label="作品设置">
+        <section inert={busy}>
+          <div className="section-title"><SlidersHorizontal size={15}/><h2>作品资料</h2></div>
+          <div className="inspector-body">
+            <label>{single?'作品标题':'合集标题'}<input value={D.title} disabled={busy} onChange={e=>edit({title:e.target.value})}/></label>
+            <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
+            <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
+              <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片</small></span></Button>
+              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice('已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
+              </div></div>
+            <details><summary>源更新日、权限与价格</summary>
+            <div className="metadata">
+              <label>源更新日<input type="date" value={D.date} disabled={busy} onChange={e=>edit({date:e.target.value})}/></label>
+              <label>权限<select value={D.permission} disabled={busy} onChange={e=>edit({permission:e.target.value})}><option>公开</option><option>会员</option><option>付费</option></select></label>
+            </div>
+            {server&&(D.permission==='付费'||D.metadata?.price!==undefined)&&<label>站点价格
+              <input inputMode="decimal" value={D.metadata?.price??''} disabled={busy} onChange={e=>edit({metadata:{
+                ...D.metadata,price:e.target.value.trim()||undefined,
+              }})}/>
+              {D.permission==='付费'&&<small>发布付费作品前，须保存大于 0 且最多两位小数的价格。</small>}
+            </label>}
+            </details>
+          </div>
+        </section>
+        <section className="editor-publish">
+        <PublishOptions key={D.id} draft={D} edit={edit} busy={busy} siteDirectory={siteDirectory}/>
+        {points.progress}
+        <div inert={busy}>
+          <details><summary><Send size={15}/> 发布去向 · {D.routes&&(D.routes.cover||D.routes.shots)?'含作品覆盖':'跟随系统默认'}</summary>
+          {routes?<ul className="facts">{([['封面',routes.cover],['截图',routes.shots]] as const).map(([label,fact])=><li className="fact" key={label}><strong>{label}</strong>{fact?<><span className={`mode-tag ${fact.mode}`}>{fact.mode==='site'?'站点':'R2'}</span>{fact.override&&<span className="mode-tag override">覆盖</span>}<small className={fact.error?'err':''}>{fact.error?'待处理':fact.detail}</small></>:<small>截图后显示</small>}</li>)}</ul>:
+            <ul className="facts">{([['cover','封面'],['shots','截图']] as const).map(([kind,label])=>{
+              const override=D.routes?.[kind];
+              const route=override??sharedSettings?.[kind];
+              return <li className="fact" key={kind}><strong>{label}</strong>{route?<>
+                <span className={`mode-tag ${route.mode}`}>{route.mode==='site'?'站点':'R2'}</span>
+                <small>{override?'作品设置':'共享默认值'}</small>
+              </>:<small>{sharedSettingsError?'默认值暂不可用':'正在读取共享默认值'}</small>}</li>;
+            })}</ul>}
+          </details>
+          {server&&sharedSettingsError&&<div className="route-actions"><small role="alert">{sharedSettingsError}</small>
+            <Button className="small" onClick={retrySharedSettings}>重试读取</Button></div>}
+          <div className="route-actions">
+            <PushSettings siteDirectory={siteDirectory} draft={D} edit={edit} server={server} single={target.kind==='single'?target.id:null} dirty={dirty} busy={busy}/>
+            {imageSettings&&<WorkRoutes draft={D} server={server} settings={imageSettings} onChange={(r:Overrides)=>edit({routes:r})}/>}
+            {!server&&<PublishPreview draft={D} settings={settings}/>}
+          </div>
+        </div>
+        </section>
+      </aside>
+    </div>
+    <footer className="editor-actions">
+      {(notice||issue)&&<Feedback notice={issue?'':notice} issue={issue}/>}
+      <Button disabled={busy||(!unsaved&&!points.canResave)} onClick={()=>void points.commit(false)}><Save size={15}/>存工作台草稿</Button>
+      {points.controls}
+    </footer>
+  </div>;
+}
+
+function Feedback({notice,issue}:{notice:string;issue:string}){
+  return <div className="feedback" aria-live="polite"><span role="status">{notice&&<><Check size={14}/>{notice}</>}</span>{issue&&<span role="alert"><AlertCircle size={14}/>{issue}</span>}</div>;
+}
+
+createRoot(document.getElementById('root')!).render(<App/>);

@@ -1,0 +1,8 @@
+# 由宿主机 Caddy 导入。裸域名启用自动证书与 HTTP 跳转。
+{$TVW_TEST_DOMAIN} {
+	@internal path /internal /internal/*
+	respond @internal 404
+	reverse_proxy 127.0.0.1:{$WVB_WEB_PORT:18080} {
+		header_up X-WVB-R2-Edge "{env.WVB_R2_EDGE_MARKER}"
+	}
+}

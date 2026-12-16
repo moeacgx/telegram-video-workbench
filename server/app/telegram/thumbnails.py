@@ -1,0 +1,380 @@
+"""Admin-only native Telegram video thumbnails; no original-file or Bot transport."""
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import subprocess
+import time
+from collections import OrderedDict
+from contextlib import nullcontext
+from dataclasses import dataclass
+from hashlib import sha256
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from telethon import errors, types, utils
+
+from .. import telegram_application
+from ..intake import PgIntakeStore, raw_chat_id
+from .jobs import PgOriginalJobs
+from .originals import preview_document, preview_target, relay_channel
+from .protection import media_rejection
+from .runtime import (AccountBusy, AccountUnavailable, SourceDenied, authorized_user,
+                      resolve_source, source_topic, user_id)
+
+MAX_BYTES = 128 * 1024
+MAX_EDGE = 640
+HEADERS = {'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+           'Cross-Origin-Resource-Policy': 'same-origin'}
+
+
+def _jpeg(data):
+    # Check actual JPEG dimensions before delivering even an inline/cached preview.
+    if not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9') or len(data) > MAX_BYTES:
+        return None
+    pos = 2
+    while pos + 9 < len(data) and data[pos] == 255:
+        marker = data[pos + 1]
+        length = int.from_bytes(data[pos+2:pos+4], 'big')
+        if length < 2 or pos + 2 + length > len(data):
+            break
+        if marker in (192, 193, 194):
+            if length >= 8 and all(0 < int.from_bytes(data[i:i+2], 'big') <= MAX_EDGE
+                                   for i in (pos + 5, pos + 7)):
+                return data
+            break
+        if marker == 218:
+            break
+        pos += length + 2
+    return None
+
+
+def _decodes(data):
+    # Validate the scan as well as the JPEG header, once before persisting it.
+    try:
+        result = subprocess.run(
+            ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'pipe',
+             '-f', 'mjpeg', '-threads', '1', '-max_pixels', str(MAX_EDGE**2), '-err_detect', 'explode',
+             '-i', 'pipe:0', '-frames:v', '1', '-f', 'framehash', 'pipe:1'],
+            input=data, capture_output=True, timeout=3)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0 and any(line.startswith(b'0,') for line in result.stdout.splitlines())
+
+
+def _key(*fields):
+    return sha256(json.dumps(fields, separators=(',', ':')).encode()).hexdigest()
+
+
+def _media_key(store, target, relay, revision):
+    asset = target.asset
+    ref = asset.ref
+    message = target.message_id
+    if target.source is None:
+        # A confirmed title copy reuses the original document (TitleWorkflow.observe_copy).
+        receipts = [r for r in store.receipts(asset.id) if r.status == 'sent' and r.relay
+                    and r.relay[0] == utils.resolve_id(relay)[0]]
+        if any(r.lane == 'titlecopy' and r.relay[1] == message for r in receipts):
+            message = next((r.relay[1] for r in receipts if r.lane != 'titlecopy'), message)
+    return _key(str(asset.id), revision, asset.generation, relay, message, asset.origin,
+                (ref.chat_id, ref.message_id, ref.topic_id) if ref else None,
+                target.source.id if target.source else None, target.source_account,
+                asset.media.size_bytes, asset.media.duration_ms, asset.album.group_id if asset.album else None)
+
+
+async def _thumbnail(tg, document):
+    sizes = document.thumbs or ()
+    candidates = []
+    for size in sizes:
+        if not isinstance(size, (types.PhotoSize, types.PhotoSizeProgressive, types.PhotoCachedSize)):
+            continue
+        if not (0 < size.w <= MAX_EDGE and 0 < size.h <= MAX_EDGE):
+            continue
+        if isinstance(size, types.PhotoCachedSize):
+            if _jpeg(size.bytes):
+                return size.bytes
+            continue
+        # Progressive lengths are cumulative. Only request a complete, bounded still image.
+        length = max(size.sizes, default=0) if isinstance(size, types.PhotoSizeProgressive) else size.size
+        if size.type in ('s', 'm', 'x', 'y', 'w', 'a', 'b', 'c', 'd') and 0 < length <= MAX_BYTES:
+            candidates.append((size, length))
+    incomplete = False
+    for size, length in sorted(candidates, key=lambda pair: pair[0].w * pair[0].h, reverse=True)[:2]:
+        # Empty thumb_size would address the original. Never pass Document to a downloader.
+        location = types.InputDocumentFileLocation(id=document.id, access_hash=document.access_hash,
+                                                    file_reference=document.file_reference, thumb_size=size.type)
+        stream = tg.iter_download(location, dc_id=document.dc_id, request_size=MAX_BYTES, limit=1)
+        try:
+            data = bytes(await anext(aiter(stream), b''))
+        except (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError,
+                errors.FileReferenceEmptyError, errors.FileIdInvalidError):
+            # All remote sizes share the reference; the verified message may still carry an inline JPEG.
+            incomplete = True
+            break
+        finally:
+            await stream.close()
+        if len(data) != length:
+            incomplete = True
+        elif _jpeg(data):
+            return data
+    for size in sizes:
+        if isinstance(size, types.PhotoStrippedSize) and 3 < len(size.bytes) <= 4096 and size.bytes[0] == 1:
+            data = _jpeg(bytes(utils.stripped_photo_to_jpg(size.bytes)))
+            if data:
+                return data
+    if incomplete:
+        raise OSError('Incomplete thumbnail')
+    return None
+
+
+@dataclass(frozen=True)
+class _History:
+    owner: bytes
+    source: object
+    message: int
+    topic: int | None
+    document: int
+
+
+def _put(cache, key, value, ttl, capacity):
+    cache[key] = (time.monotonic() + ttl, value)
+    cache.move_to_end(key)
+    if len(cache) > capacity:
+        cache.popitem(last=False)
+
+
+def _get(cache, key):
+    if key in cache:
+        expires, value = cache[key]
+        if expires > time.monotonic():
+            cache.move_to_end(key)
+            return value
+        del cache[key]
+    raise KeyError(key)
+
+
+class Thumbnails:
+    def __init__(self, db, registry, auth, *, open_user=authorized_user):
+        self.db, self.registry, self.auth = db, registry, auth
+        self.open_user = open_user
+        self.refresh_sources = None
+        self.tickets, self.cache, self.cooldowns = OrderedDict(), OrderedDict(), OrderedDict()
+        self.slots = asyncio.Semaphore(2)
+        self.accounts = set()
+        self.router = APIRouter(prefix='/api/telegram/thumbnails')
+        self.router.add_api_route('/history/{key}', self.history, methods=['GET'])
+        self.router.add_api_route('/assets/{asset_id}', self.asset, methods=['GET'])
+
+    def history_issuer(self, request, source):
+        try:
+            owner = self.auth.session_owner(request)
+        except HTTPException:
+            return lambda message: None  # Operator-only history clients receive no image tickets.
+
+        def issue(message):
+            if not message.document or media_rejection(message) or not getattr(message.document, 'thumbs', None):
+                return None
+            key = secrets.token_urlsafe(24)
+            item = _History(owner, source, message.id, source_topic(source, message), message.document.id)
+            _put(self.tickets, key, item, 900, 4096)
+            return key
+        return issue
+
+    def _sessions(self, conn, accounts):
+        found = []
+        for account in dict.fromkeys(accounts):
+            if user_id(account) is None:
+                continue
+            row = conn.execute("SELECT updated_at FROM account_sessions WHERE account_key=%s AND kind='user' "
+                               "AND session_status IS DISTINCT FROM 'invalid'", (account,)).fetchone()
+            if row:
+                found.append((account, row['updated_at']))
+        if not found:
+            raise LookupError
+        return tuple(found)
+
+    async def history(self, request: Request, key: str):
+        owner = self.auth.session_owner(request)
+
+        def resolve(conn=None):
+            item = _get(self.tickets, key)
+            source = self.registry.get(item.source.id)
+            if (owner != item.owner or source != item.source or
+                    source.topic_id not in (None, 'all', str(item.topic))):
+                raise LookupError
+            with self.db() as conn:
+                sessions = self._sessions(conn, [source.account])
+
+            async def document(tg):
+                peer = await resolve_source(tg, source)
+                marked = utils.get_peer_id(peer)
+                if not isinstance(peer, (types.Channel, types.Chat)) or raw_chat_id(marked) != raw_chat_id(source.peer):
+                    raise SourceDenied
+                if source.peer < 0 and marked != source.peer:
+                    raise SourceDenied
+                msg = await tg.get_messages(peer, ids=item.message)
+                if (not msg or msg.id != item.message or msg.chat_id != marked or media_rejection(msg, peer)
+                        or source_topic(source, msg) != item.topic or not msg.document
+                        or msg.document.id != item.document or not (msg.video or (msg.document.mime_type or '').startswith('video/'))):
+                    raise SourceDenied
+                return msg.document
+            return item, sessions, document
+
+        return await self._serve(request, owner, resolve)
+
+    async def asset(self, request: Request, asset_id: UUID):
+        owner = self.auth.session_owner(request)
+
+        def resolve(conn):
+            app = telegram_application.get()
+            relay = relay_channel(int(app.relay))
+            job = PgOriginalJobs(conn).get(asset_id)
+            verified = (job and job['verified']) or {}
+            store = PgIntakeStore(conn)
+            target = preview_target(store, self.registry, relay, asset_id, verified=verified)
+            active = conn.execute('SELECT cleanup_revision FROM intake_assets WHERE id=%s AND trashed_at IS NULL AND NOT retired',
+                                  (asset_id,)).fetchone()
+            if not active:
+                raise LookupError
+            accounts = ([target.source_account] if target.source is not None
+                        else [app.relay_account, target.source_account])
+            sessions = self._sessions(conn, accounts)
+            media = _media_key(store, target, relay, active['cleanup_revision'])
+
+            async def document(tg):
+                doc = await preview_document(tg, relay, target)
+                if (type(doc.id) is not int or not doc.id or type(doc.size) is not int or doc.size <= 0
+                        or verified.get('document_id', doc.id) != doc.id
+                        or verified.get('size', doc.size) != doc.size):
+                    raise SourceDenied
+                return doc
+            identity = (media, active['cleanup_revision'], target.message_id, target.source, target.collected_after,
+                        target.copy_document_id, verified.get('document_id'), verified.get('size'))
+            return identity, sessions, document
+
+        return await self._serve(request, owner, resolve, asset_id)
+
+    @staticmethod
+    def _cached(conn, asset_id, identity, sessions):
+        media, revision, _, _, _, copy_id, verified_id, size = identity
+        row = conn.execute('''SELECT t.* FROM asset_thumbnails t JOIN intake_assets a ON a.id=t.asset_id
+            WHERE t.asset_id=%s AND t.media_key=%s AND a.cleanup_revision=%s
+              AND a.trashed_at IS NULL AND NOT a.retired''', (asset_id, media, revision)).fetchone()
+        if (not row or copy_id not in (None, row['document_id']) or verified_id not in (None, row['document_id'])
+                or size not in (None, row['document_size'])
+                or row['session_key'] not in {_key(a, stamp.timestamp()) for a, stamp in sessions}):
+            raise KeyError(asset_id)
+        data = bytes(row['jpeg'])
+        if sha256(data).hexdigest() != row['digest'] or not _jpeg(data):
+            raise KeyError(asset_id)
+        return data
+
+    @staticmethod
+    def _save(conn, asset_id, identity, session, doc, data):
+        # Serialize only this short write with removal, never the Telegram request.
+        with conn.transaction():
+            if not conn.execute('''SELECT id FROM intake_assets WHERE id=%s AND cleanup_revision=%s
+                    AND trashed_at IS NULL AND NOT retired FOR SHARE SKIP LOCKED''',
+                                (asset_id, identity[1])).fetchone():
+                raise AccountBusy
+            conn.execute('''INSERT INTO asset_thumbnails
+                (asset_id,media_key,session_key,document_id,document_size,digest,jpeg)
+                VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (asset_id) DO UPDATE SET
+                media_key=excluded.media_key, session_key=excluded.session_key,
+                document_id=excluded.document_id, document_size=excluded.document_size,
+                digest=excluded.digest, jpeg=excluded.jpeg''',
+                (asset_id, identity[0], _key(session[0], session[1].timestamp()), doc.id, doc.size,
+                 sha256(data).hexdigest(), data))
+
+    async def _load(self, sessions, document):
+        for account, stamp in sessions:
+            if account in self.accounts:
+                raise AccountBusy
+            try:
+                until = _get(self.cooldowns, account)
+            except KeyError:
+                pass
+            else:
+                raise HTTPException(429, headers={**HEADERS, 'Retry-After': str(max(1, int(until-time.monotonic())+1))})
+            self.accounts.add(account)
+            try:
+                async with self.open_user(self.db, account) as tg:
+                    doc = await document(tg)
+                    return await _thumbnail(tg, doc), (account, stamp), doc
+            except errors.FloodWaitError as exc:
+                delay = max(1, exc.seconds)
+                _put(self.cooldowns, account, time.monotonic()+delay, delay, 128)
+                raise HTTPException(429, headers={**HEADERS, 'Retry-After': str(delay)}) from None
+            except (AccountUnavailable, SourceDenied, errors.ForbiddenError):
+                continue
+            finally:
+                self.accounts.discard(account)
+        raise LookupError
+
+    async def _serve(self, request, owner, resolve, asset_id=None):
+        try:
+            if not telegram_application.get().enabled:
+                raise LookupError
+            with (self.db() if asset_id else nullcontext()) as conn:
+                data = await self._read(request, owner, resolve, asset_id, conn)
+            if not data:
+                return Response(status_code=204, headers=HEADERS)
+            return Response(data, media_type='image/jpeg', headers=HEADERS)
+        except AccountBusy:
+            return Response(status_code=503, headers={**HEADERS, 'Retry-After': '1'})
+        except (LookupError, ValueError, SourceDenied):
+            return Response(status_code=404, headers=HEADERS)
+        except (TimeoutError, errors.RPCError, OSError):
+            return Response(status_code=502, headers=HEADERS)
+
+    async def _read(self, request, owner, resolve, asset_id, conn):
+        identity, sessions, document = resolve(conn)
+        app = telegram_application.get()
+        if asset_id:
+            try:
+                return self._cached(conn, asset_id, identity, sessions)
+            except KeyError:
+                pass
+            # The dedicated autocommit connection releases this lock on every exit.
+            if not conn.execute('SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked',
+                                (f'wvb-thumbnail:{asset_id}',)).fetchone()['locked']:
+                raise AccountBusy
+            try:
+                return self._cached(conn, asset_id, identity, sessions)
+            except KeyError:
+                pass
+        else:
+            key = owner, app.revision, identity, sessions
+            try:
+                return _get(self.cache, key)
+            except KeyError:
+                pass
+        if self.slots.locked():
+            raise AccountBusy
+        async with self.slots, asyncio.timeout(10):
+            task = asyncio.create_task(self._load(sessions, document))
+            try:
+                while not task.done():
+                    await asyncio.wait({task}, timeout=.25)
+                    if await request.is_disconnected():
+                        return None
+                data, session, doc = task.result()
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if asset_id and data and not await asyncio.to_thread(_decodes, data):
+                raise OSError('Invalid thumbnail')
+        latest = await asyncio.to_thread(telegram_application.load, self.db)
+        if self.refresh_sources is not None:
+            self.registry.refresh(await asyncio.to_thread(self.refresh_sources))
+        if (not latest.enabled or latest.revision != app.revision or latest.relay != app.relay
+                or latest.relay_account != app.relay_account or not self.auth.session_active(owner)
+                or resolve(conn)[:2] != (identity, sessions)):
+            raise LookupError
+        if not asset_id:
+            _put(self.cache, key, data, 180 if data else 45, 128)
+        elif data:
+            self._save(conn, asset_id, identity, session, doc, data)
+        return data

@@ -1,0 +1,21 @@
+.library-status{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.library-cleanup-dialog .recollect-warning{color:color-mix(in oklch,var(--danger) 80%,var(--ink));font-weight:600}
+.library .card-media .cleanup-more{position:absolute;right:6px;top:6px;min-height:32px;width:34px;padding:0;color:var(--stage-ink);background:var(--stage);border-color:var(--stage-line)}
+.library .cleanup-more+.draft-flag{right:46px;top:11px}
+.cleanup-popup{display:grid;position:fixed;z-index:54;padding:5px;min-width:min(190px,94vw);background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow-lg)}
+.cleanup-popup .button{justify-content:flex-start;min-height:40px}
+.button.cleanup-action{color:color-mix(in oklch,var(--danger) 80%,var(--ink))}
+.dialog.library-cleanup-dialog{width:min(500px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;overflow-wrap:anywhere}
+.library-cleanup-dialog fieldset{display:grid;gap:6px;border:0;padding:0;margin:0}
+.library-cleanup-dialog label{display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:7px}
+.library-cleanup-dialog input{margin-top:4px;accent-color:var(--primary)}
+.library-cleanup-dialog small{color:var(--ink-3);font-size:12px}
+.library-cleanup-dialog label small{display:block;margin-top:2px}
+.cleanup-impact{font-size:13px;background:var(--surface-2);padding:12px;border-radius:8px;margin-block:12px}
+.cleanup-impact ul{max-height:min(28dvh,260px);overflow:auto;overscroll-behavior:contain;margin-top:6px}
+.cleanup-impact li{display:grid;grid-template-columns:1fr 1fr;gap:12px;border-top:1px solid var(--line);padding-block:6px}
+.cleanup-impact li span:last-child{text-align:right}
+.library-cleanup-dialog footer{display:flex;justify-content:flex-end;gap:8px}
+.library-cleanup-dialog .button.cleanup-confirm{background:color-mix(in oklch,var(--danger) 85%,var(--ink));border-color:transparent;color:var(--surface)}
+.library-cleanup-dialog:has([aria-busy=true]) .dialog-close{visibility:hidden}
+@media(max-width:640px){.library-cleanup-dialog footer .button,.cleanup-popup .button{min-height:44px}.library .card-media .cleanup-more{min-height:38px;width:38px}.library .cleanup-more+.draft-flag{right:48px}}
