@@ -97,7 +97,8 @@ export function readPublishCapability(signal?:AbortSignal){
 async function requestImageDefaults(signal?:AbortSignal,init?:RequestInit){
   const result=await request<SharedImageDefaults>(`${prefix}/image-defaults`,signal,init);
   const validRoute=(route:ImageRoutes['cover']|undefined)=>route&&(route.mode==='site'||route.mode==='r2')&&
-    typeof route.path==='string'&&(route.directory==null||route.directory==='work'||route.directory==='custom');
+    typeof route.path==='string'&&(route.directory==null||route.directory==='work'||route.directory==='custom')&&
+    (route.quality===undefined||(Number.isInteger(route.quality)&&route.quality>=1&&route.quality<=100));
   if(!validRevision(result.defaultsRevision)||!validRoute(result.cover)||!validRoute(result.shots)){
     throw Error('发布服务未返回完整的共享图片默认值。');
   }

@@ -1,4 +1,4 @@
-# Optional overlay for docker-compose.test.yml. No profile enables publishing automatically.
+# R2 扩展沿用工作台默认启动的发布进程。
 x-r2-service: &service
   image: ${TVW_API_IMAGE:-tvw-test-api:local}
   read_only: true

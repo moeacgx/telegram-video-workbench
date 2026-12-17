@@ -167,6 +167,10 @@ def _validate_submission(snapshot: FrozenSnapshot, submission: DraftSubmission) 
                 'draftVersion': snapshot.key.version,
                 'sourceUpdatedOn': snapshot.source_updated_on.isoformat() if snapshot.source_updated_on else None,
                 **snapshot.site_metadata}
+    if snapshot.cover.mode == 'site' and snapshot.cover.upload_directory:
+        expected.update({'mediaStorage': 'AUTO', 'coverDirectory': snapshot.cover.upload_directory})
+    if snapshot.gallery and snapshot.gallery[0].mode == 'site' and snapshot.gallery[0].upload_directory:
+        expected.update({'mediaStorage': 'AUTO', 'screenshotsDirectory': snapshot.gallery[0].upload_directory})
     allowed = set(expected) | {'episodes', 'description', 'coverUrl', 'screenshots'}
     if (payload.keys() - allowed or expected.keys() - payload.keys()
             or any(payload[k] != v for k, v in expected.items()) or payload.get('isDraft') is not True

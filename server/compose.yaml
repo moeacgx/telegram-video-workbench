@@ -12,7 +12,6 @@ x-telegram: &telegram
   WVB_TELEGRAM_RELAY: ${WVB_TELEGRAM_RELAY:-}
 # API 和发布进程共享目标配置，实际能力由发布进程写入 PostgreSQL。
 x-publish-metadata: &publish-metadata
-  WVB_PUBLISH_ENABLED: ${WVB_PUBLISH_ENABLED:-}
   WVB_SERVICE_CONFIG_KEYS: ${WVB_SERVICE_CONFIG_KEYS:-}
   WVB_SITE_BASE_URL: ${WVB_SITE_BASE_URL:-}
   WVB_BUNNY_LIBRARY: ${WVB_BUNNY_LIBRARY:-}
@@ -120,7 +119,6 @@ services:
     depends_on: *worker-deps
   publish:
     <<: *runtime
-    restart: on-failure
     command: [python, -m, app.publish_entry]
     environment:
       <<: *publish-metadata

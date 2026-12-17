@@ -9,7 +9,7 @@ import {useSyncExternalStore} from 'react';
 import {publicationSelection,resolveRoute,subscribeRoute,writeRoute} from './app-routes';
 import {listPreparations,type PendingPreparation} from './publication-api';
 
-const stepNames:Record<StepKind,string>={source:'核验原片',r2_original:'R2 原片',bunny_upload:'Bunny 上传',bunny_ready:'Bunny 播放',
+const stepNames:Record<StepKind,string>={source:'核验素材',r2_original:'R2 原片',bunny_upload:'Bunny 上传',bunny_ready:'Bunny 播放',
   image:'图片核验',site_preflight:'站点来源核对',site_draft:'站点草稿与图片',download:'下载登记',
   site_ready:'站点就绪核验',publish:'最终公开'};
 const reasons:Record<string,string>={
@@ -102,7 +102,7 @@ export function EpisodeSteps({episode,steps,disabled,onRecover,onFence}:{episode
     {open&&needsCache&&(cacheId
       ?<OriginalCache {...{state,start,disabled}}/>
       :<p>服务端尚未提供此分集的原片缓存入口。</p>)}
-    <ul>{steps.map(step=><StepLine key={step.kind} {...{step,disabled,onRecover,onFence}} originalReady={!!cacheId&&state.kind==='cached'}/>)}</ul>
+    <ul>{steps.filter(step=>step.kind!=='r2_original'&&step.kind!=='download').map(step=><StepLine key={step.kind} {...{step,disabled,onRecover,onFence}} originalReady={!!cacheId&&state.kind==='cached'}/>)}</ul>
   </details>;
 }
 
@@ -172,7 +172,7 @@ function ProductionPreflight({workId,version,latest,disabled,onConfirm}:{workId:
   return <section aria-label="站点草稿预检">
     <h3>第 {version} 版站点草稿预检</h3>
     <p>此处只确认站点草稿。要公开发布，请在编辑器选择「公开发布」并单独确认。</p>
-    {(error||preflight?.blockers.length)?<div className="actions"><a href="#/settings/site">检查站点连接</a><a href="#/settings/stream">检查视频库</a><a href="#/settings/buckets">检查 R2 存储桶</a><a href="#/settings/media">检查媒体去向</a></div>:null}
+    {(error||preflight?.blockers.length)?<div className="actions"><a href="#/settings/site">检查站点连接</a><a href="#/settings/stream">检查视频库</a><a href="#/settings/r2">检查 R2 图片连接</a><a href="#/settings/media">检查图片设置</a></div>:null}
     {preflight?.defaultsRevision!=null&&<p>服务配置修订 {preflight.serviceRevision} · 共享图片默认值修订 {preflight.defaultsRevision}</p>}
     {changed&&<div className="push-line"><p role="status">服务配置或图片默认值已更新，请重新预检并核对发布目标。</p>
       <Button disabled={disabled} onClick={refresh}>重新预检</Button></div>}
@@ -189,12 +189,10 @@ function ProductionPreflight({workId,version,latest,disabled,onConfirm}:{workId:
       </li>)}</ol>:<p>当前版本没有图片目标。</p>}
       <h4>确认入队后的写入</h4>
       <ul className="publish-checklist">
-        {effects.privateR2Originals&&<li>将各集原片上传至私有 R2 桶。</li>}
         {effects.bunnyUpload&&<li>为各集上传 Bunny 播放源，转码就绪前禁止公开。</li>}
         {preflight.images.some(image=>!('blocker' in image)&&image.mayBeVisibleBeforePublication)&&
           <li>公开 R2 图片写入后，可在作品公开前通过图片地址访问。</li>}
         {effects.siteDraft&&<li>写入站点草稿{effects.siteUploadedImages.length>0&&'并上传所选图片'}。</li>}
-        {effects.siteDownloads&&<li>在站点登记各集的原片下载资源。</li>}
         {effects.publicRequiresApproval&&<li>作品公开需要操作员另行确认。</li>}
       </ul>
     </div>}
@@ -368,6 +366,16 @@ export function Publication({draft,version,dirty,busy}:{draft:Draft;version:numb
   </Modal>;
 }
 
+export function PublishBlockers({capability}:{capability:PublishCapability}){
+  const {configurationMissing,contractBlockers}=capability;
+  return <>
+    {!capability.site&&!configurationMissing.length&&<p>请在「服务连接」中配置站点 HTTPS 地址。</p>}
+    <ul className="publish-checklist">{[...configurationMissing,...contractBlockers].map(reason=><li key={reason}>{reason}</li>)}</ul>
+    {configurationMissing.some(reason=>reason.includes('Bunny 上传密钥'))&&<p>请到「服务连接 → Bunny Stream」填写并保存当前视频库的 API Key，用于视频上传。</p>}
+    {!!contractBlockers.length&&<p>请核对站点发布验收记录、目标站点及有效期。</p>}
+  </>;
+}
+
 export function CapabilityNotice(){
   const [capability,setCapability]=useState<PublishCapability|null>(null);
   const [error,setError]=useState('');
@@ -389,11 +397,8 @@ export function CapabilityNotice(){
   },[]);
   if(error)return <p role="alert">无法读取当前发布能力。{error}</p>;
   if(!capability)return <p role="status">正在读取发布能力…</p>;
-  if(capability.enabled===false)return <p role="status">发布未启用。仍可保存连接并检查站点和 Bunny 目录。</p>;
-  if(capability.ready)return <p role="status">发布进程与站点合同已就绪。提交后后台会核验原片和图片去向。</p>;
-  return <ul className="publish-checklist" role="alert">
-    {(capability.configurationMissing.length?capability.configurationMissing:capability.contractBlockers).map((reason,i)=><li key={`${i}:${reason}`}>{reason}</li>)}
-  </ul>;
+  if(capability.ready)return <p role="status">发布进程与站点合同已就绪。提交后视频会上传到 Bunny，后台会核验图片去向。</p>;
+  return <div role="status"><PublishBlockers capability={capability}/></div>;
 }
 
 export function PublishQueue({history=false}:{history?:boolean}={}){

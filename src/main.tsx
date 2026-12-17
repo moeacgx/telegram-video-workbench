@@ -25,7 +25,6 @@ import {PublishQueuePage} from './pages/publish-queue';
 import {PublishHistoryPage} from './pages/publish-history';
 import {FieldRulesPage} from './pages/field-rules';
 import {ConnectionsPage,TelegramConnectionsPage} from './pages/connections';
-import {StoragePage,useStorage} from './pages/r2-buckets';
 import {OperationsPage} from './pages/operations';
 import type {AssetFilter,IntakeStatus,Mode,ServerAsset,ServerSource,TopicFetchStatus} from './persist';
 import {ImageSettings,PublishPreview,SharedImageSettings,WorkRoutes,loadSettings,summarizeDestination} from './routes';
@@ -33,7 +32,7 @@ import type {Overrides} from './routes';
 import {readImageDefaults} from './publication-api';
 import type {SharedImageDefaults} from './publication-api';
 import {PublishOptions,PushSettings,useSiteDirectory} from './push';
-import {PointInput,PointSource,useTimepoints} from './timepoints';
+import {PointInput,PointSource,useTimepoints,type PointInputs} from './timepoints';
 import {AssetTitleEditor,AssetTitleStatus} from './asset-title';
 import {AssetFieldsEditor} from './asset-fields-editor';
 import {FieldRulesBatch,FieldRulesSettings} from './field-rules';
@@ -130,7 +129,7 @@ function App(){
   const publishChoices=useRef(new Map<string,boolean>());
   const [publicMode,setPublicMode]=useState(false);
   const [active,setActive]=useState('');
-  const [raw,setRaw]=useState<Record<string,string>>({});
+  const [raw,setRaw]=useState<PointInputs>({});
   const [busy,setBusy]=useState(false);
   const [dirty,setDirty]=useState(false);
   const [notice,setNotice]=useState('');
@@ -147,7 +146,6 @@ function App(){
   const server=mode?.kind==='server';
   const formal=mode?.kind==='server'&&mode.ok;
   const signedIn=formal&&authenticated;
-  const storage=useStorage(page==='settings/buckets'||page==='settings/media',signedIn);
   const source=page==='library'?query.get('source')??'':'';
   const kind=serverSources.find(s=>s.id===source)?.kind??query.get('dimension');
   const dimension:Dimension=server?kind==='channel'||kind==='group'?kind:'all':localDimension;
@@ -168,10 +166,6 @@ function App(){
     setSharedSettings(previous=>previous&&previous.defaultsRevision>value.defaultsRevision?previous:value);
     setSharedSettingsError('');
   },[]);
-  useEffect(()=>{
-    const view=storage.view;
-    if(signedIn&&view?.media)acceptSharedSettings({defaultsRevision:view.defaultsRevision,cover:view.media.cover,shots:view.media.shots});
-  },[storage.view,signedIn,acceptSharedSettings]);
   useEffect(()=>{
     if(!signedIn){publishChoices.current.clear();setSharedSettings(null);setSharedSettingsError('');return}
     const abort=new AbortController();
@@ -457,7 +451,7 @@ function App(){
   const refreshAssets=()=>setAssetAttempt(n=>n+1);
   const intakeProps={query,sources:serverSources,sourceError,sourcesLoading,reloadSources:()=>setSourceAttempt(n=>n+1),initialSource:query.get('source')??'',initialTopic:query.get('topic')??'',onAssetsChanged:refreshAssets,
     workerReady:['online','partial'].includes(intake?.transports.source??''),batch:query.get('batch')??''};
-  const localDraftIds=new Set(Object.entries(drafts).filter(([key,d])=>dirtyKeys.current.has(key)||d.episodes.some(e=>raw[e.id]?.trim())).flatMap(([,d])=>d.episodes.map(ep=>ep.asset)));
+  const localDraftIds=new Set(Object.entries(drafts).filter(([key,d])=>dirtyKeys.current.has(key)||d.episodes.some(e=>raw[e.id])).flatMap(([,d])=>d.episodes.map(ep=>ep.asset)));
   const grid=mode?<Library
         counts={currentAssets?.counts} filtered={!!(source||filter.batch||filter.q||filter.received||dimension!=='all')}
         describe={id=>({id,title:cardOf(id).title,localDraft:localDraftIds.has(id)})} cacheState={id=>known.get(id)?.asset?.cacheState}
@@ -482,7 +476,7 @@ function App(){
           {filter.batch&&<Button onClick={()=>changeFilter('batch','')}>本批 {filter.batch.slice(0,8)} <X size={14}/></Button>}</div>}/>:null;
   if(!signedIn&&mode?.kind!=='local')return <main role="status">{issue||(mode?.kind==='server'&&!mode.ok?mode.reason:'正在核对后台会话…')}</main>;
   return <>
-    {signedIn?<AppShell page={page} hash={hash} mediaDirty={storage.dirty}>{({
+    {signedIn?<AppShell page={page} hash={hash}>{({
       overview:<OverviewPage sources={sourcesLoading||sourceError?undefined:serverSources.length}/>,
       'telegram/accounts':<TelegramAccountsPage onAccountsChanged={()=>{clearTelegramThumbnails();setSourceAttempt(n=>n+1)}}/>,sources:<SourcesPage {...intakeProps}/>,tasks:<TasksPage {...intakeProps}/>,
       intake:<IntakePage onAssetsChanged={refreshAssets}/>,library:<LibraryPage>{grid}</LibraryPage>,
@@ -490,13 +484,16 @@ function App(){
       'publishing/queue':<PublishQueuePage/>,'publishing/history':<PublishHistoryPage/>,
       'settings/site':<ConnectionsPage key="site" service="site"/>,
       'settings/stream':<ConnectionsPage key="bunny" service="bunny"/>,
+      'settings/r2':<ConnectionsPage key="r2" service="r2"/>,
       'settings/telegram':<TelegramConnectionsPage/>,
-      'settings/buckets':storage.legacy?<ConnectionsPage key="r2" service="r2"/>:<StoragePage storage={storage} media={false}/>,
-      'settings/media':storage.legacy?<div className="route-form service-connections-page">
-        <p role="status">当前 API 仅支持单一图片桶，升级后可分别选择存储桶。</p>
-        <div className="actions"><a href="#/settings/buckets">管理 R2 存储桶</a><a href="#/settings/stream">Bunny 视频库</a></div>
+      'settings/buckets':<div className="route-form service-connections-page">
+        <div className="actions"><a href="#/settings/media">图片设置</a><a href="#/settings/site">憋佬仔</a><a href="#/settings/stream">Bunny Stream</a></div>
         <SharedImageSettings onRead={acceptSharedSettings}/>
-      </div>:<StoragePage storage={storage} media/>,
+      </div>,
+      'settings/media':<div className="route-form service-connections-page">
+        <div className="actions"><a href="#/settings/site">憋佬仔</a><a href="#/settings/stream">Bunny Stream</a><a href="#/settings/r2">Cloudflare R2 连接</a></div>
+        <SharedImageSettings onRead={acceptSharedSettings}/>
+      </div>,
       'settings/fields':<FieldRulesPage><a href="#/settings/media">封面与截图去向</a></FieldRulesPage>,
       'settings/operations':<OperationsPage status={sourceStrip(intake)}/>
     })[page]}</AppShell>:<main><header className="bar">冬日剪辑台 · 离线样机<ImageSettings settings={settings} onSave={setSettings}/>
@@ -632,7 +629,7 @@ type EditorProps={
   updateAssetTitle:(id:string,title:AssetTitleSnapshot,sourceText:string|null)=>void;
   draft:Draft;target:Target;cardOf:(id:string)=>Card;ep:Draft['episodes'][number]|undefined;number:(id:string)=>number;
   edit:(patch:Partial<Draft>,keepKeys?:boolean)=>void;switchTo:(id:string)=>void;
-  raw:Record<string,string>;setRaw:(v:Record<string,string>)=>void;receive:(draft:Draft)=>void;
+  raw:PointInputs;setRaw:(v:PointInputs)=>void;receive:(draft:Draft)=>void;
   moveEpisode:(from:number,to:number)=>void;moveFrame:(from:number,to:number)=>void;
   busy:boolean;dirty:boolean;notice:string;issue:string;settings:ReturnType<typeof loadSettings>;
   sharedSettings:SharedImageDefaults|null;sharedSettingsError:string;retrySharedSettings:()=>void;
@@ -653,7 +650,7 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
   useEffect(()=>{alive.current=true;return ()=>{alive.current=false;previewUrls.current.forEach(url=>URL.revokeObjectURL(url));previewUrls.current.clear()}},[]);
   const shotsInput=useRef<HTMLInputElement>(null),posterInput=useRef<HTMLInputElement>(null);
   const pickerEpisode=useRef('');
-  const points=useTimepoints({draft:D,cardOf,raw,setRaw,switchTo,setIssue,setNotice,edit,save,savedVersion,dirty,publicMode,choosePublicMode,
+  const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,save,savedVersion,dirty,publicMode,choosePublicMode,
     busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive});
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
@@ -703,7 +700,8 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
     onDragLeave:(e:DragEvent)=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setDropZone('')},
     onDrop:(e:DragEvent)=>{e.preventDefault();e.stopPropagation();setDropZone('');if(busy)return;if(e.dataTransfer.types.includes('Files')){void addImages(Array.from(e.dataTransfer.files),poster);return}if(poster){const id=e.dataTransfer.getData('application/x-winter-frame'),f=D.frames.find(f=>f.id===id);if(f)chooseFrameCover(f)}}
   }}
-  const unsaved=dirty||D.episodes.some(e=>raw[e.id]?.trim());
+  const {unsaved}=points;
+  const input=ep?raw[ep.id]:undefined;
   const coverFrame=D.frames.find(f=>f.id===D.cover?.frameId);
   const coverAsset=coverFrame?.asset??current?.id;
   function selectEpisode(id:string){
@@ -728,7 +726,7 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
       <div className="frame-actions"><span draggable={!busy} className="handle" title="拖动图片"><GripVertical size={14}/></span>
          <Controls name={`图 ${i+1}`} index={i} count={D.frames.length} move={to=>moveFrame(i,to)}/>
           <Button className="small" variant="ghost" disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>chooseFrameCover(f)}>{D.cover?.frameId===f.id?'封面':'设封面'}</Button>
-         <Button className="icon danger" variant="ghost" disabled={busy||D.cover?.frameId===f.id} title={D.cover?.frameId===f.id?'请先更换封面':'移除截图'} aria-label={`移除图 ${i+1}`} onClick={()=>edit({frames:D.frames.filter(x=>x.id!==f.id)})}><X size={13}/></Button>
+         <Button className="icon danger" variant="ghost" disabled={busy||D.cover?.frameId===f.id} title={D.cover?.frameId===f.id?'请先更换封面':'移除截图'} aria-label={`移除图 ${i+1}`} onClick={()=>points.removePoint(f)}><X size={13}/></Button>
       </div>
     </li>)}</ol>
   </details>;
@@ -744,7 +742,7 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
         <p className="hint">拖动把手或用箭头调集序，不改变图序与对象键。</p>
         <ol data-testid="episodes">{D.episodes.map((e,i)=><li key={e.id} data-asset={e.asset} data-episode={e.id} className={`episode ${ep?.id===e.id?'current':''}`} {...sortable('episode',e.id,from=>moveEpisode(D.episodes.findIndex(x=>x.id===from),i))}><span draggable={!busy} className="handle" title="拖动分集"><GripVertical size={14}/></span><button className="episode-pick" disabled={busy} aria-pressed={ep?.id===e.id} onClick={()=>selectEpisode(e.id)}>
           {cardOf(e.asset).real?<TelegramThumbnail assetId={e.asset} className="thumb-blank small" size={14}/>:cardOf(e.asset).still?<img alt="" src={cardOf(e.asset).still}/>:<span className="thumb-blank small"><Film size={14}/></span>}
-          <span><small>第 {i+1} 集 · {cardOf(e.asset).duration?time(cardOf(e.asset).duration*1000):'时长未知'}</small><b>{e.title}</b><i>{D.frames.filter(f=>f.episode===e.id).length} 张图或时间点{raw[e.id]?.trim()?' · 待添加':''}</i></span></button><Controls name={`第 ${i+1} 集`} index={i} count={D.episodes.length} move={to=>{if(!busy)moveEpisode(i,to)}}/></li>)}</ol>
+          <span><small>第 {i+1} 集 · {cardOf(e.asset).duration?time(cardOf(e.asset).duration*1000):'时长未知'}</small><b>{e.title}</b><i>{D.frames.filter(f=>f.episode===e.id).length} 张图或时间点{raw[e.id]?.frameId?' · 待更新':raw[e.id]?' · 待添加':''}</i></span></button><Controls name={`第 ${i+1} 集`} index={i} count={D.episodes.length} move={to=>{if(!busy)moveEpisode(i,to)}}/></li>)}</ol>
       </aside>}
       {ep&&current&&<>
         <section className="inspector-body" key={ep.id}>
@@ -759,16 +757,18 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
           {!single&&<label>第 {number(ep.id)} 集 · 分集标题<input value={ep.title} disabled={busy} onChange={e=>edit({episodes:D.episodes.map(x=>x.id===ep.id?{...x,title:e.target.value}:x)})}/></label>}
         </section>
         <section className="point-editor">
-          <PointInput value={raw[ep.id]??''} onChange={text=>{setRaw({...raw,[ep.id]:text});setIssue('');setNotice('')}}
+          <PointInput value={input?.text??''} onChange={text=>points.changeInput(ep.id,text,input?.frameId)}
+            cancel={input?.frameId?()=>points.changeInput(ep.id,''):undefined}
             add={()=>points.collect(ep.id)} busy={busy}/>
           <div className="point-list">{D.frames.filter(f=>f.episode===ep.id&&f.source!=='upload').map(f=>{
             const selected=coverFrame===f,stamp=time(f.ms,true);
-            return <div className="point-chip" key={f.id}>
+            return <div className={`point-chip${input?.frameId===f.id?' editing':''}`} key={f.id}>
+              <Button variant="ghost" disabled={busy} aria-label={`修改时间点 ${stamp}`} onClick={()=>points.editPoint(f)}>
+                {f.image&&<img src={f.image} alt=""/>}{stamp}</Button>
               <Button variant="ghost" disabled={busy} aria-pressed={selected} aria-label={`设 ${stamp} 为封面`}
-                onClick={()=>{edit({cover:{frameId:f.id,image:f.image,name:`第 ${number(f.episode)} 集 · ${stamp}`}});setIssue('')}}>
-                {f.image&&<img src={f.image} alt=""/>}{stamp}{selected&&<b>封面</b>}</Button>
-              <Button variant="ghost" disabled={busy||selected} title={selected?'请先更换封面':'移除时间点'} aria-label={`移除 ${stamp}`}
-                onClick={()=>{edit({frames:D.frames.filter(x=>x.id!==f.id)});document.getElementById('episode-points')?.focus()}}><X size={14}/></Button>
+                onClick={()=>chooseFrameCover(f)}>{selected?'封面':'设封面'}</Button>
+              <Button variant="ghost" disabled={busy} title={selected?'移除时间点并取消封面':'移除时间点'} aria-label={`移除 ${stamp}`}
+                onClick={()=>{points.removePoint(f);document.getElementById('episode-points')?.focus()}}><X size={14}/></Button>
             </div>;
           })}</div>
         </section>
@@ -804,10 +804,10 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
           </div>
         </section>
         <section className="editor-publish">
-        <PublishOptions key={D.id} draft={D} edit={edit} busy={busy} siteDirectory={siteDirectory}/>
+        <div className="section-title"><Send size={15} aria-hidden="true"/><h2>发布设置</h2></div>
         {points.progress}
         <div inert={busy}>
-          <details><summary><Send size={15}/> 发布去向 · {D.routes&&(D.routes.cover||D.routes.shots)?'含作品覆盖':'跟随系统默认'}</summary>
+          <details><summary>发布去向 · {D.routes&&(D.routes.cover||D.routes.shots)?'含作品覆盖':'跟随系统默认'}</summary>
           {routes?<ul className="facts">{([['封面',routes.cover],['截图',routes.shots]] as const).map(([label,fact])=><li className="fact" key={label}><strong>{label}</strong>{fact?<><span className={`mode-tag ${fact.mode}`}>{fact.mode==='site'?'站点':'R2'}</span>{fact.override&&<span className="mode-tag override">覆盖</span>}<small className={fact.error?'err':''}>{fact.error?'待处理':fact.detail}</small></>:<small>截图后显示</small>}</li>)}</ul>:
             <ul className="facts">{([['cover','封面'],['shots','截图']] as const).map(([kind,label])=>{
               const override=D.routes?.[kind];
@@ -827,6 +827,7 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
           </div>
         </div>
         </section>
+        <PublishOptions key={D.id} draft={D} edit={edit} busy={busy} siteDirectory={siteDirectory}/>
       </aside>
     </div>
     <footer className="editor-actions">

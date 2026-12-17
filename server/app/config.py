@@ -29,7 +29,6 @@ class Settings:
     site_script_token: str | None = None
     bunny_library: str = 'mock-library'
     bunny_access_key: str | None = None
-    publish_enabled: bool = False
     r2_account: str | None = None
     r2_key_id: str | None = None
     r2_secret_key: str | None = None
@@ -57,7 +56,6 @@ class Settings:
             site_script_token=os.environ.get('WVB_SITE_SCRIPT_TOKEN') or None,
             bunny_library=os.environ.get('WVB_BUNNY_LIBRARY') or 'mock-library',
             bunny_access_key=os.environ.get('WVB_BUNNY_ACCESS_KEY') or None,
-            publish_enabled=os.environ.get('WVB_PUBLISH_ENABLED') == '1',
             r2_account=os.environ.get('WVB_R2_ACCOUNT') or None,
             r2_key_id=os.environ.get('WVB_R2_KEY_ID') or None,
             r2_secret_key=os.environ.get('WVB_R2_SECRET_KEY') or None,

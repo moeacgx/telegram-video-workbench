@@ -7,20 +7,18 @@ import {TelegramBotSettings} from '../telegram-bot-settings';
 
 const sections:[string,string,Record<string,string>][]=[
   ['site','憋佬仔网站 API',{site_base_url:'HTTPS 站点源地址'}],
-  ['bunny','Bunny Stream',{bunny_library:'Video library ID（正整数）'}],
-  ['original','R2 私有原片',{r2_account:'账户 ID',r2_key_id:'Access Key ID',r2_secret_key:'Secret Access Key',r2_download_bucket:'私有下载桶'}],
-  ['image','R2 公开图片（可选）',{r2_image_bucket:'独立公开桶',r2_image_domain:'HTTPS 展示域名'}]
+  ['bunny','Bunny Stream',{bunny_library:'Video library ID（正整数）',bunny_access_key:'Bunny Stream API Key'}],
+  ['image','Cloudflare R2 图片',{r2_account:'账户 ID',r2_key_id:'Access Key ID',r2_secret_key:'Secret Access Key',r2_image_bucket:'图片桶',r2_image_domain:'HTTPS 图片展示域名'}]
 ];
 const pairFields:Record<string,[string,string]>={
   site:['site_metadata_token','site_script_token'],
-  bunny:['bunny_directory_access_key','bunny_access_key']
 };
 const labels:Record<string,string>={
-  pending:'已交给发布进程，稍后刷新连接状态查看结果。',disabled:'本地格式通过。发布未启用，未远程读桶。需由管理员核对队列并启用发布进程。',
+  pending:'已交给发布进程，稍后刷新连接状态查看结果。',disabled:'上次未完成读桶检查，请重新检查连接。',
   offline:'发布已启用但无有效心跳。请检查 publish 服务后重试。',stale:'发布进程尚未加载本次保存，稍后重试。',
   mismatch:'发布进程的 R2 目标与当前配置不一致，请核对账户和桶。',worker_keys:'发布进程缺少 R2 凭据，请核对部署配置。',
-  unused:'未使用公开图桶，无需检查。',bucket:'请保存有效的桶名。',domain:'请保存公开图片的 HTTPS 展示域名。',same_bucket:'公开图片与私有原片必须使用不同的桶。',
-  account:'请先在 R2 私有原片中保存 32 位小写十六进制账户 ID。',r2_keys:'请在 R2 私有原片中补齐 Access Key ID 和 Secret Access Key。',
+  unused:'未使用图片桶，无需检查。',bucket:'请保存有效的桶名。',domain:'请保存图片的 HTTPS 展示域名。',same_bucket:'图片桶配置无效。',
+  account:'请保存 32 位小写十六进制 R2 账户 ID。',r2_keys:'请补齐 R2 Access Key ID 和 Secret Access Key。',
   site_url:'请保存 HTTPS 站点源地址，不含路径。',library:'请保存数字视频库 ID。',directory_key:'操作密钥未登记，请填写憋佬仔站点操作令牌或 Bunny 视频库 API key。',
   key_unavailable:'工作台无法解密已保存的目录凭据，请核对配置密钥版本。',auth:'上游返回 HTTP 401，凭据未获接受，请核对当前服务的凭据是否有效。',
   site_scope:'HTTP 403，站点提示当前有效权限不足。请核对已创建密钥的实际权限，读取目录需要 script.publish 或 metadata.write 任一项。',
@@ -48,25 +46,21 @@ function imageHost(input:string){
   }catch{return ''}
 }
 function r2State(saved:ServiceStatus['values'],original?:R2Draft,image?:R2Draft){
-  const download=saved.r2_download_bucket.trim(),pictures=saved.r2_image_bucket.trim();
-  const privateBucket=original?.bucket??download,publicBucket=image?.bucket??pictures;
+  const pictures=saved.r2_image_bucket.trim();
+  const publicBucket=image?.bucket??pictures;
   const domain=image?.domain??saved.r2_image_domain.trim();
-  const accountChanged=original?.account!==undefined&&original.account!==saved.r2_account.trim();
-  const shared=[accountChanged&&'账户 ID',original?.credentials&&'密钥'].filter(Boolean).join('和');
-  const same=!!publicBucket&&privateBucket===publicBucket;
   const invalidBucket=(value:string)=>value&&(value.length<3||!dnsLabel.test(value));
   const bucketHint='桶名需为 3–63 位小写字母、数字或连字符，首尾不能是连字符。';
-  const originalError=privateBucket&&privateBucket===pictures?'私有桶与已保存的公开桶同名，请使用不同的桶。':invalidBucket(privateBucket)?bucketHint:'';
   const imageErrors=[
-    same?labels.same_bucket:publicBucket&&publicBucket===download?'公开桶与已保存的私有桶同名，请先保存不同的私有桶或更换公开桶。':'',
     invalidBucket(publicBucket)?bucketHint:'',
     domain&&!imageHost(domain)?'展示域名请填纯主机名，可带 https://，不能含路径、端口、查询或片段。':''
   ].filter(Boolean).join(' ');
-  const missing=domain&&!publicBucket?'请填写独立公开桶。':publicBucket&&!domain?'请填写公开图片的 HTTPS 展示域名。':'';
+  const missing=domain&&!publicBucket?'请填写图片桶。':publicBucket&&!domain?'请填写公开图片的 HTTPS 展示域名。':'';
   return {
-    original:{dirty:!!shared||privateBucket!==download,error:originalError,dependency:''},
-    image:{dirty:publicBucket!==pictures||(imageHost(domain)||domain)!==(imageHost(saved.r2_image_domain)||saved.r2_image_domain.trim()),error:imageErrors,
-      dependency:[missing,shared&&`共用的 R2 ${shared}有未保存的修改，请先在「R2 私有原片」保存或撤销。`].filter(Boolean).join(' ')}
+    original:{dirty:false,error:'',dependency:''},
+    image:{dirty:publicBucket!==pictures||(imageHost(domain)||domain)!==(imageHost(saved.r2_image_domain)||saved.r2_image_domain.trim())
+      ||(image?.account!==undefined&&image.account!==saved.r2_account.trim())||!!image?.credentials,error:imageErrors,
+      dependency:missing}
   };
 }
 
@@ -75,12 +69,12 @@ function ConnectionForm({section,data,busy,dirty,mark,save,check,validation,depe
   validation?:string;dependency?:string;
   save:(values:Record<string,string>,clear:string[],replace:boolean)=>void;check:()=>void;
 }){
-  const [name,title,fields]=section,pair=name==='site'||name==='bunny',keys=Object.keys(fields);
-  if(name==='site'||name==='bunny')keys.push(...pairFields[name]);
+  const [name,title,fields]=section,pair=name==='site',keys=Object.keys(fields);
+  if(name==='site')keys.push(...pairFields[name]);
   const [target,first,second]=keys;
   const [problem,setProblem]=useState('');
   const [submitted,setSubmitted]=useState(false);
-  const sharedKey=name+'_api_key',sharedLabel=name==='site'?'站点操作令牌':'视频库 API key';
+  const sharedKey=name+'_api_key',sharedLabel='站点操作令牌';
   const status=data.checks[name];
   const diagnostic=data.diagnostics?.[name];
   const [copyNotice,setCopyNotice]=useState('');
@@ -98,7 +92,12 @@ function ConnectionForm({section,data,busy,dirty,mark,save,check,validation,depe
     setProblem('');
     if(pair){mark(true);return}
     const inputs=new FormData(event.currentTarget),text=(key:string)=>String(inputs.get(key)??'').trim();
-    mark(true,name==='image'?{bucket:text('r2_image_bucket'),domain:text('r2_image_domain')}:{
+    mark(true,name==='image'?{
+      bucket:text('r2_image_bucket'),
+      domain:text('r2_image_domain'),
+      account:text('r2_account'),
+      credentials:['r2_key_id','r2_secret_key'].some(key=>!!inputs.get(key)||inputs.has('clear-'+key)),
+    }:{
       bucket:text('r2_download_bucket'),account:text('r2_account'),
       credentials:submitted||[first,second].some(key=>!!inputs.get(key)||inputs.has('clear-'+key))
     });
@@ -125,11 +124,12 @@ function ConnectionForm({section,data,busy,dirty,mark,save,check,validation,depe
     <fieldset disabled={busy||!data.writable} className="connection-fields"><legend>{title}</legend>
       {pair&&<>
           <small>{name==='site'?'一把站点操作令牌用于目录读取和发布。读取目录需获准的 script.publish 或 metadata.write；创建元数据才需要 metadata.write。':'同一把视频库 API key 用于读取目录及上传视频。代码对目录接口和上传客户端使用同一密钥；Pull Zone 是分发地址，无需填写。'}</small>
-          <small>凭据状态：{data.configured[first]||data.configured[second]?'已保存':'未登记'}。只表示工作台已保存，不代表上游已接受。</small>
-          <small>输入一次后，工作台会分别加密保存到兼容的目录和发布/上传配置；留空保留已存凭据。</small>
+          <small>目录凭据{data.configured[first]?'已保存':'待补充'}，{name==='site'?'发布':'上传'}凭据{data.configured[second]?'已保存':'待补充'}。</small>
+          {Boolean(data.configured[first])!==Boolean(data.configured[second])&&<small>请重新填写并保存{sharedLabel}，补齐两项凭据。</small>}
+          <small>填写一次即可分别加密保存。留空保留已有凭据。</small>
       </>}
-      {name==='original'&&<small>私有原片无需公开域名。账户和密钥与公开图片共用。</small>}
-      {name==='image'&&<small>沿用私有原片的 R2 账户和密钥。使用站点图片时两项可留空。发布关闭时仅核对本地配置，不远程读桶。</small>}
+      {name==='bunny'&&<small>同一把 Bunny Stream API Key 用于读取目录和上传视频，保存时使用字段 bunny_access_key。</small>}
+      {name==='image'&&<small>只配置图片桶和图片展示域名。密钥留空会保留已保存的值。</small>}
       {Object.entries(fields).map(([key,label])=>key in data.configured?(pair?null:<div key={key}>
         <label>{label} · {data.configured[key]?'已配置':'未登记'}<input type="password" autoComplete="new-password" name={key} placeholder="留空保留"/></label>
         {data.configured[key]&&<label className="connection-clear"><input type="checkbox" name={'clear-'+key}/> 清除{label}</label>}
@@ -165,7 +165,7 @@ export function TelegramConnectionsPage(){
 }
 
 export function ConnectionsPage({service}:{service:'site'|'bunny'|'r2'}){
-  const visible=sections.filter(([name])=>service==='r2'?name==='original'||name==='image':name===service);
+  const visible=sections.filter(([name])=>service==='r2'?name==='image':name===service);
   const [data,setData]=useState<ServiceStatus>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const [dirty,setDirty]=useState<Record<string,boolean>>({}),[versions,setVersions]=useState<Record<string,number>>({});
   const [drafts,setDrafts]=useState<Record<string,R2Draft|undefined>>({});
@@ -180,7 +180,7 @@ export function ConnectionsPage({service}:{service:'site'|'bunny'|'r2'}){
   function mark(name:string,value:boolean,draft?:R2Draft){
     setNotice('');
     clearDiagnostic(name);
-    if(name==='original'||name==='image')setDrafts(prev=>({...prev,[name]:draft}));
+    if(name==='image')setDrafts(prev=>({...prev,[name]:draft}));
     else setDirty(prev=>({...prev,[name]:value}));
     if(!value)setVersions(prev=>({...prev,[name]:(prev[name]??0)+1}));
   }
@@ -197,19 +197,19 @@ export function ConnectionsPage({service}:{service:'site'|'bunny'|'r2'}){
   }
   useEffect(()=>{void run(readConnections)},[]);
   return <div className="route-form service-connections-page">
-    {service==='r2'&&<p role="status">当前 API 仅支持原有单账户连接，尚未提供多桶管理。</p>}
+    {service==='r2'&&<p role="status">图片发布使用这里保存的 R2 图片桶连接。</p>}
     <div className="actions">
       <Button disabled={busy||r2?.original.dirty||r2?.image.dirty||Object.values(dirty).some(Boolean)} onClick={()=>void run(readConnections)}>刷新连接状态</Button>
-      {service==='r2'?<a href="#/settings/media">媒体去向</a>:<a href="#/settings/buckets">R2 存储桶</a>}
+      {service==='r2'?<a href="#/settings/media">图片设置</a>:<a href="#/settings/media">图片设置</a>}
       {service==='site'&&<><a href="#/settings/stream">Bunny Stream</a><a href="#/settings/telegram">Telegram 与 Bot</a></>}
       <a href="#/settings/operations">运行状态</a>
     </div>
     {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
     {data&&!data.writable&&<p role="alert">独立服务配置密钥未就绪，请先配置 WVB_SERVICE_CONFIG_KEYS。</p>}
-    <p>密钥留空保留原值。更换{service==='site'?'站点':service==='bunny'?'视频库':'R2 账户'}会清除对应旧凭据。只读检查使用已保存的配置。</p>
+    <p>密钥留空保留原值。更换{service==='site'?'站点':service==='bunny'?'视频库':'R2 图片连接'}会清除对应旧凭据。只读检查使用已保存的配置。</p>
     {data&&<div className="connection-grid">{visible.map(section=>{
       const [name,title]=section;
-      const state=name==='original'||name==='image'?r2?.[name]:undefined;
+      const state=name==='image'?r2?.image:undefined;
       return <ConnectionForm key={name+':'+(versions[name]??0)} section={section} data={data} busy={busy}
         dirty={state?.dirty??dirty[name]} validation={state?.error} dependency={state?.dependency} mark={(value,draft)=>mark(name,value,draft)}
         save={(values,clear,replace)=>void run(async()=>{

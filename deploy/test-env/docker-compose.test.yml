@@ -29,7 +29,6 @@ x-user-session: &user-session
   WVB_TELEGRAM_AGENT_INTERNAL_TOKEN: ${WVB_TELEGRAM_AGENT_INTERNAL_TOKEN:-}
 
 x-publish: &publish
-  WVB_PUBLISH_ENABLED: ${WVB_PUBLISH_ENABLED:-0}
   WVB_SERVICE_CONFIG_KEYS: ${WVB_SERVICE_CONFIG_KEYS:-}
   WVB_SITE_BASE_URL: ${WVB_SITE_BASE_URL:-}
   WVB_BUNNY_LIBRARY: ${WVB_BUNNY_LIBRARY:-}
@@ -165,7 +164,6 @@ services:
     <<: *runtime
     mem_limit: 384m
     memswap_limit: 384m
-    profiles: [publish]
     command: [python, -m, app.publish_entry]
     networks: [backend]
     environment:

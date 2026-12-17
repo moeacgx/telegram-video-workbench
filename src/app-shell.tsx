@@ -1,5 +1,5 @@
 import {useEffect,useState,type ReactNode} from 'react';
-import {Activity,Box,Clapperboard,Film,FolderOpen,Globe,History,Inbox,LayoutDashboard,ListChecks,Menu,PanelLeft,Radio,Route,Send,SlidersHorizontal,SquarePen,UserCircle,Users,Bot} from 'lucide-react';
+import {Activity,Clapperboard,Film,FolderOpen,Globe,History,Inbox,LayoutDashboard,ListChecks,Menu,PanelLeft,Radio,Route,Send,SlidersHorizontal,SquarePen,UserCircle,Users,Bot} from 'lucide-react';
 import {AdminControls} from './admin-auth';
 import {Button,Modal} from './ui';
 import {rememberPage,titles,writeRoute,type PageId} from './app-routes';
@@ -7,13 +7,13 @@ import {rememberPage,titles,writeRoute,type PageId} from './app-routes';
 const groups:[string,PageId[]][]=[
   ['',['overview']],['采集管理',['sources','tasks','intake']],['内容',['library','drafts']],
   ['发布',['publishing/queue','publishing/history']],
-  ['存储与分配',['settings/buckets','settings/media']],
+  ['图片设置',['settings/media']],
   ['服务连接',['settings/site','settings/stream','settings/telegram']],
   ['工作台设置',['telegram/accounts','settings/fields','settings/operations']]
 ];
 const icons={
   overview:LayoutDashboard,'telegram/accounts':Users,sources:Radio,tasks:ListChecks,intake:Inbox,library:FolderOpen,drafts:SquarePen,
-  'publishing/queue':Send,'publishing/history':History,'settings/buckets':Box,'settings/media':Route,
+  'publishing/queue':Send,'publishing/history':History,'settings/media':Route,
   'settings/site':Globe,'settings/stream':Film,'settings/telegram':Bot,'settings/fields':SlidersHorizontal,'settings/operations':Activity
 };
 export function AppShell({page,children,hash='',mediaDirty=false}:{page:PageId;children?:ReactNode;hash?:string;mediaDirty?:boolean}){

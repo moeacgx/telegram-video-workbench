@@ -111,8 +111,9 @@ class ServiceStore:
     def save(self, revision, public, changes):
         with self.db() as conn, conn.transaction():
             prior = conn.execute('SELECT targets FROM service_config WHERE singleton FOR UPDATE').fetchone()['targets']
-            if (any(k.startswith('r2_') for k in changes) or any(k.startswith('r2_') and
-                    prior.get(k) != public.get(k) for k in set(prior) | set(public))):
+            if (any(k == 'r2_download_bucket' for k in changes) or
+                    any(k == 'r2_download_bucket' and prior.get(k) != public.get(k)
+                        for k in set(prior) | set(public))):
                 if conn.execute('SELECT 1 FROM r2_legacy').fetchone():
                     raise HTTPException(409, '请从 R2 存储桶管理连接。')
             if not conn.execute("UPDATE service_config SET revision=revision+1,targets=%s,checks='{}' WHERE revision=%s",
@@ -230,8 +231,6 @@ def validate(public):
     for field in ['r2_download_bucket','r2_image_bucket']:
         if public.get(field) and not r2_bucket(public[field]):
             raise ValueError
-    if public.get('r2_image_bucket') and public.get('r2_image_bucket')==public.get('r2_download_bucket'):
-        raise ValueError
     if public.get('r2_image_domain'):
         public['r2_image_domain']=image_domain(public['r2_image_domain'].removesuffix('/'))
 
@@ -239,6 +238,11 @@ def validate(public):
 def prepare_changes(base,previous,sealed,values,clear,replace_both):
     public=dict(previous)
     changes=dict.fromkeys(clear)
+    if values.get('bunny_access_key') and not values.get('bunny_directory_access_key'):
+        values = {**values, 'bunny_directory_access_key': values['bunny_access_key']}
+    if 'bunny_access_key' in clear and 'bunny_directory_access_key' not in clear:
+        clear = [*clear, 'bunny_directory_access_key']
+        changes['bunny_directory_access_key'] = None
     configured=configured_fields(base,previous,sealed)
     for field,value in values.items():
         if not isinstance(value,str) or len(value)>4096:
@@ -253,10 +257,6 @@ def prepare_changes(base,previous,sealed,values,clear,replace_both):
     edited={k:public[k] for k in PUBLIC if k in values}
     validate(edited)
     public.update(edited)
-    if {'r2_image_bucket','r2_download_bucket'} & edited.keys():
-        bucket=public.get('r2_image_bucket',base.r2_image_bucket)
-        if bucket and bucket==public.get('r2_download_bucket',base.r2_download_bucket):
-            raise ValueError
     for service,(target,first,second) in PAIRS.items():
         old=target_value(target,previous.get(target,getattr(base,target)))
         new=public.get(target,old)
@@ -306,8 +306,6 @@ def read_probe(name,cfg,*,s3=None):
             raise ValueError
         if name=='image':
             image_domain(cfg.r2_image_domain)
-            if bucket==cfg.r2_download_bucket:
-                raise ValueError
         if s3 is None:
             from boto3 import client
             from botocore.config import Config
@@ -422,8 +420,6 @@ def r2_status(name,cfg,configured,repo):
         return 'account'
     if not configured['r2_key_id'] or not configured['r2_secret_key']:
         return 'r2_keys'
-    if not cfg.publish_enabled:
-        return 'disabled'
     worker=repo.worker()
     if not worker:
         return 'offline'

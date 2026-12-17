@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .site_metadata import SiteId, SiteMetadata
 
+# 草稿通过 JSON 交给浏览器，毫秒值须可由 JavaScript 整数精确往返。
+MAX_FRAME_MS = 2**53 - 1
 ASSET = r'^[A-Za-z0-9_-]{1,64}$'
 SLOT = re.compile(r'^(collection(?::[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})?|single:([A-Za-z0-9_-]{1,64}))$')
 ATTACHMENT_URL = re.compile(
@@ -41,6 +43,7 @@ class Route(_Strict):
     mode: Literal['site', 'r2']
     path: str = Field(max_length=300)
     targetId: uuid.UUID | None = None
+    quality: int | None = Field(default=None, strict=True, ge=1, le=100)
     # Absent means a legacy override; the client reads it as 'custom'. Kept absent on round trip.
     directory: Literal['work', 'custom'] | None = None
 
@@ -66,7 +69,7 @@ class Frame(_Strict):
     id: uuid.UUID
     episode: uuid.UUID
     asset: str = Field(pattern=ASSET)
-    ms: int | None = Field(default=None, strict=True, ge=0, lt=86_400_000)
+    ms: int | None = Field(default=None, strict=True, ge=0, le=MAX_FRAME_MS)
     image: str
     originId: uuid.UUID | None = None
     source: Literal['frame', 'upload'] = 'frame'
@@ -89,7 +92,7 @@ class FrameOrigin(BaseModel):
     original_version: str
     original_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     original_size: int = Field(gt=0)
-    ms: int = Field(ge=0, lt=86_400_000)
+    ms: int = Field(ge=0, le=MAX_FRAME_MS)
     attachment_id: uuid.UUID
     image_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 

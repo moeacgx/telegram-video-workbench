@@ -47,7 +47,26 @@ def client_factory(base):
         with connect(base.database_url) as conn:
             if not valid_job(conn,snapshot,base):
                 raise ValueError('冻结的存储身份无法核验。')
-            target = (image.storage if image else snapshot.storage) or historical(conn,snapshot,image)
+            target = image.storage if image else snapshot.storage
+            if image is not None and target is None and snapshot.image_account and snapshot.image_bucket:
+                import boto3
+                from botocore.config import Config
+                from .publish_media.r2 import R2Media, S3R2Client
+                if not base.r2_key_id or not base.r2_secret_key:
+                    raise ValueError('R2 图片上传密钥尚未配置。')
+                s3 = boto3.client(
+                    's3',
+                    endpoint_url=f'https://{snapshot.image_account}.r2.cloudflarestorage.com',
+                    region_name='auto',
+                    aws_access_key_id=base.r2_key_id,
+                    aws_secret_access_key=base.r2_secret_key,
+                    config=Config(connect_timeout=5, read_timeout=20,
+                                  retries={'total_max_attempts': 1},
+                                  s3={'addressing_style': 'path'}))
+                key = image.object_key
+                digest = sha256(f'{snapshot.image_account}/{snapshot.image_bucket}/{key}'.encode()).hexdigest()
+                return R2Media(S3R2Client(s3), part_size, identity=digest)
+            target = target or historical(conn,snapshot,image)
             grant = checked(conn,target)
         key = image.object_key if image else next(ep.object_key for ep in snapshot.episodes
                                                    if str(ep.episode_id)==claim.step.subject)
@@ -98,14 +117,12 @@ def resolve(conn, base, key, draft, defaults, revision, intent=None):
         for item in (config.storage,*config.image_targets.values()):
             checked(conn,item)
     else:
-        view = catalog(conn,base.service_revision)
-        if not view['media'] or view['defaultsRevision'] != revision:
-            raise ValueError('请先在 R2 存储桶核对账户并保存媒体去向。')
-        route = conn.execute('SELECT id FROM r2_route_sets WHERE defaults_revision=%s',(revision,)).fetchone()
-        if not route:
-            raise ValueError('存储路由版本不可用。')
-        video = target_for(view,view['media']['videoTargetId'],'video')
         images = {}
+        needs_r2 = any(((draft.routes and getattr(draft.routes,role)) or getattr(defaults,role)).mode == 'r2'
+                       for role in ('cover','shots'))
+        view = catalog(conn,base.service_revision) if needs_r2 else None
+        if needs_r2 and (not view or view['defaultsRevision'] != revision):
+            raise ValueError('请先在全局图片设置中核对并保存 R2 图片桶。')
         for role in ('cover','shots'):
             pick = (draft.routes and getattr(draft.routes,role)) or getattr(defaults,role)
             if pick.mode == 'r2':
@@ -113,14 +130,21 @@ def resolve(conn, base, key, draft, defaults, revision, intent=None):
                 if not tid:
                     legacy = conn.execute('SELECT image_target FROM r2_legacy').fetchone()
                     tid = legacy['image_target'] if legacy else None
-                images['shot' if role=='shots' else role] = target_for(view,tid,role)
-        config = freeze_settings(base,defaults,revision).model_copy(update=dict(storage=video,route_set_id=route['id'],
-            download_bucket=video.bucket,image_targets=images,publication_id=publication_id(key)))
-    if not config.storage or (config.storage.account,config.download_bucket)!=(base.r2_account,base.r2_download_bucket):
-        raise ValueError('站点未核验该原片账户端点及下载桶，不能按当前下载合同发布。')
-    if not conn.execute('''SELECT 1 FROM r2_route_sets WHERE id=%s AND defaults_revision=%s AND video_target=%s''',
-                        (config.route_set_id,config.image_defaults_revision,config.storage.target_id)).fetchone():
-        raise ValueError('路由版本与原片目标不匹配。')
+                if tid:
+                    images['shot' if role == 'shots' else role] = target_for(view,tid,role)
+                elif not base.r2_account or not base.r2_image_bucket or not base.r2_image_domain:
+                    raise ValueError('请先保存 R2 图片账户、图片桶和 HTTPS 展示域名。')
+        config = freeze_settings(base,defaults,revision).model_copy(update=dict(
+            storage=None, route_set_id=None, download_bucket=None, image_targets=images,
+            publication_id=publication_id(key)))
+    if config.download_bucket:
+        if not config.storage or (config.storage.account,config.download_bucket) != (base.r2_account,base.r2_download_bucket):
+            raise ValueError('站点未核验该原片账户端点及下载桶，不能按当前下载合同发布。')
+        if not config.route_set_id or not conn.execute('''SELECT 1 FROM r2_route_sets WHERE id=%s AND defaults_revision=%s AND video_target=%s''',
+                                                         (config.route_set_id,config.image_defaults_revision,config.storage.target_id)).fetchone():
+            raise ValueError('路由版本与原片目标不匹配。')
+    for target in config.image_targets.values():
+        checked(conn,target)
     return config
 
 
@@ -172,31 +196,40 @@ def historical(conn, snapshot, image=None):
 
 def valid_job(conn,snapshot,base):
     try:
-        video = snapshot.storage or historical(conn,snapshot)
-        if (video.account,video.bucket,video.purpose)!=(base.r2_account,snapshot.download_bucket,'original_write') or video.bucket!=base.r2_download_bucket:
-            return False
-        checked(conn,video)
-        if snapshot.storage and not conn.execute('''SELECT 1 FROM r2_route_sets WHERE id=%s
-                AND defaults_revision=%s AND video_target=%s''',
-                (snapshot.route_set_id,snapshot.image_defaults_revision,video.target_id)).fetchone():
-            return False
-        for ep in snapshot.episodes:
-            identity = f'{ep.asset_id}:{ep.original.version}'
-            if ep.media_revision:
-                identity += ':' + ep.media_revision
-            if ep.object_key != f'{snapshot.work_root}/episodes/{ep.episode_id}/original-{sha256(identity.encode()).hexdigest()}':
+        video = None
+        if snapshot.download_bucket:
+            video = snapshot.storage or historical(conn,snapshot)
+            if (video.account,video.bucket,video.purpose) != (base.r2_account,snapshot.download_bucket,'original_write') or video.bucket != base.r2_download_bucket:
                 return False
+            checked(conn,video)
+            if snapshot.storage and not conn.execute('''SELECT 1 FROM r2_route_sets WHERE id=%s
+                    AND defaults_revision=%s AND video_target=%s''',
+                    (snapshot.route_set_id,snapshot.image_defaults_revision,video.target_id)).fetchone():
+                return False
+            for ep in snapshot.episodes:
+                identity = f'{ep.asset_id}:{ep.original.version}'
+                if ep.media_revision:
+                    identity += ':' + ep.media_revision
+                if ep.object_key != f'{snapshot.work_root}/episodes/{ep.episode_id}/original-{sha256(identity.encode()).hexdigest()}':
+                    return False
         for image in (snapshot.cover,*snapshot.gallery):
-            if image.mode!='r2':
+            if image.mode != 'r2':
                 continue
-            target = image.storage or historical(conn,snapshot,image)
-            if (target.bucket,target.domain,target.purpose)!=(image.bucket,image.domain,'image_write'):
+            if not image.object_key or any(part in ('','.','..') or any(ch in part for ch in '\\%?#') for part in image.object_key.split('/') ):
                 return False
-            if target.access=='public' and (target.account,target.bucket)==(video.account,video.bucket):
+            target = image.storage
+            if target is None:
+                if (snapshot.image_account, snapshot.image_bucket, snapshot.image_domain) != (
+                        base.r2_account, image.bucket, image.domain):
+                    return False
+                if image.url != 'https://' + image.domain + '/' + quote(image.object_key,safe='/'):
+                    return False
+                continue
+            if (target.bucket,target.domain,target.purpose) != (image.bucket,image.domain,'image_write'):
                 return False
-            if not image.object_key or any(part in ('','.','..') or any(ch in part for ch in '\\%?#') for part in image.object_key.split('/')):
+            if target.access == 'public' and video is not None and (target.account,target.bucket) == (video.account,video.bucket):
                 return False
-            if target.access=='public':
+            if target.access == 'public':
                 if image.url != 'https://' + target.domain + '/' + quote(image.object_key,safe='/'):
                     return False
             else:
@@ -204,9 +237,8 @@ def valid_job(conn,snapshot,base):
                 from .drafts import EXT
                 if not matches(image,snapshot.key.site,snapshot.key.work_id,snapshot.key.version,
                         [ep.model_dump(mode='json') for ep in snapshot.episodes],image.step_subject,
-                        next(m for m,ext in EXT.items() if ext==image.extension)):
+                        next(m for m,ext in EXT.items() if ext == image.extension)):
                     return False
-                # An already completed image cannot support a later site write after its grant expires.
                 if conn.execute('''SELECT 1 FROM publish_steps s WHERE s.site=%s AND s.work_id=%s AND s.version=%s
                         AND s.kind='image' AND s.subject=%s AND s.status='succeeded' AND NOT EXISTS (
                             SELECT 1 FROM r2_active_image_ids g WHERE g.opaque_id=%s)''',

@@ -34,12 +34,12 @@ class PublishTarget(BaseModel):
         except ValueError:
             domain = None
         return cls(site=site_origin(settings.site_base_url), bunny_library=settings.bunny_library,
-                   download_bucket=r2_bucket(settings.r2_download_bucket), image_bucket=r2_bucket(settings.r2_image_bucket),
+                   download_bucket=None, image_bucket=r2_bucket(settings.r2_image_bucket),
                    image_domain=domain)
 
     @property
     def base(self):
-        return self.site, self.bunny_library, self.download_bucket
+        return self.site, self.bunny_library
 
 
 class PublishCapability(BaseModel):
@@ -78,9 +78,14 @@ class SiteDeploymentEvidence(BaseModel):
 
     def capabilities(self, target: PublishTarget, settings: Settings) -> SiteCapabilities:
         fingerprint = sha256((settings.site_script_token or '').encode()).hexdigest()
-        if (self.target != target or self.valid_until <= datetime.now(UTC) or not settings.site_script_token
+        same_target = (
+            self.target.site == target.site
+            and self.target.bunny_library == target.bunny_library
+            and (target.download_bucket is None or self.target.download_bucket == target.download_bucket)
+        )
+        if (not same_target or self.valid_until <= datetime.now(UTC) or not settings.site_script_token
                 or not compare_digest(self.script_token_sha256, fingerprint)
-                or self.original_endpoint != original_endpoint(settings)):
+                or (settings.r2_account and self.original_endpoint != original_endpoint(settings))):
             return SiteCapabilities()
         return SiteCapabilities(draft=bool(self.draft), download_registration=bool(self.download),
                                 publication=bool(self.publication), write_fence=bool(self.write_fence and self.owner_key_id),
@@ -106,7 +111,6 @@ def read_deployment_capabilities(path: str | None, target: PublishTarget, settin
 
 @dataclass(frozen=True)
 class PublishAccess:
-    enabled: bool
     target: PublishTarget
     worker: PublishCapability | None
     revision: int = 0
@@ -114,10 +118,8 @@ class PublishAccess:
 
     @property
     def configuration(self) -> list[str]:
-        if not self.enabled:
-            return ['发布未启用。']
         if self.worker is None:
-            return ['发布已启用，但无有效心跳。请核对 publish 服务和配置解密状态。']
+            return ['发布进程尚未连接，请稍后重查。若持续离线，请在运行状态核对进程和连接凭据。']
         if self.revision!=self.worker.revision:
             return ['发布进程尚未确认当前服务配置修订。']
         if self.worker.target.base != self.target.base:
@@ -137,8 +139,7 @@ class PublishAccess:
         if self.worker is None or self.worker.target.base != self.target.base:
             return []
         return [reason for confirmed, reason in ((self.worker.draft, DRAFT_BLOCKER),
-                (self.worker.download, DOWNLOAD_BLOCKER), (self.worker.publication, PUBLICATION_BLOCKER))
-                if not confirmed]
+                (self.worker.publication, PUBLICATION_BLOCKER)) if not confirmed]
 
     @property
     def confirmed_url_routes(self) -> list[ImageRoutes]:
@@ -163,13 +164,16 @@ class PublishAccess:
                        and image.bucket==self.worker.target.download_bucket)))
                for image in images if image.mode == 'r2'):
             problems.append('冻结图片的 R2 桶或展示域名与发布进程配置不一致。')
-        if routes not in self.worker.url_routes:
+        if routes not in self.worker.url_routes and any(
+                image.mode == 'r2' and image.storage is not None for image in images):
             problems.append('站点尚未核验当前封面与截图的图片组合。')
         return problems
 
     def snapshot_blockers(self, snapshot: FrozenSnapshot) -> list[str]:
-        if (snapshot.key.site, snapshot.bunny_library, snapshot.download_bucket) != self.target.base:
-            return ['该版本冻结的发布站点、Bunny 库或私有原片桶与当前配置不一致。']
+        if (snapshot.key.site, snapshot.bunny_library) != self.target.base:
+            return ['该版本冻结的发布站点或 Bunny 库与当前配置不一致。']
+        if snapshot.download_bucket and self.target.download_bucket not in (None, snapshot.download_bucket):
+            return ['该版本冻结的私有原片桶与当前配置不一致。']
         if not snapshot.bunny_collection_id:
             return ['该历史版本没有冻结 Bunny 目录。请选择目录后保存并确认新版本。']
         if not site_version(snapshot.key.version):

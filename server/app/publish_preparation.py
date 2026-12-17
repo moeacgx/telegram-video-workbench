@@ -144,8 +144,16 @@ class Preparation:
                         continue
                     if self.stop.is_set():
                         return
-                    stage(f'第 {number} 集 · 截帧 {frame.ms // 60000:02}:{frame.ms % 60000 / 1000:06.3f}')
-                    image = frame_jpeg(original.path, frame.ms)
+                    hours, rest = divmod(frame.ms, 3_600_000)
+                    minutes, rest = divmod(rest, 60_000)
+                    stamp = f'{minutes:02}:{rest / 1000:06.3f}'.rstrip('0').rstrip('.')
+                    if hours:
+                        stamp = f'{hours:02}:{stamp}'
+                    stage(f'第 {number} 集 · 截帧 {stamp}')
+                    try:
+                        image = frame_jpeg(original.path, frame.ms)
+                    except NoFrameError:
+                        raise NoFrameError(f'第 {number} 集原片在 {stamp} 没有画面，请点击该时间点修改或移除。') from None
                     original.verify_checksum(reuse=True)
                     origin, url = self.record_frame(asset, checksum, original.size, frame.ms, image)
                     conn.execute('''UPDATE frames SET origin_id=%s,image_attachment_id=%s

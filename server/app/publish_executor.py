@@ -10,6 +10,7 @@ from uuid import UUID
 from .publish_jobs import Claim, DownloadRegistration, FrozenEpisode, FrozenSnapshot, Receipt, StepKey
 from .publish_jobs.service import SITE_WRITE_PHASES, request_digest
 from .publish_media import MediaResult, PublishMedia
+from .publish_media._common import encode_webp
 from .publish_runtime import OriginalUnavailable, source_receipt_identity
 from .site_publish.draft import (
     DraftImageProof, DraftOutcomeUnknown, DraftWriteResult, SiteDraftAdapter, SitePublishInputError, SiteWriteRejected,
@@ -309,9 +310,17 @@ class PublishExecutor:
         by_id = {image.attachment_id: value for image, (_, _, value)
                  in zip((snapshot.cover, *snapshot.gallery), images, strict=True) if image.mode == 'site'}
 
+        image_by_attachment = {
+            image.attachment_id: image for image in (snapshot.cover, *snapshot.gallery)
+            if image.mode == 'site'
+        }
+
         def read_attachment(attachment_id):
             with self.files.attachment(attachment_id) as file:
                 data = file.read()
+            image = image_by_attachment[attachment_id]
+            if image.webp_quality:
+                data = encode_webp(data, image.webp_quality)
             if sha256(data).hexdigest() != by_id[attachment_id]:
                 raise SitePublishInputError('附件内容与冻结版本的图片回执不符。')
             return data

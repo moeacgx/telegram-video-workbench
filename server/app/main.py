@@ -232,7 +232,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
     app.include_router(push_router(active, db, require_operator))
     source_index = SourceIndex(sources)
     preparation = None
-    if persistent and settings.publish_enabled:
+    if persistent:
         from .publish_preparation import Preparation
         preparation = Preparation(db, media, sources, source_store, active,
                                   lambda: effective(settings, services.read(), 'api', directory=''), record_frame)

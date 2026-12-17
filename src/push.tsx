@@ -1,5 +1,5 @@
-import {useEffect,useId,useMemo,useRef,useState} from 'react';
-import {ChevronDown,Tag} from 'lucide-react';
+import {useEffect,useMemo,useRef,useState} from 'react';
+import {Check,Search,Tag,X} from 'lucide-react';
 import fixture from '../server/app/mock_metadata.json?raw';
 import bunnyFixture from '../server/app/mock_bunny_collections.json';
 import type {Draft} from './model';
@@ -22,15 +22,18 @@ const mapKey='winter-workbench-v1:bunny-collections';
 const createdKey=`${mapKey}:created`;
 const route='/api/push';
 function builtin(d:Dimension){return d.source==='builtin'&&Object.hasOwn(fields,d.key)?fields[d.key as keyof typeof fields]:undefined}
-function chosen(d:Dimension,value:SiteIds){const key=builtin(d);return (key?value[key]:value.auxiliary?.[d.key])??[]}
+function chosen(d:Dimension,value:SiteIds){
+  const key=builtin(d);
+  // 旧草稿可能用数字保存选项，站点目录一律使用字符串 ID。
+  return ((key?value[key]:value.auxiliary?.[d.key])??[]).map(String);
+}
 export function updateDimension(ids:SiteIds,d:Dimension,values:string[]){
   const key=builtin(d);
   return key?{...ids,[key]:values}:{...ids,auxiliary:{...ids.auxiliary,[d.key]:values}};
 }
 const labels={category:'分类',tag:'标签',person:'主演',playstyle:'玩法',outfit:'服装'};
 type MetadataProps={ids:SiteIds;dimensions:Dimension[];busy:boolean;choose:(d:Dimension,values:string[])=>void};
-export function MetadataFields({ids,dimensions,busy,choose,compact=false,ready=true}:MetadataProps&{compact?:boolean;ready?:boolean}){
-  const [opened,setOpened]=useState<string|null>(null);
+function dimensionRows(ids:SiteIds,dimensions:Dimension[],editor:boolean){
   const byKey=new Map(dimensions.map(d=>[d.key,d]));
   const keys=new Set([...Object.keys(fields),...byKey.keys(),...Object.keys(ids.auxiliary??{})]);
   const rows:Dimension[]=[];
@@ -38,20 +41,14 @@ export function MetadataFields({ids,dimensions,busy,choose,compact=false,ready=t
     const standard=Object.hasOwn(fields,key);
     const name=standard?labels[key as keyof typeof fields]:key;
     const found=byKey.get(key);
-    const d:Dimension=found??{key,name:compact?name:`未映射的${name}`,source:standard?'builtin':'custom',isActive:false,options:[]};
-    const visible=compact?standard||d.isActive:!!found;
-    if(visible||chosen(d,ids).length)rows.push(compact&&standard?{...d,name}:d);
+    const d:Dimension=found??{key,name:editor?name:`未映射的${name}`,source:standard?'builtin':'custom',isActive:false,options:[]};
+    if((editor?d.isActive:found)||chosen(d,ids).length)rows.push(editor&&standard?{...d,name}:d);
   }
-  if(compact){
-    const primary=(d:Dimension)=>d.key==='category'||d.key==='tag';
-    const picker=(d:Dimension)=><SitePicker key={d.key} dimension={d} value={chosen(d,ids)}
-      busy={busy} ready={ready} open={opened===d.key} toggle={show=>setOpened(show?d.key:null)} onChange={values=>choose(d,values)}/>;
-    return <div className="site-fields">{rows.filter(primary).map(picker)}
-      <details onToggle={e=>{if(!e.currentTarget.open)setOpened(null)}}><summary>主演、玩法、服装与其他字段</summary>
-        <div className="site-fields">{rows.filter(d=>!primary(d)).map(picker)}</div>
-      </details>
-    </div>;
-  }
+  return rows;
+}
+
+export function MetadataFields({ids,dimensions,busy,choose}:MetadataProps){
+  const rows=dimensionRows(ids,dimensions,false);
   return <>{!dimensions.length&&<p role="status">站点目录为空</p>}
     <div className="push-grid">{rows.map(d=><Checklist key={d.key} dimension={d} value={chosen(d,ids)} onChange={values=>choose(d,values)} busy={busy}/>)}</div></>;
 }
@@ -79,18 +76,14 @@ type OptionsProps={draft:Draft;edit:(patch:Partial<Draft>)=>void;busy:boolean;si
 
 export function PublishOptions({draft,edit,busy,siteDirectory:{directory,refreshCatalog}}:OptionsProps){
   const ids=draft.metadata??{};
-  // Keep names visible during retries, but only accept new choices from a ready directory.
   const dimensions=directory.value?.dimensions??[];
-  return <section className="panel site-options" aria-label="发布选项">
+  return <section className="site-options" aria-label="发布选项">
     <div className="section-title"><Tag size={15} aria-hidden="true"/><h2>发布选项</h2>
       <Button variant="ghost" className="small" disabled={busy||directory.kind==='loading'} onClick={refreshCatalog}>
         {directory.kind==='error'?'重试加载':'刷新站点选项'}</Button></div>
-    <div className="inspector-body">
-      {directory.kind==='loading'?<p role="status">正在加载站点选项…</p>:
-       directory.kind==='error'?<p role="alert">{directory.message.includes('未连接站点目录')?'站点目录未连接。':`站点选项加载失败：${directory.message}`}</p>:
-       !dimensions.some(d=>d.isActive&&d.options.some(o=>o.isActive))&&<p role="status">站点没有可用选项，请核对已选内容。</p>}
-      <MetadataFields compact ready={directory.kind==='ready'} {...{ids,dimensions,busy}} choose={(d,values)=>edit({metadata:updateDimension(ids,d,values)})}/>
-    </div>
+    {directory.kind==='loading'&&<p role="status">正在加载站点选项…</p>}
+    {directory.kind==='error'&&<p role="alert">站点选项加载失败：{directory.message}</p>}
+    <SiteChoices ready={directory.kind==='ready'} {...{ids,dimensions,busy}} choose={(d,values)=>edit({metadata:updateDimension(ids,d,values)})}/>
   </section>;
 }
 
@@ -141,71 +134,98 @@ async function pullBunny(server:boolean,person?:Option):Promise<BunnyDirectory>{
   return {...base,state:'matched',collectionId:exact[0].id};
 }
 
-function normalizePersonName(name:string){
+function searchText(name:string){
   return name.trim().replace(/\s+/g,' ').toLowerCase();
 }
 
-type ChecklistProps={dimension:Dimension;value:string[];onChange:(value:string[])=>void;busy:boolean};
-function SitePicker({dimension,value,onChange,busy,ready,open,toggle}:ChecklistProps&{ready:boolean;open:boolean;toggle:(show:boolean)=>void}){
-  const id=useId();
-  const trigger=useRef<HTMLButtonElement>(null);
-  const options=useMemo(()=>new Map(dimension.options.map(o=>[o.id,o])),[dimension.options]);
-  const available=ready&&dimension.isActive&&dimension.options.some(o=>o.isActive);
-  function close(){toggle(false);trigger.current?.focus({preventScroll:true})}
-  useEffect(()=>{
-    if(!open)return;
-    // The enclosing Radix dialog also handles Escape during document capture.
-    function escape(event:KeyboardEvent){
-      if(event.key!=='Escape'||event.isComposing||!trigger.current?.closest('[role="dialog"]')?.contains(document.activeElement))return;
-      event.preventDefault();event.stopPropagation();close();
-    }
-    window.addEventListener('keydown',escape,true);
-    return ()=>window.removeEventListener('keydown',escape,true);
-  },[open,toggle]);
-  return <div className="site-row">
-    <label htmlFor={id}>{dimension.name}</label>
-    <div className="min-w-0">
-      <Button id={id} ref={trigger} className="site-trigger" aria-expanded={open} aria-controls={open?`${id}-options`:undefined}
-        disabled={busy||(!open&&!available&&!value.length)} onClick={()=>toggle(!open)}>
-        <span>{value.length?value.map(key=>{
-          const option=options.get(key);
-          const stale=ready&&(!dimension.isActive||!option?.isActive);
-          return <span className="site-pill" key={key}>{stale?'已失效：':''}{option?.name??key}</span>;
-        }):<small>{available?`选择${dimension.name}`:'暂不可选'}</small>}</span><ChevronDown size={14} aria-hidden="true"/>
-      </Button>
-      {open&&<div id={`${id}-options`} className="site-picker">
-        <Checklist {...{dimension,value,onChange,busy}} compact ready={ready}/>
-        <div className="site-actions">
-          <Button variant="ghost" className="small" disabled={busy||!value.length} onClick={()=>onChange([])}>清空本项</Button>
-          <Button variant="ghost" className="small" onClick={close}>完成</Button>
-        </div>
-      </div>}
-    </div>
-  </div>;
+function matchesOption(option:Option,query:string){
+  return searchText(option.name).includes(query)||option.id.toLowerCase().includes(query)||option.slug?.toLowerCase().includes(query);
 }
 
-function Checklist({dimension,value,onChange,busy,compact=false,ready=true}:ChecklistProps&{compact?:boolean;ready?:boolean}){
+function optionGroup(d:Dimension,ids:SiteIds){
+  const selected=new Set(chosen(d,ids));
+  const options=new Map<string,Option>();
+  const names=new Set<string>(),duplicates=new Set<string>();
+  for(const option of d.options){
+    if(!(d.isActive&&option.isActive)&&!selected.has(option.id))continue;
+    options.set(option.id,option);
+    if(names.has(option.name))duplicates.add(option.name);
+    names.add(option.name);
+  }
+  // 目录已删除的选项仍要在原分组显示，允许从旧草稿单独移除。
+  for(const id of selected){
+    if(!options.has(id))options.set(id,{id,name:id,isActive:false});
+  }
+  return {d,selected,options:[...options.values()],duplicates};
+}
+
+function SiteChoices({ids,dimensions,busy,ready,choose}:MetadataProps&{ready:boolean}){
+  const [query,setQuery]=useState('');
+  const [onlySelected,setOnlySelected]=useState(false);
+  const term=searchText(query);
+  const groups=useMemo(()=>dimensionRows(ids,dimensions,true).map(d=>optionGroup(d,ids)),[ids,dimensions]);
+  const total=groups.reduce((sum,g)=>sum+g.options.length,0);
+  const count=groups.reduce((sum,g)=>sum+g.selected.size,0);
+  if(!total)return ready?<p role="status">站点没有可用选项，请检查站点目录。</p>:null;
+  const rows=groups.map(({d,selected,options,duplicates})=>{
+    const matchGroup=searchText(d.name).includes(term);
+    const visible=options.filter(o=>(!onlySelected||selected.has(o.id))&&(matchGroup||matchesOption(o,term)));
+    if(!visible.length)return null;
+    function toggle(id:string){
+      const next=new Set(selected);
+      if(!next.delete(id))next.add(id);
+      choose(d,[...next]);
+    }
+    return <section className="site-row" key={d.key} aria-label={d.name}>
+      <div className="site-heading">
+        <h3>{d.name} <small>{selected.size}/{options.length}</small></h3>
+        {selected.size>0&&!term&&<Button variant="ghost" className="small" aria-label={`清空${d.name}`} disabled={busy} onClick={()=>choose(d,[])}>清空</Button>}
+      </div>
+      <div className="site-choices">
+        {visible.map(o=>{
+          const checked=selected.has(o.id);
+          const stale=checked&&(!ready||!d.isActive||!o.isActive);
+          return <Button key={o.id} className={`site-choice${stale?' stale':''}`} title={`${o.name} · ${o.id}`}
+            aria-pressed={checked} disabled={busy||(!checked&&(!ready||selected.size>=200))} onClick={()=>toggle(o.id)}>
+            {checked&&(stale?<X size={13} aria-hidden="true"/>:<Check size={13} aria-hidden="true"/>)}
+            <span>{stale&&(ready?'已失效：':'待核对：')}{o.name}{duplicates.has(o.name)&&` · ${o.id}`}</span>
+          </Button>;
+        })}
+        {selected.size>=200&&<p role="status">本组已选满 200 项，请先取消部分选择。</p>}
+      </div>
+    </section>;
+  });
+  return <>
+    <div className="site-tools">
+      <label><Search size={15} aria-hidden="true"/><input type="search" aria-label="搜索发布选项" placeholder="搜索名称、分组或 ID" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+      <Button aria-pressed={onlySelected} onClick={()=>setOnlySelected(!onlySelected)}>只看已选 <span aria-live="polite">{count}</span></Button>
+    </div>
+    {rows.some(Boolean)?rows:<div className="site-empty" role="status">
+      <p>{onlySelected&&!count?'还没有选中任何选项':'没有匹配的选项'}</p>
+      <Button className="small" onClick={()=>{setQuery('');setOnlySelected(false)}}>显示全部选项</Button>
+    </div>}
+  </>;
+}
+
+type ChecklistProps={dimension:Dimension;value:string[];onChange:(value:string[])=>void;busy:boolean};
+function Checklist({dimension,value,onChange,busy}:ChecklistProps){
   const [query,setQuery]=useState('');
   const searchRef=useRef<HTMLInputElement>(null);
   const isPerson=dimension.key==='person';
-  const searchQuery=query.trim().toLowerCase();
-  const nameQuery=isPerson?normalizePersonName(query):searchQuery;
-  const options=dimension.options.filter(o=>ready&&dimension.isActive&&o.isActive);
-  const visible=options.filter(({name,id,slug})=>{
-    const searchName=isPerson?normalizePersonName(name):name.toLowerCase();
-    return searchName.includes(nameQuery)||id.toLowerCase().includes(searchQuery)||slug?.toLowerCase().includes(searchQuery);
-  });
+  const term=searchText(query);
+  const options=dimension.options.filter(o=>dimension.isActive&&o.isActive);
+  const visible=options.filter(o=>matchesOption(o,term));
   const stale=value.filter(id=>!options.some(o=>o.id===id));
-  const searchInput=<input ref={searchRef} autoFocus={compact} type={compact?'search':'text'} aria-label={isPerson&&!compact?undefined:`搜索${dimension.name}`} value={query} onChange={e=>setQuery(e.target.value)} placeholder={compact?`搜索${dimension.name}`:'搜索名称或 ID'} disabled={!options.length}/>;
+  const searchInput=<input ref={searchRef} type="text" aria-label={isPerson?undefined:`搜索${dimension.name}`} value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索名称或 ID" disabled={!options.length}/>;
   return <fieldset className="push-dimension">
-    <legend className={compact?'sr-only':undefined}>{dimension.name}{ready&&!dimension.isActive&&'（已停用）'} · 已选 {value.length}</legend>
-    {isPerson&&!compact?<div className="push-name-search">
+    <legend>{dimension.name}{!dimension.isActive&&'（已停用）'} · 已选 {value.length}</legend>
+    {isPerson?<div className="push-name-search">
       <label>搜索网红{searchInput}</label>
       <Button type="button" className="small" disabled={!query} onClick={()=>{setQuery('');searchRef.current?.focus()}}>清空搜索</Button>
     </div>:searchInput}
-    {!options.length?<p className="hint">暂无可选项</p>:!visible.length?<p className="hint" role="status">{isPerson&&!compact?'没有匹配的网红':'没有匹配选项'}</p>:
-      <div className="push-options">{visible.map(o=><label key={o.id}><input type="checkbox" disabled={busy} checked={value.includes(o.id)} onChange={e=>onChange(e.target.checked?[...value,o.id]:value.filter(id=>id!==o.id))}/><span>{o.name}<small>{o.id}</small></span></label>)}</div>}
-    {stale.map(id=><div className="push-line" key={id}><span>{ready?'已失效':'待核对'}：{id}</span><Button disabled={busy} onClick={()=>onChange(value.filter(v=>v!==id))}>移除</Button></div>)}
+    {!options.length?<p className="hint">暂无可选项</p>:!visible.length?<p className="hint" role="status">{isPerson?'没有匹配的网红':'没有匹配选项'}</p>:
+      <div className="push-options">{visible.map(o=><label key={o.id}><input type="checkbox" disabled={busy||value.length>=200&&!value.includes(o.id)} checked={value.includes(o.id)} onChange={e=>onChange(e.target.checked?[...value,o.id]:value.filter(id=>id!==o.id))}/><span>{o.name}<small>{o.id}</small></span></label>)}</div>}
+    {stale.map(id=><div className="push-line" key={id}><span>已失效：{id}</span><Button disabled={busy} onClick={()=>onChange(value.filter(v=>v!==id))}>移除</Button></div>)}
   </fieldset>;
 }
 

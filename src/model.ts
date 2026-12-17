@@ -110,10 +110,17 @@ export function reorder<T>(list:T[],from:number,to:number){
 }
 export function time(ms:number|null,precise=false){
   if(ms===null)return '手传';
-  const s=Math.floor(ms/1000);return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}${precise&&ms%1000?'.'+String(ms%1000).padStart(3,'0'):''}`;
+  const seconds=Math.floor(ms/1000);
+  const pad=(n:number)=>String(n).padStart(2,'0');
+  const hours=seconds>=3600?`${pad(Math.floor(seconds/3600))}:`:'';
+  const fraction=precise&&ms%1000?'.'+String(ms%1000).padStart(3,'0').replace(/0+$/,''):'';
+  return `${hours}${pad(Math.floor(seconds/60)%60)}:${pad(seconds%60)}${fraction}`;
 }
 export function parseTime(value:string){
-  const m=/^(?:(\d+):)?(\d+):([0-5]?\d)(?:\.(\d{1,3}))?$/.exec(value.trim());
-  if(!m || (m[1]&&+m[2]>=60))return NaN;
-  return (+ (m[1]||0)*3600 + +m[2]*60 + +m[3])*1000 + +(m[4]||'').padEnd(3,'0');
+  const text=value.normalize('NFKC').trim().replace(/秒$/,'').replace(/小时|时|分/g,':');
+  if(!/^\d+(?::\d+){0,2}(?:\.\d{1,3})?$/.test(text))return NaN;
+  const [whole,fraction='']=text.split('.');
+  const seconds=whole.split(':').reduce((total,part)=>total*60+Number(part),0);
+  const ms=seconds*1000+Number(fraction.padEnd(3,'0'));
+  return Number.isSafeInteger(ms)?ms:NaN;
 }

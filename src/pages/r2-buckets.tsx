@@ -17,7 +17,7 @@ function operationLabel(operation:Operation){
   if(operation.code==='STALE_REVISION')return '操作期间配置已更新，请刷新后核对目标。';
   if(operation.code==='CREATE_TOKEN_REQUIRED'||operation.code==='CREATE_DENIED')return '没有可用的建桶授权。可以在 Cloudflare 建桶后登记已有桶。';
   if(operation.code==='ALREADY_REGISTERED')return '该桶已登记，请刷新查看。';
-  if(operation.code==='PUBLISH_DISABLED')return '发布进程未启用，未执行远程读桶。现有配置已保留。';
+  if(operation.code==='PUBLISH_DISABLED')return '上次未完成读桶检查，请重新检查连接。';
   if(operation.code==='CHECK_RUNNING')return '已发起只读检查，尚未收到结果。请稍后查询。';
   if(operation.code==='CHECK_DENIED')return 'R2 拒绝了只读检查，请核对该桶的读取权限。';
   if(operation.code==='SCOPE_MISMATCH')return '未找到匹配该桶的用途授权，请先核对绑定。';

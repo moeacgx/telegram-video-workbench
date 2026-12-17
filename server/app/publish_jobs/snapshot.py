@@ -69,7 +69,8 @@ class Settings(FrozenModel):
     storage: Storage | None = None
     image_targets: dict[str, Storage] = Field(default_factory=dict)
     publication_id: str | None = None
-    download_bucket: NonEmpty | None
+    download_bucket: NonEmpty | None = None
+    image_account: str | None = None
     bunny_library: NonEmpty
     bunny_collections: dict[str, NonEmpty] = Field(default_factory=dict)
     work_root_template: str = 'works/{workId}'
@@ -98,6 +99,9 @@ class FrozenImage(FrozenModel):
     image_id: UUID
     attachment_id: UUID
     extension: Literal['jpg', 'png', 'webp']
+    webp_quality: int | None = Field(default=None, strict=True, ge=1, le=100)
+    upload_directory: str | None = None
+    upload_name: str | None = None
     frame_id: UUID | None = None
     episode_id: UUID | None = None
     asset_id: str | None = None
@@ -127,7 +131,10 @@ class FrozenSnapshot(FrozenModel):
     price: Decimal | None = None
     metadata_json: str  # immutable canonical JSON for the validated site metadata
     work_root: str
-    download_bucket: str
+    download_bucket: str | None = None
+    image_account: str | None = None
+    image_bucket: str | None = None
+    image_domain: str | None = None
     bunny_library: str
     bunny_collection_id: str | None = None  # old persisted jobs may have no route
     episodes: tuple[FrozenEpisode, ...]
@@ -172,12 +179,21 @@ def _path(template: str, work_id: UUID, episode_id: UUID | None = None) -> str:
 def validate_image_route_template(route: Route) -> None:
     if '\x00' in route.path or any(0xD800 <= ord(char) <= 0xDFFF for char in route.path):
         raise ValueError('图片路径包含无效字符。')
+    if route.directory == 'custom' and route.quality is not None:
+        fixed_directory(route.path)
     if route.mode == 'r2' and route.directory != 'work':
         example = UUID(int=0)
         try:
             _path(route.path, example, example)
         except ValueError:
             raise ValueError('R2 路径须为相对目录，路径段不可为空，仅支持 {workId} 和 {episodeId} 变量。') from None
+
+
+def fixed_directory(value: str) -> str:
+    for segment in value.split('/'):
+        if segment in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9._-]+', segment):
+            raise ValueError('请填写相对图片目录，例如 images/posts。')
+    return value
 
 
 def image_domain(value: str | None) -> str:
@@ -210,6 +226,39 @@ def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, r
     info = dict(role=role, image_id=image_id, attachment_id=att_id, extension=extension, position=position, name=name,
                 frame_id=frame.id if frame else None, episode_id=episode_id, asset_id=frame.asset if frame else None,
                 ms=frame.ms if frame else None, origin=origin, mode=route.mode, path_template=route.path)
+    if settings.download_bucket is None:
+        # 封面和每集截图共享作品目录，固定目录下文件名仍带作品及图片身份。
+        follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
+        if follow:
+            prefix = fixed_directory(root)
+        elif route.quality is None:
+            prefix = _path(route.path, work_id, episode_id)
+            if route.mode == 'site':
+                fixed_directory(prefix)
+        else:
+            prefix = fixed_directory(route.path)
+        quality = route.quality or 82
+        revision = sha256(f'{att_id}:{quality}:webp-1'.encode()).hexdigest()[:20]
+        stem = '' if follow else f'w-{work_id}-'
+        if role == 'shot':
+            stem += f'e-{episode_id}-'
+        name = f'{stem}{role}-{image_id}-{revision}.webp'
+        info.update(extension='webp', webp_quality=quality, upload_directory=prefix, upload_name=name,
+                    directory='work' if follow else 'custom')
+        if route.mode == 'site':
+            if not prefix.startswith('media/'):
+                info['upload_directory'] = 'media/' + prefix
+            return FrozenImage(**info)
+        target = settings.image_targets.get(role)
+        bucket = target.bucket if target else r2_bucket(settings.image_bucket)
+        if not bucket or (target and (target.purpose != 'image_write' or target.access != 'public')):
+            raise ValueError('请选择可公开读取的 R2 图片桶。')
+        domain = image_domain(target.domain if target else settings.image_domain)
+        key = f'{prefix}/{name}'
+        url = f'https://{domain}/' + quote(key, safe='/')
+        if len(key.encode()) > 1024 or len(url) > 2048:
+            raise ValueError('R2 图片路径过长。')
+        return FrozenImage(**info, bucket=bucket, domain=domain, object_key=key, url=url, storage=target)
     if route.mode == 'site':
         return FrozenImage(**info)
 
@@ -255,6 +304,10 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
                    origins: Mapping[UUID, FrameOrigin] | None = None):
     """预检与冻结共用目标解析，逐图保留路由错误。"""
     root = _path(settings.work_root_template, draft.id)
+    if settings.download_bucket is None and draft.bunnyPersonId:
+        collection = settings.bunny_collections.get(draft.bunnyPersonId)
+        if collection:
+            root = f'c-{collection}/w-{draft.id}'
     cover_route = draft.routes.cover if draft.routes and draft.routes.cover else settings.cover
     shot_route = draft.routes.shots if draft.routes and draft.routes.shots else settings.shots
     entries = []
@@ -298,8 +351,6 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
         raise ValueError(problem)
     if not draft.cover:
         raise ValueError('choose a cover before confirming publication')
-    if not settings.download_bucket:
-        raise ValueError('请先配置 R2 私有原片桶。')
     if any(e.asset not in originals for e in draft.episodes):
         raise ValueError('each episode needs a pinned original locator and version')
     images = []
@@ -312,6 +363,8 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
             asset_id = str(origin.asset_id)
             pinned[asset_id] = pinned[asset_id].pinned_by(origin)
     root = _path(settings.work_root_template, key.work_id)
+    if settings.download_bucket is None and collection:
+        root = f'c-{collection}/w-{key.work_id}'
     episodes = []
     for number, e in enumerate(draft.episodes, 1):
         original = pinned[e.asset]
@@ -321,7 +374,7 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
             identity = f'{identity}:{media_revision}'
         fingerprint = sha256(identity.encode()).hexdigest()
         episodes.append(FrozenEpisode(episode_id=e.id, asset_id=e.asset, title=e.title if e.title.strip() or draft.mode != 'single' else draft.title, number=number, original=original,
-                                      object_key=f'{root}/episodes/{e.id}/original-{fingerprint}',
+                                      object_key=f'{root}/episodes/{e.id}/original-{fingerprint}' if settings.download_bucket else '',
                                       media_revision=media_revision))
     cover, *gallery = images
     return FrozenSnapshot(key=key, storage=settings.storage, route_set_id=settings.route_set_id,
@@ -329,7 +382,9 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
                           source_updated_on=date.fromisoformat(draft.date) if draft.date else None,
                           price=site_metadata.price,
                           metadata_json=site_metadata.model_dump_json(exclude_none=True, exclude={'price'}),
-                          work_root=root, download_bucket=settings.download_bucket, bunny_library=settings.bunny_library,
+                          work_root=root, download_bucket=settings.download_bucket, image_account=settings.image_account,
+                          image_bucket=r2_bucket(settings.image_bucket), image_domain=settings.image_domain,
+                          bunny_library=settings.bunny_library,
                           bunny_collection_id=collection,
                           episodes=tuple(episodes), cover=cover, gallery=gallery,
                           image_defaults_revision=settings.image_defaults_revision)

@@ -1,7 +1,8 @@
 export const titles={
   overview:'概览',sources:'频道与群组',tasks:'采集任务',intake:'中转收件',library:'素材库',drafts:'作品草稿',
   'publishing/queue':'发布队列','publishing/history':'发布记录',
-  'settings/buckets':'R2 存储桶','settings/media':'媒体去向',
+  'settings/buckets':'图片设置','settings/media':'图片设置',
+  'settings/r2':'Cloudflare R2 图片连接',
   'settings/site':'憋佬仔','settings/stream':'Bunny Stream','settings/telegram':'Telegram 与 Bot',
   'telegram/accounts':'Telegram 账号','settings/fields':'字段与规则','settings/operations':'运行状态'
 };
@@ -18,7 +19,8 @@ export function publicationSelection(query:URLSearchParams){
 }
 export function resolveRoute(hash:string):{page:PageId;query:URLSearchParams}{
   const [path,...parts]=hash.split('?');
-  const page=path==='#/settings/connections'?'settings/site':path.slice(2);
+  const aliases:{[path:string]:PageId}={'#/settings/connections':'settings/site','#/settings/buckets':'settings/media'};
+  const page=aliases[path]??path.slice(2);
   return path.startsWith('#/')&&Object.hasOwn(titles,page)?{page:page as PageId,query:new URLSearchParams(parts.join('?'))}:{page:'overview',query:new URLSearchParams()};
 }
 export function writeRoute(page:PageId,query=new URLSearchParams()){

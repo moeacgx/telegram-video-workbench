@@ -412,8 +412,8 @@ def test_capability_rejects_previous_credential_revision():
     settings=api_settings()
     target=PublishTarget.from_settings(settings)
     worker=PublishCapability(target=target, configured=True,draft=True,download=True,publication=True,url_routes=[])
-    assert PublishAccess(True,target,worker,revision=1).configuration
-    assert not PublishAccess(True,target,worker,revision=0).configuration
+    assert PublishAccess(target,worker,revision=1).configuration
+    assert not PublishAccess(target,worker,revision=0).configuration
 
 
 def test_default_adapters_send_nothing_and_deployment_evidence_is_target_bound():

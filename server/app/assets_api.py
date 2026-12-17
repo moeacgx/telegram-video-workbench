@@ -30,6 +30,7 @@ from .asset_fields import (
 from .asset_titles import (
     MemoryAssetTitles, PgAssetTitles, TitleConflict, TitleState, TitleWorkflow, configured_relay, source_title,
 )
+from .drafts import MAX_FRAME_MS
 from .field_rules import (
     Budget, Diagnostic, FieldSpec, FieldState, MaterialText, Option, PreviewResult, Rule, apply_rules, preview_rules,
 )
@@ -835,7 +836,7 @@ def create_assets_router(w: AssetsWiring) -> APIRouter:
                     'copyAllowed': allowed and (asset.ref is None or bool(source and source.allow_copy_media))}
 
     @router.post('/api/assets/{asset_id}/frame', response_class=Response)
-    def extract_asset_frame(asset_id: uuid.UUID, request: Request, ms: int = Query(ge=0, lt=86_400_000)):
+    def extract_asset_frame(asset_id: uuid.UUID, request: Request, ms: int = Query(ge=0, le=MAX_FRAME_MS)):
         w.auth.require(request)
         with w.stores() as (intake, _):
             asset = find(intake, asset_id)

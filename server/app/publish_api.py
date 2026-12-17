@@ -52,7 +52,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
 
     def access(repo):
         target = PublishTarget.from_settings(settings)
-        return PublishAccess(settings.publish_enabled, target, repo.capability() if settings.publish_enabled else None,
+        return PublishAccess(target, repo.capability(),
                              revision=settings.service_revision,r2_account=settings.r2_account)
 
     def service(repo, *, current=None):
@@ -70,15 +70,16 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 'uploadField': ('coverFile' if image.role == 'cover' else 'screenshotFiles') if uploaded else None,
                 'mayBeVisibleBeforePublication': not uploaded}
 
-    def preview_result(current, images, *, defaults_revision, has_episodes, route_blockers, draft_blockers=(), frozen=False):
+    def preview_result(current, images, *, defaults_revision, has_episodes, use_originals,
+                       route_blockers, draft_blockers=(), frozen=False):
         reasons = list(dict.fromkeys((*current.configuration, *current.contract, *route_blockers, *draft_blockers)))
         groups = {mode: list(dict.fromkeys('cover' if image['id'] == 'cover' else 'gallery'
                                           for image in images if image['mode'] == mode)) for mode in ('site', 'r2')}
         return {'canQueue': not (frozen or reasons), 'alreadyQueued': frozen, 'blockers': reasons, 'images': images,
                 'defaultsRevision': defaults_revision, 'serviceRevision': current.revision,
-                'mediaEffects': {'privateR2Originals': has_episodes, 'bunnyUpload': has_episodes,
+                 'mediaEffects': {'privateR2Originals': use_originals, 'bunnyUpload': has_episodes,
                                  'publicR2Images': groups['r2'], 'siteUploadedImages': groups['site'],
-                                 'siteDraft': True, 'siteDownloads': has_episodes, 'publicRequiresApproval': True}}
+                                  'siteDraft': True, 'siteDownloads': use_originals, 'publicRequiresApproval': True}}
 
     def plan(repo, conn, draft, config, current):
         images, targets, reasons = [], [], []
@@ -260,7 +261,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         with db() as conn:
             current = access(repository(conn))
         ready = not (current.configuration or current.contract)
-        return {'site': current.target.site, 'enabled':current.enabled, 'serviceRevision': current.revision, 'ready': ready, 'configurationMissing': current.configuration,
+        return {'site': current.target.site, 'enabled': True, 'serviceRevision': current.revision, 'ready': ready, 'configurationMissing': current.configuration,
                 'contractBlockers': current.contract, 'confirmedUrlRoutes': current.confirmed_url_routes}
 
     @router.get('/image-defaults')
@@ -277,22 +278,15 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 validate_image_route_template(route)
             routes = Routes(cover=body.cover, shots=body.shots)
             with db() as conn, conn.transaction():
-                from .r2_store import lock, save_routes, catalog
-                from .r2_settings import Media, preview
+                from .r2_store import catalog, lock
                 service = lock(conn)
                 view = catalog(conn,service['revision'])
-                if view['media']:
-                    for role in ('cover','shots'):
-                        route = getattr(body,role)
-                        old = view['media'][role]
-                        if route.mode != old['mode'] or (route.targetId and str(route.targetId)!=old.get('targetId')):
-                            raise HTTPException(409,'请在媒体去向修改存储位置。')
-                        if old.get('targetId'):
-                            setattr(body,role,route.model_copy(update={'targetId':UUID(old['targetId'])}))
-                    media = Media(**body.model_dump(),serviceRevision=service['revision'],videoTargetId=view['media']['videoTargetId'])
-                    preview(view,media)
-                    save_routes(conn,media)
-                    return defaults_view(*repository(conn).image_defaults())
+                for role in ('cover', 'shots'):
+                    route = getattr(body, role)
+                    if route.mode == 'r2' and route.targetId:
+                        target = next((item for item in view['buckets'] if item['targetId'] == str(route.targetId)), None)
+                        if not target or role not in target['readyFor']:
+                            raise HTTPException(422, '请选择已核验的公开图片桶。')
                 return defaults_view(*repository(conn).save_image_defaults(body.defaultsRevision, routes))
         except ImageDefaultsConflict:
             raise HTTPException(409, '共享图片默认值已变更，请读取最新配置后再保存。') from None
@@ -351,7 +345,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                             blockers.append('冻结的 R2 身份待核对。')
                         return preview_result(current, [image_view(image) for image in (snapshot.cover, *snapshot.gallery)],
                                               defaults_revision=snapshot.image_defaults_revision,
-                                              has_episodes=bool(snapshot.episodes), frozen=True,
+                                              has_episodes=bool(snapshot.episodes), use_originals=bool(snapshot.download_bucket), frozen=True,
                                               route_blockers=blockers)
                     draft = repo.saved_draft(key)
                     repo.lock_service_revision()
@@ -362,10 +356,12 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
                         r2_resolver.require_delivery_mode(config,intent['make_public'] if intent else makePublic)
                     except ValueError as exc:
-                        return preview_result(current,[],has_episodes=bool(draft.episodes),defaults_revision=revision,
+                        return preview_result(current,[],has_episodes=bool(draft.episodes), use_originals=bool(config.download_bucket),
+                                              defaults_revision=revision,
                                               route_blockers=[str(exc)])
                     _, images, route_blockers, reasons = plan(repo, conn, draft, config, current)
                     return preview_result(current, images, has_episodes=bool(draft.episodes),
+                                          use_originals=bool(config.download_bucket),
                                           defaults_revision=revision, route_blockers=route_blockers, draft_blockers=reasons)
             except store.Conflict:
                 raise HTTPException(409, '草稿版本已变化，请重新加载。') from None

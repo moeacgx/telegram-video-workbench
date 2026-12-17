@@ -94,7 +94,7 @@ def run(settings: Settings, stop: Event, *, site: SiteActions | None = None,
     if site is not None:
         return _run_version(settings, stop, site=site, capabilities=capabilities)
     services=ServiceStore(lambda:closing(connect(settings.database_url)), 'publish')
-    while settings.publish_enabled and not stop.is_set():
+    while not stop.is_set():
         try:
             current=effective(settings,services.read(),'publish')
             _run_version(current,stop,services=services)
@@ -105,7 +105,7 @@ def run(settings: Settings, stop: Event, *, site: SiteActions | None = None,
 
 def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteActions | None = None,
         capabilities: SiteCapabilities | None = None) -> None:
-    if not settings.publish_enabled or stop.is_set():
+    if stop.is_set():
         return
     missing = missing_config(settings)
     from .r2_resolver import has_original_writer
@@ -113,7 +113,7 @@ def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteAc
     if bound_writer:
         missing = [name for name in missing if name not in ('R2 访问密钥 ID','R2 访问密钥')]
     target = PublishTarget.from_settings(settings)
-    evidence_path = os.environ.get('WVB_SITE_PUBLICATION_EVIDENCE_FILE')
+    evidence_path = os.environ.get('WVB_SITE_PUBLICATION_EVIDENCE_FILE') or '/etc/wvb/publication-evidence/capabilities.json'
     production = site is None
     verified = read_deployment_capabilities(evidence_path, target, settings) if production else capabilities or SiteCapabilities()
     if missing:
@@ -138,7 +138,7 @@ def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteAc
                                  and current.owner_key_id == verified.owner_key_id,
                                  url_routes=current.confirmed_url_routes & verified.confirmed_url_routes if drafts is not None else ())
 
-    if PublishAccess(True, target, capability()).contract and not missing:
+    if PublishAccess(target, capability()).contract and not missing:
         print('站点发布合同未齐备，发布进程仅对账既有任务。', flush=True)
     while not stop.is_set():
         try:
@@ -168,11 +168,11 @@ def _work(settings, stop, lost, repo, instance_id, target, site, drafts, media, 
     def write_allowed(snapshot):
         return (not stop.is_set() and not lost.is_set() and current()
                 and valid_job(repo.conn,snapshot,settings)
-                and PublishAccess(True, target, repo.capability(instance_id), settings.service_revision).allows(snapshot))
+                and PublishAccess(target, repo.capability(instance_id), settings.service_revision).allows(snapshot))
 
     def site_fence_allowed(snapshot):
         return (not stop.is_set() and not lost.is_set() and current()
-                and PublishAccess(True, target, repo.capability(instance_id), settings.service_revision).allows_site_fence(snapshot))
+                and PublishAccess(target, repo.capability(instance_id), settings.service_revision).allows_site_fence(snapshot))
 
     executor = None
     if media is not None:
@@ -192,7 +192,7 @@ def _work(settings, stop, lost, repo, instance_id, target, site, drafts, media, 
             return
         ran = False
         if reported.configured and executor is not None:
-            access = PublishAccess(True, target, reported, settings.service_revision)
+            access = PublishAccess(target, reported, settings.service_revision)
             for key in repo.queued(target.site, reconcile_only=bool(access.contract)):
                 if stop.is_set() or lost.is_set():
                     return

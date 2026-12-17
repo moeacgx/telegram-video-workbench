@@ -1,6 +1,6 @@
 # 隔离测试环境部署手册
 
-Compose 项目固定为 `tvw-test`。默认启动 PostgreSQL、API、Agent、Bot 和 Web，另有一个成功后退出的 `migrate` 容器。`publish` 是站点、Bunny 和 R2 写入联调所需的可选发布进程。宿主机 Caddy 为测试域名签发证书，并把流量转给 Web 容器中的 Nginx。
+Compose 项目固定为 `tvw-test`。默认启动 PostgreSQL、API、Agent、Bot、Publish 和 Web，另有一个成功后退出的 `migrate` 容器。`publish` 随工作台启动，通过服务连接和站点能力核验后处理已确认的任务。宿主机 Caddy 为测试域名签发证书，并把流量转给 Web 容器中的 Nginx。
 
 ## 部署前准备
 
@@ -18,7 +18,7 @@ docker network ls --filter label=com.docker.compose.project=tvw-test
 
 ## 配置和启动
 
-1. 进入项目根目录。执行 `umask 077`，再用 `cp -n deploy/test-env/.env.example deploy/test-env/.env` 建立环境文件。填入六个不同的随机数据库密码，核对各 DSN 用户名和密码对应。首次启动先用 `WVB_TELEGRAM_ENABLED=0`、`WVB_PUBLISH_ENABLED=0`。工作台认证只需独立随机的 `WVB_AUTH_SECRET`（至少 32 字节随机数据编码为十六进制），用于会话签名。管理员密码由站主在网页设置，禁止写入环境文件。仅当宿主代理覆盖 `X-Real-IP` 且 API 和 Web 端口只绑定回环时才设置 `WVB_AUTH_TRUST_WEB=1`，按实际客户端限流。
+1. 进入项目根目录。执行 `umask 077`，再用 `cp -n deploy/test-env/.env.example deploy/test-env/.env` 建立环境文件。填入六个不同的随机数据库密码，核对各 DSN 用户名和密码对应。首次启动先用 `WVB_TELEGRAM_ENABLED=0`。工作台认证只需独立随机的 `WVB_AUTH_SECRET`（至少 32 字节随机数据编码为十六进制），用于会话签名。管理员密码由站主在网页设置，禁止写入环境文件。仅当宿主代理覆盖 `X-Real-IP` 且 API 和 Web 端口只绑定回环时才设置 `WVB_AUTH_TRUST_WEB=1`，按实际客户端限流。
 2. 在宿主机 Caddy 已启用的配置中导入本目录的 `Caddyfile`，或将其中站点块纳入现有管理配置。给 **Caddy 服务进程** 设置 `TVW_TEST_DOMAIN` 和与 `.env` 一致的 `WVB_WEB_PORT`。也可以直接在导入的配置中填写测试域名和回环 Web 端口。只修改测试域名的路由。Caddy 的证书存储必须可写、可持久化。
 3. 从项目根目录启动。Compose 等待 PostgreSQL 最终 TCP 监听就绪，随后执行现有迁移和运行角色授权。迁移成功后启动 API，API 验证实际 schema 后再启动 Agent、Bot 和 Web。部署脚本会拉取缺失的 PostgreSQL 镜像、构建两套应用镜像、等待健康并运行验证。
 
@@ -49,15 +49,15 @@ docker network ls --filter label=com.docker.compose.project=tvw-test
 
 1. **工作台与 Telegram 用户登录。** 配置 Telegram 应用 ID/hash、Telegram 操作员令牌、API/Agent 共用的会话加密密钥和独立内部令牌，启用 Telegram 并执行部署脚本。通过 HTTPS 登录工作台，在「Telegram 账号」完成真实扫码或手机号、验证码及适用的两步验证。取得用户账号 ID 后填写 `WVB_TELEGRAM_ACCOUNT_ID`，并在 `WVB_SOURCES` 绑定实际测试来源。
 2. **收片和 Bot。** 准备专用来源、论坛话题和中转频道。让测试用户可读来源、可向中转发帖。使用 BotFather 创建测试 Bot，配置独立会话密钥、内部令牌、Bot token、私聊发送者白名单和中转频道 ID，向 Bot 授予实际需要的发帖、读回和编辑权限。重跑部署脚本后，用测试视频分别验收来源收片、私聊 Bot 和直接向中转投片。用 PostgreSQL 回执核对实际中转消息，实测原片缓存与预览，检查权限拒绝和未授权发送者反馈。健康检查只验证工作进程存活及其数据库连接，Telegram 在线状态以应用的真实心跳和操作结果为准。
-3. **站点、Bunny 和 R2。** 先填写隔离站点地址、目录读取令牌、受限脚本写入令牌、独立 Bunny Stream 测试库及相应权限密钥、私有 R2 原片桶和限定桶权限的密钥。需要图片路线时，另配测试图片桶与 HTTPS 展示域名。R2 账户 ID 决定 S3 端点，Bunny Stream 库 ID 决定实际视频库。站端按 [部署说明](../../docs/deploy.md) 验收草稿、逐集下载、公开、写入屏障与适用的图片路线。交付与实际目标绑定且仍有效的能力验收文件，放入 `publication-evidence/` 并允许容器 UID `10001` 读取，填写容器路径 `WVB_SITE_PUBLICATION_EVIDENCE_FILE`。
-4. **开放发布验收。** 只有拿到测试目标和能力验收文件后，设置 `COMPOSE_PROFILES=publish`、`WVB_PUBLISH_ENABLED=1`，再次运行部署脚本。用专用测试素材核对原片大小和 SHA-256、发布预检、初次草稿、逐集下载、Bunny 上传和最终显式批准公开，保存实际回执。发布进程健康仅表示进程与数据库连接可用，实际能力查看 `/api/publish/capability` 与业务回执。
+3. **站点、Bunny 和 R2。** 先填写隔离站点地址、目录读取令牌、受限脚本写入令牌、独立 Bunny Stream 测试库及相应权限密钥、私有 R2 原片桶和限定桶权限的密钥。需要图片路线时，另配测试图片桶与 HTTPS 展示域名。R2 账户 ID 决定 S3 端点，Bunny Stream 库 ID 决定实际视频库。站端按 [部署说明](../../docs/deploy.md) 验收草稿、逐集下载、公开、写入屏障与适用的图片路线。交付与实际目标绑定且仍有效的能力验收文件，保存为 `publication-evidence/capabilities.json` 并允许容器 UID `10001` 读取。
+4. **开放发布验收。** 发布进程默认启动。在「运行状态」核对配置和站点能力后，用专用测试素材核对原片大小和 SHA-256、发布预检、初次草稿、逐集下载、Bunny 上传和最终显式批准公开，保存实际回执。发布进程健康仅表示进程与数据库连接可用，实际能力查看 `/api/publish/capability` 与业务回执。
 
 ## 停止、卸载和回滚
 
-以下命令在项目根目录执行。`--profile publish` 将可选服务纳入项目处理范围。若部署使用其他环境文件，显式替换 `--env-file` 路径。先核对项目标签和卷列表，确保指向该测试栈。
+以下命令在项目根目录执行。若部署使用其他环境文件，显式替换 `--env-file` 路径。先核对项目标签和卷列表，确保指向该测试栈。
 
 ```sh
-tvw() { docker compose -p tvw-test --env-file deploy/test-env/.env -f deploy/test-env/docker-compose.test.yml --profile publish "$@"; }
+tvw() { docker compose -p tvw-test --env-file deploy/test-env/.env -f deploy/test-env/docker-compose.test.yml "$@"; }
 
 # 停止测试栈，保留容器与数据。恢复可运行 deploy.sh。
 tvw stop

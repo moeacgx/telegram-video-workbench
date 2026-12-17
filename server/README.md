@@ -125,7 +125,7 @@ uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8787
 
 在编辑台保存作品后，从「发布任务」确认版本。`POST /api/publish/{work_id}/{version}/confirm` 将这一版的快照、媒体引用和步骤写入 PostgreSQL，重复提交返回同一个任务。`GET /api/publish/{work_id}` 返回作品最近一次确认的版本及逐集状态。`POST /api/publish/{work_id}/{version}/public` 记录对冻结版本的公开授权，要求站点确认草稿、图序和各集下载登记均已就绪。三个接口均需操作员登录。
 
-Compose 的独立 `publish` 进程通过 `python -m app.publish_entry` 运行。API 和进程需要一致的 `WVB_PUBLISH_ENABLED=1`、站点 HTTPS 地址与脚本令牌、Bunny 库与上传密钥、`WVB_R2_ACCOUNT`、`WVB_R2_KEY_ID`、`WVB_R2_SECRET_KEY`、`WVB_R2_DOWNLOAD_BUCKET`。R2 图片另外使用 `WVB_R2_IMAGE_BUCKET` 和 `WVB_R2_IMAGE_DOMAIN`。原片从 `WVB_MEDIA_CACHE_DIR/<素材 UUID>.<视频扩展名>` 读取，站点图片从附件存储读取。系统默认和作品覆盖决定图片去向，服务端配置决定 R2 桶和域名。
+Compose 默认启动独立的 `publish` 进程，API 自动启动发布准备任务。发布进程需要站点 HTTPS 地址与脚本令牌、Bunny 库与上传密钥、`WVB_R2_ACCOUNT`、`WVB_R2_KEY_ID`、`WVB_R2_SECRET_KEY`、`WVB_R2_DOWNLOAD_BUCKET`。R2 图片另外使用 `WVB_R2_IMAGE_BUCKET` 和 `WVB_R2_IMAGE_DOMAIN`。原片从 `WVB_MEDIA_CACHE_DIR/<素材 UUID>.<视频扩展名>` 读取，站点图片从附件存储读取。系统默认和作品覆盖决定图片去向，服务端配置决定 R2 桶和域名。
 
 部署前需核实目标站点的来源键查回、图片图序读回、分集下载登记、公开读回及适用的 URL 图路由，再为 API 与发布进程接入相同的站点能力。当前默认在站点合同未确认时保留等待状态。已开始但结果不确定的外部写入先对账，确认后续办。源内容更新日保留在发布快照和工作台。
 

@@ -224,7 +224,7 @@ class Site:
 
 def api_settings():
     return Settings(database_url='offline-only', attachment_dir='unused', media_cache_dir='unused',
-                    publish_enabled=True, site_base_url='https://site.example.test', site_script_token='test',
+                    site_base_url='https://site.example.test', site_script_token='test',
                     bunny_library='24', bunny_access_key='test', r2_account='a' * 32, r2_key_id='test',
                     r2_secret_key='test', r2_download_bucket='originals', r2_image_bucket='pictures',
                     r2_image_domain='img.example.test', operator_token='local-test-token')
@@ -593,7 +593,7 @@ def test_missing_gallery_attachment_blocks_site_draft(sample):
     assert not site.http.calls and not site.downloads and not site.publishes
 
 
-@pytest.mark.parametrize('failure', ['disabled', 'expired', 'incompatible', 'different_site', 'different_library'])
+@pytest.mark.parametrize('failure', ['expired', 'incompatible', 'different_site', 'different_library'])
 def test_unavailable_capability_keeps_history_readable_and_blocks_new_writes(sample, failure):
     draft, originals, _ = sample
     draft.bunnyPersonId = 'person'
@@ -603,7 +603,7 @@ def test_unavailable_capability_keeps_history_readable_and_blocks_new_writes(sam
     with offline_api(settings, repo, originals) as client:
         for version in (6, 7):
             assert client.post(f'{route}/{version}/confirm', headers=AUTH, json={'serviceRevision': 0, 'defaultsRevision': 0}).status_code == 202
-    with offline_api(replace(settings, publish_enabled=failure != 'disabled'), repo, originals) as client:
+    with offline_api(settings, repo, originals) as client:
         if failure == 'expired':
             repo.now = repo.expires
         elif failure == 'incompatible':
@@ -699,7 +699,7 @@ def test_worker_gate_is_checked_again_after_claim_before_media_write(sample, fai
     episode = snap.episodes[0]
     step = StepKey(kind='r2_original', subject=str(episode.episode_id))
     jobs = repo.job_service(write_allowed=lambda snap: PublishAccess(
-        True, PublishTarget.from_settings(settings), repo.capability()).allows(snap))
+        PublishTarget.from_settings(settings), repo.capability()).allows(snap))
     use(jobs, key, 'site_preflight', disposition='absent')
     jobs.complete(jobs.claim(key, StepKey(kind='source', subject=step.subject)), Files().source(episode))
 
@@ -786,7 +786,7 @@ def test_approved_worker_publication_stops_if_capability_expires_during_readback
         bunny = Bunny()
         bunny.encoding = False
         jobs = repo.job_service(download_registration=True, require_publication_approval=True,
-                                write_allowed=lambda snap: PublishAccess(True, repo.reported.target,
+                                write_allowed=lambda snap: PublishAccess(repo.reported.target,
                                                                          repo.capability()).allows(snap))
         use(jobs, key, 'site_preflight', disposition='absent', read_contract=SITE_PREFLIGHT_CONTRACT)
         executor = PublishExecutor(jobs, Files(), PublishMedia(bunny, R2()), adapter(fake_site.http), fake_site)

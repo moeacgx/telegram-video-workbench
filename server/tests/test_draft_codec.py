@@ -201,8 +201,8 @@ def test_unknown_fields_are_refused_so_a_typo_cannot_be_silently_dropped():
         Draft.model_validate(payload)
 
 
-@pytest.mark.parametrize('ms', [-1, 86_400_000])
-def test_frame_points_stay_inside_the_day_in_integer_ms(ms):
+@pytest.mark.parametrize('ms', [-1, 2**53])
+def test_frame_points_require_nonnegative_safe_integer_ms(ms):
     draft, _ = sample_draft()
     payload = draft.doc()
     payload['frames'][0]['ms'] = ms

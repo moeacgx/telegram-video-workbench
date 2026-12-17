@@ -140,11 +140,11 @@ loopback_tls() {
   [[ "$status" == 401 ]]
 }
 
-for service in postgres api agent bot web caddy; do
+for service in postgres api agent bot publish web caddy; do
   check "$service 容器健康" expect_state "$service" 'running 0 healthy'
 done
 check '迁移容器成功结束' expect_state migrate 'exited 0'
-for entry in postgres:512 migrate:384 api:384 agent:256 bot:256 web:64 caddy:64; do
+for entry in postgres:512 migrate:384 api:384 agent:256 bot:256 publish:384 web:64 caddy:64; do
   check "${entry%:*} 内存、交换区和退出状态" expect_limit "${entry%:*}" "${entry#*:}"
 done
 check 'PostgreSQL 连接、迁移版本和校验值、表与恢复视图' db_schema
@@ -156,10 +156,6 @@ check 'Agent 运行模式' worker_mode agent
 check 'Bot 运行模式' worker_mode bot
 check 'Caddy 回环 TLS、证书与未登录访问限制' loopback_tls
 
-services=$(compose config --services)
-if [[ $'\n'"$services"$'\n' == *$'\npublish\n'* ]]; then
-  check '发布容器与数据库连接' expect_state publish 'running 0 healthy'
-fi
 if [[ -n "${2:-}" ]]; then
   https_url=${2%/}
   if [[ ! "$https_url" =~ ^https://[a-zA-Z0-9.-]+$ ]]; then

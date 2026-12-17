@@ -40,13 +40,10 @@ def site_origin(value: str | None) -> str | None:
 
 def missing_config(settings: Settings) -> list[str]:
     fields = {
-        '启用发布进程（WVB_PUBLISH_ENABLED=1）': settings.publish_enabled,
         '站点 HTTPS 地址': site_origin(settings.site_base_url), '站点脚本令牌': settings.site_script_token,
         'Bunny 库 ID': re.fullmatch('[1-9][0-9]{0,18}',settings.bunny_library),
         'Bunny 上传密钥': settings.bunny_access_key,
-        'R2 账户 ID': re.fullmatch('[0-9a-f]{32}', settings.r2_account or ''),
-        'R2 访问密钥 ID': settings.r2_key_id, 'R2 访问密钥': settings.r2_secret_key,
-        'R2 私有原片桶': r2_bucket(settings.r2_download_bucket), '原片缓存目录': settings.media_cache_dir,
+        '原片缓存目录': settings.media_cache_dir,
     }
     missing = [name for name, value in fields.items() if not value or isinstance(value, str) and not value.strip()]
     if fields['站点 HTTPS 地址'] and fields['站点脚本令牌']:
@@ -66,7 +63,7 @@ def site_adapters(settings: Settings, *, capabilities=SiteCapabilities(), transp
 
 
 def freeze_settings(settings: Settings, defaults: Routes, revision: int) -> FreezeSettings:
-    return FreezeSettings(download_bucket=r2_bucket(settings.r2_download_bucket), bunny_library=settings.bunny_library,
+    return FreezeSettings(image_account=settings.r2_account, bunny_library=settings.bunny_library,
                           image_bucket=r2_bucket(settings.r2_image_bucket),
                           image_domain=settings.r2_image_domain, image_defaults_revision=revision,
                           **defaults.model_dump(exclude_none=True))

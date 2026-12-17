@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from hashlib import file_digest
-from io import SEEK_END
+from io import BytesIO, SEEK_END
 from typing import BinaryIO
 
 from ..attachments import sniff
 from ..drafts import EXT
 from ..publish_jobs import Claim, FrozenSnapshot, Receipt
-from ._common import Checkpoint, MediaResult, RemoteError
+from ._common import Checkpoint, MediaResult, RemoteError, encode_webp
 from .bunny import BunnyClient, BunnyMedia, BunnyStreamMediaClient, BunnyVideo
 from .r2 import ObjectInfo, Part, R2Client, R2Media, S3R2Client
 
@@ -86,11 +86,18 @@ class PublishMedia:
         content_type = _IMAGE_TYPES[image.extension]
         if file is not None:
             file.seek(0)
-            if sniff(file.read(12)) != content_type:
+            raw = file.read()
+            source_type = sniff(raw[:12])
+            if image.webp_quality and source_type != 'image/webp':
+                raw = encode_webp(raw, image.webp_quality)
+                file = BytesIO(raw)
+            elif source_type != content_type:
                 if claim.action == 'execute':
                     return self._mismatch(claim)
                 file = None
-        checksum = image.origin.image_sha256 if image.origin else None
+            else:
+                file = BytesIO(raw)
+        checksum = image.origin.image_sha256 if image.origin and not image.webp_quality else None
         info = self._object_info(claim, file, content_type, checksum=checksum)
         if info is None and claim.action == 'reconcile' and file is not None:
             file = None
@@ -102,8 +109,7 @@ class PublishMedia:
             if file is None or claim.action != 'execute':
                 return MediaResult('retry', reason='站点图片附件尚不可读')
             return MediaResult.success(attachment_id=attachment_id, checksum=info.checksum)
-        if (not image.bucket or not image.object_key or not image.url or
-                (image.bucket == snapshot.download_bucket and not image.storage)):
+        if not image.bucket or not image.object_key or not image.url:
             raise ValueError('R2 图片缺少有效的冻结公开路由')
         return self._storage(snapshot,claim,save,image).store(claim, save, image.bucket, image.object_key, info, file,
                              public_url=image.url, attachment_id=attachment_id)

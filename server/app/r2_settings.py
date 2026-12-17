@@ -248,8 +248,6 @@ def router(db, authorize, settings):
             if revision != body.serviceRevision:
                 raise store.conflict()
             target = store.require_row(store.catalog(conn, revision)['buckets'], 'id', bucket_id)
-            if not settings.publish_enabled:
-                return dict(requestId=body.requestId, status='disabled', code='PUBLISH_DISABLED')
             if not any(k.endswith('_write') for k in target['proof']['bindings']):
                 return dict(requestId=body.requestId, status='denied', code='SCOPE_MISMATCH')
             return operation(conn.execute('''INSERT INTO r2_operations(request_id,kind,account_id,name,revision,payload,status,digest)

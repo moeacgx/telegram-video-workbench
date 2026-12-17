@@ -144,9 +144,12 @@ def _graph(snapshot: FrozenSnapshot) -> dict[StepKey, tuple[StepKey, ...]]:
     for episode in snapshot.episodes:
         source, r2, upload, ready, download = (_s(kind, episode.episode_id) for kind in
                                                 ('source', 'r2_original', 'bunny_upload', 'bunny_ready', 'download'))
-        graph.update({source: (), r2: (preflight, source), upload: (preflight, source), ready: (upload,)})
-        media.extend((r2, ready))
-        downloads.append(download)
+        graph.update({source: (), upload: (preflight, source), ready: (upload,)})
+        media.append(ready)
+        if snapshot.download_bucket:
+            graph[r2] = (preflight, source)
+            media.append(r2)
+            downloads.append(download)
     for image in (snapshot.cover, *snapshot.gallery):
         step = _s('image', image.step_subject)
         dependencies = (_s('source', image.episode_id),) if image.episode_id else ()
@@ -154,7 +157,7 @@ def _graph(snapshot: FrozenSnapshot) -> dict[StepKey, tuple[StepKey, ...]]:
         media.append(step)
     graph[draft] = (preflight, *media)
     graph.update({download: (draft,) for download in downloads})
-    graph[_s('site_ready')] = tuple(downloads)
+    graph[_s('site_ready')] = tuple(downloads) or (draft,)
     graph[_s('publish')] = (_s('site_ready'),)
     return graph
 
@@ -706,8 +709,13 @@ class JobService:
                 raise ValueError('a current publish execution claim is required')
             if self.require_publication_approval and self._approval(claim.key) is None:
                 raise ValueError('冻结版本缺少独立公开批准。')
-            steps = (_s('site_draft'), *(_s('download', e.episode_id) for e in snapshot.episodes))
-            return publication_evidence(snapshot, {step: states[claim.key, step].receipt for step in steps})
+            steps = [_s('site_draft')]
+            if snapshot.download_bucket:
+                steps.extend(_s('download', e.episode_id) for e in snapshot.episodes)
+            evidence = publication_evidence(snapshot, {step: states[claim.key, step].receipt for step in steps})
+            evidence['downloadMode'] = 'r2' if snapshot.download_bucket else 'none'
+            evidence['downloads'] = evidence.get('downloads', [])
+            return evidence
 
 
 def _done(state: StepState | None) -> bool:
@@ -786,7 +794,7 @@ def _frame_problem(snapshot, states, step) -> str | None:
 
 
 def _draft_payload(snapshot, states):
-    return {
+    payload = {
         'sourceKey': snapshot.source_key, 'sourceName': 'telegram-video-workbench',
         'draftVersion': snapshot.key.version, 'isDraft': True, 'episodesMode': 'merge',
         'title': snapshot.title, 'description': snapshot.note, 'permission': snapshot.permission,
@@ -796,6 +804,11 @@ def _draft_payload(snapshot, states):
                      for e in snapshot.episodes],
         **snapshot.site_metadata,
     }
+    if snapshot.cover.mode == 'site' and snapshot.cover.upload_directory:
+        payload.update({'mediaStorage': 'AUTO', 'coverDirectory': snapshot.cover.upload_directory})
+    if snapshot.gallery and snapshot.gallery[0].mode == 'site' and snapshot.gallery[0].upload_directory:
+        payload.update({'mediaStorage': 'AUTO', 'screenshotsDirectory': snapshot.gallery[0].upload_directory})
+    return payload
 
 
 def download_registration(snapshot: FrozenSnapshot, subject: str, receipts: dict[StepKey, Receipt]) -> DownloadRegistration:
@@ -813,6 +826,8 @@ def publication_evidence(snapshot: FrozenSnapshot, receipts: dict[StepKey, Recei
     proof = draft['image_proof']
     if len(proof) != 1 + len(snapshot.gallery):
         raise ValueError('站点草稿回执缺少完整图片证据。')
+    if not snapshot.download_bucket:
+        return {'siteVideoId': draft['site_work_id'], 'draftVersion': snapshot.key.version, 'images': proof}
     downloads = []
     for episode in snapshot.episodes:
         subject = str(episode.episode_id)
@@ -872,7 +887,9 @@ def _validate(snapshot, states, state, data):
             raise ValueError('site draft must return a distinct ID for every stable episode key')
         _expect(data, is_draft=True, images=[i.step_subject for i in (snapshot.cover, *snapshot.gallery)])
         if 'draft_version' in data:
-            _expect(data, draft_version=key.version, source_updated_on_synced=True)
+            _expect(data, draft_version=key.version)
+            if snapshot.download_bucket:
+                _expect(data, source_updated_on_synced=True)
             proof = data.get('image_proof')
             if not isinstance(proof, list) or len(proof) != len(data['images']):
                 raise ValueError('site draft needs an ordered image proof')
@@ -906,7 +923,7 @@ def _validate(snapshot, states, state, data):
         image = _lookup_image(snapshot, step)
         _expect(data, attachment_id=str(image.attachment_id))
         _checksum(data)
-        if image.origin is not None:
+        if image.origin is not None and (not image.webp_quality or image.mode == 'site'):
             _expect(data, checksum=image.origin.image_sha256)
         if (problem := _frame_problem(snapshot, states, step)) is not None:
             raise ValueError(problem)
