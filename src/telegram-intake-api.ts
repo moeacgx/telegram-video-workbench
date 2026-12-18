@@ -20,12 +20,6 @@ export const sourceApi={
   settings:(signal?:AbortSignal)=>request<{accounts:string[];accountProfiles?:AccountProfile[];relay:string|null;relayName?:string}>('/settings',signal),
   list:(signal?:AbortSignal)=>request<ManagedSource[]>('/sources',signal),
   find:(account:string,q:string,signal?:AbortSignal)=>request<DialogChoice[]>('/sources/dialogs?'+new URLSearchParams({account,q}),signal),
-  directory:async(account:string,q:string,offset=0,signal?:AbortSignal)=>{
-    const page=await request<{items:DialogChoice[];next:number|null}>('/sources/dialogs-page?'+new URLSearchParams({account,q,offset:String(offset)}),signal);
-    if(!Array.isArray(page.items)||page.items.some(item=>typeof item.peer!=='string'||typeof item.name!=='string')||
-      (page.next!==null&&(!Number.isSafeInteger(page.next)||page.next<=offset)))throw Error('频道与群组分页结果无效，请重新读取。');
-    return page;
-  },
   resolve:(account:string,peer:string,relay=false,signal?:AbortSignal)=>request<DialogChoice>('/sources/resolve?'+new URLSearchParams({account,peer,relay:String(relay)}),signal),
   save:(data:Omit<ManagedSource,'id'>&{relay:string;applicationRevision:number})=>request<{id:string}>('/sources',undefined,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),
   jobs:(source='',topic='',state='')=>{const q=new URLSearchParams();if(source)q.set('source',source);if(topic)q.set('topic',topic);if(state)q.set('state',state);return request<{ids:string[];lastSent:number|null}>('/jobs'+(q.size?'?'+q:''))},
