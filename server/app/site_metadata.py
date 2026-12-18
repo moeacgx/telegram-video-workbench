@@ -14,6 +14,7 @@ SiteId = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=
 _LegacyId = Annotated[int, Field(strict=True, gt=0)]
 IdList = Annotated[tuple[SiteId | _LegacyId, ...], Field(max_length=200)]
 BUILTINS = {'category', 'tag', 'person', 'playstyle', 'outfit'}
+SITE_USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
 
 
 class SiteMetadata(BaseModel):
@@ -82,7 +83,7 @@ def read_catalog(base_url: str | None, script_token: str | None) -> Catalog:
             or parsed.fragment or parsed.path not in ('', '/') or not script_token):
         raise ValueError('site metadata needs an HTTPS origin and a script token')
     request = Request(base_url.rstrip('/') + '/api/script/meta', headers={
-        'Accept': 'application/json', 'X-Script-Token': script_token,
+        'Accept': 'application/json', 'X-Script-Token': script_token, 'User-Agent': SITE_USER_AGENT,
     })
     limit = 2 * 1024 * 1024
     with build_opener(NoRedirect()).open(request, timeout=6) as source:
