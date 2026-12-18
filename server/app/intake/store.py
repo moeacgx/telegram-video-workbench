@@ -299,21 +299,27 @@ class PgIntakeStore:
             (bot.bot_id, bot.chat_id, bot.message_id)).fetchone()
 
     def _fill(self, row: dict, new: NewAsset) -> dict:
-        """后到的证据只补空位（话题、相册），不改已有身份。"""
+        """后到的证据只补空位（标题、话题、相册），不改已有身份。"""
         if row['generation'] or row['trashed_at'] is not None:
             return row
         ref, album = new.ref, new.album
         topic = ref.topic_id if ref else None
-        if (topic is None or row['source_topic_id'] is not None) and (album is None or row['album_group_id'] is not None):
+        caption = new.media.caption if not row['caption'] and new.media.caption else None
+        file_name = new.media.file_name if not row['file_name'] and new.media.file_name else None
+        if (caption is None and file_name is None
+                and (topic is None or row['source_topic_id'] is not None)
+                and (album is None or row['album_group_id'] is not None)):
             return row
         return self.conn.execute(
             'UPDATE intake_assets SET '
+            '  caption = COALESCE(caption, %s), '
+            '  file_name = COALESCE(file_name, %s), '
             '  source_topic_id = COALESCE(source_topic_id, %s), '
             '  album_group_id = COALESCE(album_group_id, %s), '
             '  album_index = CASE WHEN album_group_id IS NULL THEN %s ELSE album_index END, '
             '  album_size = CASE WHEN album_group_id IS NULL THEN %s ELSE album_size END '
             f'WHERE id = %s RETURNING {_ASSET_READ}',
-            (topic, album.group_id if album else None, album.index if album else None,
+            (caption, file_name, topic, album.group_id if album else None, album.index if album else None,
              album.size if album else None, row['id'])).fetchone()
 
     def _insert_asset(self, new: NewAsset, generation=0) -> dict:

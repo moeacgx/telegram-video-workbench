@@ -10,7 +10,7 @@ import pytest
 from telethon import errors
 
 from app.intake import (
-    Album, BotMessage, BotRef, IntakeService, IntakeUnavailable, NewAsset, NotAuthorized, RelayEvent, SourceMessage, SourceRef,
+    Album, BotMessage, BotRef, IntakeService, IntakeUnavailable, Media, NewAsset, NotAuthorized, RelayEvent, SourceMessage, SourceRef,
     dm_key, forward_key, resend_key,
 )
 from tests.test_intake_support import (  # noqa: F401 — store/rig 是夹具
@@ -76,6 +76,16 @@ def test_a_file_name_never_merges_two_source_messages(rig):
     results = run(rig.service.collect(policy(), [msg(10, name='同名.mp4'), msg(11, name='同名.mp4')]))
     assert len({r.asset.id for r in results}) == 2
     assert len(rig.source.forward_calls) == 2
+
+
+def test_late_album_caption_fills_existing_asset_title(rig):
+    ref = SourceRef(SOURCE, 31)
+    first = rig.store.register(NewAsset('source', Media('video', file_name='Svip_3.mp4'), ref=ref),
+                               'forward', forward_key(ref))
+    updated = rig.store.register(NewAsset('source', Media('video', caption='相册作品标题'), ref=ref),
+                                 'forward', forward_key(ref))
+    assert updated.asset.id == first.asset.id
+    assert updated.asset.media.caption == '相册作品标题'
 
 
 def test_unauthorized_sources_are_refused_before_any_read_or_write(rig):
