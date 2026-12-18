@@ -253,3 +253,57 @@ def test_account_route_requires_saved_session_and_expires_legacy_unrouted_job(da
         jobs.fail_unrouted([asdict(source), asdict(other)])
         assert jobs.get(old['id'])['state'] == 'failed'
         assert jobs.claim(other.account)['id'] == queued['id']
+
+
+@pytest.mark.parametrize('action', ['remove', 'cache'])
+def test_cleanup_after_failed_preparation_preserves_receipt_and_checks_live_use(database, tmp_path, action):
+    import hashlib
+    from psycopg.types.json import Jsonb
+    from app import store
+    from app.assets_api import CacheDirLocator
+    from app.library_cleanup import Skip, Target, _one
+
+    auth = SimpleNamespace(sign_field_preview=lambda data: hashlib.sha256(data).hexdigest())
+    cache = CacheDirLocator(tmp_path)
+    work = uuid4()
+    with database() as conn:
+        intake = PgIntakeStore(conn)
+        ref = SourceRef(24, 22)
+        reg = intake.register(NewAsset('source', Media('video'), ref=ref), 'forward', forward_key(ref))
+        aid = reg.asset.id
+        intake.settle(reg.receipt.id, 'sent', relay=(25, 6))
+        content = b'checked original'
+        path = tmp_path / f'{aid}.mp4'
+        path.write_bytes(content)
+        evidence = dict(extension='.mp4', size=len(content), checksum=hashlib.sha256(content).hexdigest())
+        conn.execute("INSERT INTO telegram_original_jobs (asset_id, state, verified) VALUES (%s,'ready',%s)",
+                     (aid, Jsonb(evidence)))
+        conn.execute("INSERT INTO drafts (id,slot,version,title,permission) VALUES (%s,%s,1,'测试作品','公开')",
+                     (work, f'single:{aid}'))
+        conn.execute("INSERT INTO episodes (id,draft_id,asset_id,title,position) VALUES (%s,%s,%s,'测试',0)",
+                     (uuid4(), work, str(aid)))
+        if action == 'remove':
+            with pytest.raises(Skip, match='草稿'):
+                _one(conn, auth, cache, Target(id=aid), action, False)
+        conn.execute("""INSERT INTO publish_preparations
+                     (work_id,version,site,make_public,defaults_revision,service_revision,state)
+                     VALUES (%s,1,'test',false,0,0,'failed')""", (work,))
+        assert store.list_drafts(conn) == []
+        queue = 'SELECT d.slot ' + store.CURRENT_PREPARATIONS + ' AND p.site=%s ORDER BY p.due DESC'
+        assert conn.execute(queue, ('test',)).fetchone()
+        preview = _one(conn, auth, cache, Target(id=aid), action, False)
+        assert preview['status'] == 'ready' and preview['bytes'] == len(content)
+        assert bool(preview.get('warning')) == (action == 'remove')
+        target = Target(id=aid, proof=preview['proof'])
+        conn.execute("UPDATE publish_preparations SET state='active' WHERE work_id=%s", (work,))
+        with pytest.raises(Skip, match='发布任务'):
+            _one(conn, auth, cache, target, action, True)
+        assert path.exists() and not intake.asset(aid).trashed
+        conn.execute("UPDATE publish_preparations SET state='failed' WHERE work_id=%s", (work,))
+        result = _one(conn, auth, cache, target, action, True)
+        assert result['status'] == 'success' and not path.exists()
+        assert intake.asset(aid).trashed == (action == 'remove')
+        assert bool(conn.execute(queue, ('test',)).fetchone()) == (action == 'cache')
+        assert intake.receipt(forward_key(ref)).relay == (25, 6)
+        assert PgOriginalJobs(conn).get(aid)['state'] == 'missing'
+        assert conn.execute('SELECT state FROM publish_preparations WHERE work_id=%s', (work,)).fetchone()['state'] == 'failed'

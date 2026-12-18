@@ -6,7 +6,7 @@ import os
 import psycopg
 from fastapi import APIRouter,Request,HTTPException
 
-from .store import PENDING_DRAFTS
+from .store import CURRENT_PREPARATIONS, PENDING_DRAFTS
 
 
 def console_router(db,authorize):
@@ -55,8 +55,7 @@ def console_router(db,authorize):
                 SELECT s.site,s.work_id,s.version,s.pending AND NOT s.published AS pending,s.failed,s.reconcile FROM states s
                 UNION ALL
                 SELECT p.site,p.work_id,p.version,p.state='active',p.state='failed',false
-                FROM publish_preparations p JOIN drafts d ON d.id=p.work_id AND d.version=p.version
-                WHERE p.state IN ('active','failed')
+                """ + CURRENT_PREPARATIONS + """
             ), counted AS (
                 SELECT DISTINCT ON (site,work_id) * FROM current_versions ORDER BY site,work_id,version DESC
             ) SELECT count(*) FILTER(WHERE pending) AS pending,count(*) FILTER(WHERE failed) AS failed,

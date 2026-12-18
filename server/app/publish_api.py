@@ -226,8 +226,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
     def local_preparations(frozenSite: str):
         with db() as conn:
             rows = conn.execute('''SELECT d.slot,d.title,p.state,p.stage,p.version,p.error,p.make_public AS "makePublic"
-                                   FROM publish_preparations p JOIN drafts d ON (p.work_id,p.version)=(d.id,d.version)
-                                   WHERE p.site=%s AND p.state IN ('active','failed') ORDER BY p.due DESC''', (frozenSite,))
+                                   ''' + store.CURRENT_PREPARATIONS + ' AND p.site=%s ORDER BY p.due DESC', (frozenSite,))
             return {'items': rows.fetchall()}
 
     @router.get('/local-records')
@@ -423,6 +422,9 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                     draft = repo.saved_draft(key)
                 except store.Conflict:
                     raise HTTPException(409, '草稿版本已变化，请重新加载。') from None
+                if conn.execute('SELECT 1 FROM drafts d WHERE d.id=%s AND ' + store.DRAFT_HAS_REMOVED_ASSET,
+                                (work_id,)).fetchone():
+                    raise HTTPException(409, '素材已移除，请在素材库重新选片。')
                 current = access(repo)
                 if current.configuration or current.contract:
                     raise HTTPException(503, ' '.join((*current.configuration, *current.contract)))
