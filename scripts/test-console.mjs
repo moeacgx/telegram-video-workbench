@@ -246,3 +246,52 @@ test('navigation renders every deep link; filter replace and history restore',as
   assert.deepEqual(calls,['replace','push']);assert.equal(events.length,4);
   delete global.window;
 });
+test('configured source page does not read the Telegram account directory until adding a source',async t=>{
+  let states=[],index=0,effects=[];
+  const hooks={
+    useState(initial){const i=index++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;
+      return [states[i],next=>{states[i]=typeof next==='function'?next(states[i]):next}];},
+    useRef(value){return hooks.useState(()=>({current:value}))[0]},
+    useEffect(effect){effects.push(effect)},
+  };
+  const {SourcesPage}=await component('src/pages/sources.tsx',{react:hooks});
+  const fixed={id:'fixed-group',name:'固定采集群',revision:1,fixed:true,peer:'-1007001',kind:'group',topic:'all'};
+  const account={account:'user:7',phone:null,displayName:'测试账号',username:null,sessionStatus:'authorized',checkedAt:null,
+    snapshot:'snapshot',sources:[fixed],defaultAccount:true,selectedChannel:false,jobs:[],originalJobs:0,blockers:[]};
+  const requests=[];
+  t.mock.method(globalThis,'fetch',async path=>{
+    requests.push(path);
+    if(path==='/api/telegram/settings')return Response.json({accounts:['user:7'],relay:'-1009000',relayName:'中转频道'});
+    if(path==='/api/telegram/sources')return Response.json([]);
+    if(path==='/api/telegram/accounts')return Response.json({accounts:[account]});
+    if(path.startsWith('/api/telegram/sources/dialogs?'))return Response.json([
+      {peer:'-1007002',name:'待添加群',kind:'group',forum:false},
+    ]);
+    throw Error(`Unexpected request ${path}`);
+  });
+  const props={query:new URLSearchParams(),sources:[],workerReady:true,sourceError:'',sourcesLoading:false,
+    reloadSources(){},onAssetsChanged(){}};
+  function render(){index=0;effects=[];return SourcesPage(props)}
+  const text=node=>Array.isArray(node)?node.map(text).join(''):typeof node==='string'||typeof node==='number'?String(node):
+    node?.props?text(node.props.children):'';
+  function find(node,predicate){
+    if(Array.isArray(node)){for(const child of node){const match=find(child,predicate);if(match)return match}return;}
+    if(!node?.props)return;
+    return predicate(node)?node:find(node.props.children,predicate);
+  }
+  let tree=render();
+  const cleanup=effects.map(effect=>effect());
+  await new Promise(resolve=>setImmediate(resolve));
+  tree=render();
+  assert.match(text(tree),/固定采集群/);
+  assert.doesNotMatch(text(tree),/待添加群/);
+  assert.equal(requests.some(path=>path.includes('/dialogs?')||path.includes('/dialogs-page?')),false);
+  const add=find(tree,node=>node.type.name==='Button'&&text(node.props.children).includes('添加来源'));
+  assert.ok(add);
+  add.props.onClick();
+  await new Promise(resolve=>setImmediate(resolve));
+  tree=render();
+  assert.ok(requests.some(path=>path.includes('/dialogs?account=user%3A7')));
+  assert.match(text(tree),/待添加群/);
+  cleanup.filter(value=>typeof value==='function').forEach(dispose=>dispose());
+});
