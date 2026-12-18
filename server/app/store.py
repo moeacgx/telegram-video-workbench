@@ -111,6 +111,12 @@ def list_drafts(conn: psycopg.Connection) -> list[dict]:
     return conn.execute('SELECT d.slot, d.version, d.id, d.title, d.updated_at ' + PENDING_DRAFTS + ' ORDER BY d.updated_at DESC').fetchall()
 
 
+def mark_assets_submitted(conn, work_id):
+    conn.execute('''UPDATE intake_assets a SET submitted_at=COALESCE(submitted_at,clock_timestamp())
+                    WHERE EXISTS (SELECT 1 FROM episodes e WHERE e.draft_id=%s
+                      AND lower(replace(e.asset_id,'-',''))=replace(a.id::text,'-',''))''', (work_id,))
+
+
 def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draft] | None:
     draft = conn.execute('SELECT * FROM drafts WHERE slot = %s', (slot,)).fetchone()
     if draft is None:

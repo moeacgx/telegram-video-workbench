@@ -225,8 +225,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
     @router.get('/local-preparations')
     def local_preparations(frozenSite: str):
         with db() as conn:
-            rows = conn.execute('''SELECT d.slot,d.title,p.state,p.stage,p.version,p.error,p.make_public AS "makePublic"
-                                   ''' + store.CURRENT_PREPARATIONS + ' AND p.site=%s ORDER BY p.due DESC', (frozenSite,))
+            rows = conn.execute('''SELECT d.slot,d.title,p.state,p.stage,p.version,p.error,p.make_public AS "makePublic",
+                                          p.waiting_for::text AS "waitingFor",
+                                          (SELECT j.state FROM telegram_original_jobs j WHERE j.asset_id=p.waiting_for) AS "originalState"
+                                   ''' + store.CURRENT_PREPARATIONS +
+                                ' AND p.site=%s ORDER BY p.due DESC', (frozenSite,))
             return {'items': rows.fetchall()}
 
     @router.get('/local-records')
@@ -450,6 +453,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                 state='active',stage='等待重试',error=NULL,waiting_for=NULL,waiting_since=NULL,due=now()
                                 WHERE publish_preparations.state='failed' ''',
                              (work_id, version, key.site, body.makePublic, revision, current.revision,Jsonb(config.model_dump(mode='json'))))
+                store.mark_assets_submitted(conn,work_id)
         return {'state': 'active', 'version': version}
 
     def freeze_version(work_id, body, version, prepared=None):
@@ -489,6 +493,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                            media_cache_dir=settings.media_cache_dir,
                                             write_allowed=lambda snapshot: access(repo).allows(snapshot)
                                             and r2_resolver.valid_job(conn,snapshot,settings))
+                        store.mark_assets_submitted(conn,work_id)
                     except (store.Conflict, PublicationUnsettled):
                         raise HTTPException(409, '草稿版本已变化，或上一版公开仍待对账。') from None
                     except ValueError as exc:

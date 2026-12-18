@@ -2,7 +2,7 @@ import asyncio
 import os
 from datetime import datetime
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import psycopg
 from telethon import errors, utils
@@ -28,6 +28,7 @@ from .telegram.runtime import (
 )
 from .telegram.transports import TelethonSourceTransport
 from .telegram.worker_api import call, media_for, report_worker_ready, wait_for_worker_auth
+from .telegram.history import ALBUM_TAIL_LIMIT
 from .topics import Source, SourceRegistry, load_sources
 from .telegram_sources_api import SourceStore
 
@@ -79,6 +80,25 @@ async def collect_job(store, tg, relay, task, *, checkpoint=None):
         return [results[mid] for mid in ids]
     messages = await tg.get_messages(peer, ids=ids)
     by_id = {message.id: message for message in messages if message and message.chat_id == marked}
+    album_captions = {}
+    for message in sorted(by_id.values(), key=lambda item: item.id):
+        group = getattr(message, 'grouped_id', None)
+        if group and (message.raw_text or '').strip():
+            album_captions.setdefault(group, message.raw_text)
+    for message in by_id.values():
+        group = getattr(message, 'grouped_id', None)
+        if not group or group in album_captions:
+            continue
+        album_captions[group] = None
+        siblings = []
+        async for sibling in tg.iter_messages(peer, min_id=max(0, message.id-ALBUM_TAIL_LIMIT-1),
+                                              max_id=message.id+ALBUM_TAIL_LIMIT+1, limit=2*ALBUM_TAIL_LIMIT+1):
+            if (getattr(sibling, 'grouped_id', None) == group
+                    and source_topic(source, sibling) == source_topic(source, message)
+                    and (sibling.raw_text or '').strip()):
+                siblings.append(sibling)
+        if siblings:
+            album_captions[group] = min(siblings, key=lambda item: item.id).raw_text
     available, rejected = [], {}
     for message_id in ids:
         message = by_id.get(message_id)
@@ -88,6 +108,8 @@ async def collect_job(store, tg, relay, task, *, checkpoint=None):
         media = media_for(message) if message else None
         if media is None or media.kind != 'video':
             continue
+        if caption := album_captions.get(getattr(message, 'grouped_id', None)):
+            media = replace(media, caption=caption)
         ref = SourceRef(policy.chat_id, message_id, source_topic(source, message))
         if source.topic_id and source.topic_id!='all' and str(ref.topic_id)!=source.topic_id:
             rejected[message_id]='消息不属于已绑定的话题。'

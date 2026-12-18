@@ -247,6 +247,7 @@ class PgIntakeStore:
             where.append('a.source_topic_id = %s')
             params.append(query.topic_id)
         where.append('a.trashed_at IS NULL')
+        where.append('a.submitted_at IS NULL')
         predicate = ' AND '.join(where)
         counts = self.conn.execute(
             'SELECT count(*) AS active '

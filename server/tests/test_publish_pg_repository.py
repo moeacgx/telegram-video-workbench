@@ -209,6 +209,31 @@ def test_failed_confirmation_rolls_back_snapshot_steps_and_pins(database, sample
             assert count == {'images': 0, 'originals': 0}
 
 
+def test_submitted_assets_leave_library_while_remaining_available_to_workers(database):
+    from app.intake import PgIntakeStore
+    from app.intake.store import AssetQuery
+
+    with database() as conn:
+        assets = [uuid4(), uuid4()]
+        for asset_id in assets:
+            conn.execute("INSERT INTO intake_assets (id, origin, media_kind) VALUES (%s, 'relay', 'video')",
+                         (asset_id,))
+        intake = PgIntakeStore(conn)
+        assert intake.list_assets(AssetQuery()).active_count == 2
+        work_id=uuid4()
+        conn.execute("INSERT INTO drafts (id,slot,version,title,permission) VALUES (%s,%s,1,'作品','公开')",
+                     (work_id,f'single:{assets[0]}'))
+        conn.execute("INSERT INTO episodes (id,draft_id,asset_id,title,position) VALUES (%s,%s,%s,'分集',0)",
+                     (uuid4(),work_id,str(assets[0])))
+        store.mark_assets_submitted(conn,work_id)
+        store.mark_assets_submitted(conn,work_id)
+        page = intake.list_assets(AssetQuery())
+        assert [item.asset.id for item in page.items] == [assets[1]]
+        assert page.active_count == 1
+        assert intake.asset(assets[0]) is not None
+        assert not intake.asset(assets[0]).trashed
+
+
 def use(service, key, kind, subject='', **evidence):
     claim = service.claim(key, StepKey(kind=kind, subject=str(subject)))
     assert claim.action == 'execute'

@@ -418,6 +418,34 @@ async def test_collector_orders_album_and_resends_only_unsupported_members():
 
 
 @pytest.mark.asyncio
+async def test_collecting_one_album_member_keeps_the_album_caption(monkeypatch):
+    from dataclasses import asdict
+    from telethon.types import PeerChannel
+    from telethon import utils
+    from app import agent_entry
+    from app.intake import Sent
+
+    selected = video(7, group=1, caption='')
+    selected.document.id=42
+    captioned = video(6, group=1, caption='相册作品标题\n相册简介')
+    selected.chat_id=utils.get_peer_id(PeerChannel(24))
+    tg = SimpleNamespace(get_messages=AsyncMock(return_value=[selected]),
+                         iter_messages=lambda *args, **kwargs: AsyncItems([selected, captioned]))
+    transport=SimpleNamespace(peers={}, source_media={}, prepare_resend=lambda ref: 'unused',
+                              forward=AsyncMock(return_value=[Sent('sent',80)]))
+    monkeypatch.setattr(agent_entry,'resolve_source',AsyncMock(return_value=PeerChannel(24)))
+    monkeypatch.setattr(agent_entry,'relay_peer',AsyncMock(return_value=PeerChannel(22)))
+    monkeypatch.setattr(agent_entry,'TelethonSourceTransport',lambda *args: transport)
+    source = Source('s', 'channel', '来源', 24, 'user:7')
+    store = MemoryIntakeStore()
+    result, = await agent_entry.collect_job(store, tg, -1000000000022, {'source': asdict(source), 'ids': [7]})
+    assert result['status'] == 'sent'
+    receipt = store.receipt(forward_key(SourceRef(24, 7)))
+    assert store.asset(receipt.asset_id).media.caption == '相册作品标题\n相册简介'
+    transport.forward.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['sent', 'unknown', 'interrupted'])
 async def test_bot_copy_persists_attempt_and_never_repeats_on_restart(monkeypatch, outcome):
     from telethon.tl.types import InputDocument, InputMediaDocument

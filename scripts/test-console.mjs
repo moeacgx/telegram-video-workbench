@@ -105,6 +105,30 @@ test('three episode details render only their own video, site and download evide
     }
   }
 });
+test('publication queue shows the original download state for preparation tasks',async()=>{
+  let index=0,currentState='queued';
+  const hooks={
+    useState(initial){
+      const position=index++;
+      const value=position===1?[{slot:'single:asset',title:'测试视频',version:1,state:'active',stage:'第 1 集 · 获取并核验原片',
+        waitingFor:'asset',originalState:currentState}]:typeof initial==='function'?initial():initial;
+      return [value,()=>{}];
+    },
+    useRef(value){return {current:value}},
+    useEffect(){},
+    useSyncExternalStore(){return '#/publishing/queue?site=https%3A%2F%2Fsite.example.test'},
+  };
+  const {PublishQueue}=await component('src/publication.tsx',{react:hooks});
+  function text(node){
+    if(Array.isArray(node))return node.map(text).join('');
+    if(node?.props)return text(node.props.children);
+    return typeof node==='string'?node:'';
+  }
+  for(const [state,expected] of [['queued','正在等待下载'],['claimed','正在下载原片'],['ready','原片已下载']]){
+    currentState=state;index=0;
+    assert.ok(text(PublishQueue()).includes(expected));
+  }
+});
 test('missing entire category and tag dimensions remain removable without changing other metadata',async()=>{
   const {MetadataFields,updateDimension}=await component('src/push.tsx');
   const ids={categoryIds:['old-cat'],tagIds:['old-tag'],price:'12',auxiliary:{region:['old-region']}};

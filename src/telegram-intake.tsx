@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
 import type {FormEvent} from 'react';
 import {Check,Minus,MoreHorizontal} from 'lucide-react';
 import {time} from './model';
@@ -240,6 +241,7 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
   const [picked,setPicked]=useState<number[]>([]);
   const [opened,setOpened]=useState<string|null>(null);
   const [menu,setMenu]=useState<string|null>(null);
+  const [menuPosition,setMenuPosition]=useState({left:8,top:8});
   const menuRef=useRef<HTMLDivElement|null>(null);
   const menuOrigin=useRef<HTMLButtonElement|null>(null);
   const [scan,setScan]=useState<HistoryScan|null>(null);
@@ -302,6 +304,9 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
   function openMenu(key:string,origin:HTMLButtonElement){
     if(locked)return;
     menuOrigin.current=origin;
+    const rect=origin.getBoundingClientRect();
+    setMenuPosition({left:Math.max(8,Math.min(rect.right-260,window.innerWidth-268)),
+      top:Math.max(8,Math.min(rect.bottom+4,window.innerHeight-300))});
     if(!picked.length){const group=groups.find(value=>value.key===key);if(group)choose(group.members.map(item=>item.messageId))}
     setMenu(key);
   }
@@ -380,7 +385,7 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
               {members.length>1?<Button className="small" aria-expanded={opened===key} aria-controls={`album-${item.messageId}`} onClick={()=>{setMenu(null);setOpened(opened===key?null:key)}}>{opened===key?'收起':'看相册'}</Button>:<small>#{item.messageId}</small>}
             </div>
           </article>
-          {menu===key&&<div className="history-menu" ref={menuRef} role="menu" aria-label="采集选择操作" onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget))setMenu(null)}}
+          {menu===key&&createPortal(<div className="history-menu" style={menuPosition} ref={menuRef} role="menu" aria-label="采集选择操作" onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget))setMenu(null)}}
             onKeyDown={event=>{
               if(event.key==='Escape'){event.preventDefault();closeMenu()}
               if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
@@ -395,7 +400,7 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
             <Button role="menuitem" disabled={locked||items.length>intakeLimit} onClick={()=>{choose(items.map(value=>value.messageId));closeMenu()}}>全选已加载</Button>
             <Button role="menuitem" disabled={locked} onClick={()=>{setPicked([]);closeMenu()}}>清空勾选</Button>
             <Button role="menuitem" onClick={closeMenu}>取消</Button>
-          </div>}
+          </div>,document.body)}
           {opened===key&&<section className="history-members" id={`album-${item.messageId}`} aria-label={`${title}的相册成员`}>
             <div className="intake-actions"><strong>{title}</strong><Button className="small" disabled={locked} onClick={()=>toggleGroup(members)}>{count===members.length?'取消整组':'选中整组'}</Button></div>
             <p role="status">已选 {count}/{members.length} · {count>1?'按原顺序合为一组相册':count?'单条发送':'未选择'}</p>
