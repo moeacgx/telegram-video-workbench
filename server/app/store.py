@@ -88,8 +88,16 @@ def has_unfinished_media_use(conn, asset_id: uuid.UUID) -> bool:
         )) AS pending''', (asset_id, str(asset_id), str(asset_id), str(asset_id))).fetchone()['pending']
 
 
+# 版本提交后由发布队列负责重试和查看。原始资料仍供后台截帧、恢复和编辑下一版使用。
+PENDING_DRAFTS = '''
+    FROM drafts d
+    WHERE NOT EXISTS (SELECT 1 FROM publish_preparations p WHERE p.work_id=d.id AND p.version=d.version)
+      AND NOT EXISTS (SELECT 1 FROM publish_jobs j WHERE j.work_id=d.id AND j.version=d.version)
+'''
+
+
 def list_drafts(conn: psycopg.Connection) -> list[dict]:
-    return conn.execute('SELECT slot, version, id, updated_at FROM drafts ORDER BY slot').fetchall()
+    return conn.execute('SELECT d.slot, d.version, d.id, d.updated_at ' + PENDING_DRAFTS + ' ORDER BY d.updated_at DESC').fetchall()
 
 
 def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draft] | None:

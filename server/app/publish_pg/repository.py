@@ -274,9 +274,10 @@ class PostgresPublishStore:
                 match = resolve_and_bind(self.conn, settings.bunny_library, person_id, name, rows)
                 if not match.collection_id:
                     route_collection(person_id, {})
-            mappings = self.bunny_collections(settings.bunny_library)
-            route_collection(draft.bunnyPersonId, mappings)
-            settings = settings.model_copy(update={'bunny_collections': mappings})
+            if not draft.direct_collection(settings.bunny_library):
+                mappings = self.bunny_collections(settings.bunny_library)
+                route_collection(draft.bunnyPersonId, mappings)
+                settings = settings.model_copy(update={'bunny_collections': mappings})
             return self.job_service(write_allowed=write_allowed).confirm(key.site, key.version, draft, originals, settings,
                                                                          metadata=metadata, origins=store.frame_origins(self.conn, draft))
 

@@ -130,7 +130,20 @@ def _target(store, registry, relay, asset_id, verified, *, preview):
         raise CacheConflict('已确认的回执属于其他中转频道，请核对频道设置。')
     if not preview or asset.origin != 'source':
         record('receipt')
-        raise CacheConflict('素材还没有当前中转频道的已确认回执。')
+        states = {receipt.status for receipt in receipts}
+        if 'content_protected' in states:
+            raise CacheConflict('来源视频受内容保护，无法投递到中转频道。请选择可用素材。')
+        if 'unknown' in states:
+            raise CacheConflict('Telegram 中转结果待确认，请先核对中转频道，避免重复投递。')
+        if 'pending' in states:
+            raise CacheConflict('视频正在投递到中转频道，请在采集任务中查看进度，送达后再试。')
+        if 'permission_denied' in states:
+            raise CacheConflict('Telegram 拒绝了这次投递，请检查来源账号和中转频道的发送权限。')
+        if 'absent' in states:
+            raise CacheConflict('视频未送达中转频道，请在采集任务中重试未送达项。')
+        if 'unsupported_form' in states:
+            raise CacheConflict('当前视频的投递方式不受支持，请在采集任务中查看原因。')
+        raise CacheConflict('中转频道缺少这条视频的送达记录，请先核对中转频道。')
     try:
         return _source_preview(store, registry, asset, receipts)
     except CacheConflict:

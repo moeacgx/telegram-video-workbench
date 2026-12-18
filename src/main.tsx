@@ -31,7 +31,7 @@ import {ImageSettings,PublishPreview,SharedImageSettings,WorkRoutes,loadSettings
 import type {Overrides} from './routes';
 import {readImageDefaults} from './publication-api';
 import type {SharedImageDefaults} from './publication-api';
-import {PublishOptions,PushSettings,useSiteDirectory} from './push';
+import {PublishOptions,PushSettings,selectedSiteOptions,useBunnyDirectory,useSiteDirectory} from './push';
 import {PointInput,PointSource,useTimepoints,type PointInputs} from './timepoints';
 import {AssetTitleEditor,AssetTitleStatus} from './asset-title';
 import {AssetFieldsEditor} from './asset-fields-editor';
@@ -209,10 +209,18 @@ function App(){
       setAuthenticated(session.authenticated);
       if(!session.authenticated){clearTelegramThumbnails();location.replace('/');return}
       refreshIntake();
-      void listServerDrafts().then(list=>{if(live)setServerVersions(list)}).catch(fail);
     }).catch(fail);
     return ()=>{live=false;clearTimeout(timer)};
   },[formal,sessionAttempt]);
+
+  useEffect(()=>{
+    if(!signedIn||target)return;
+    let live=true;
+    listServerDrafts().then(list=>{
+      if(live)setServerVersions(list);
+    }).catch(error=>{if(live)setIssue(error.message)});
+    return ()=>{live=false};
+  },[signedIn,page,target]);
 
   useEffect(()=>{
     if(!formal||!authenticated)return;
@@ -303,12 +311,15 @@ function App(){
 
   useEffect(()=>{if(!target||!draft)return;const key=targetKey(target);setDrafts(m=>m[key]===draft?m:{...m,[key]:draft})},[draft,target]);
 
-  const savedIds=useMemo(()=>server
-    ?new Set([...serverVersions.keys()].filter(k=>k.startsWith('single:')).map(k=>k.slice(7)))
-    :new Set(itemIds.filter(id=>!!restore(id))),[savedTick,server,serverVersions]);
-  const savedCollection=useMemo(()=>server?serverVersions.has('collection'):!!restore(),[savedTick,server,serverVersions]);
-  const hasCollection=savedCollection||!!drafts.collection;
-  const draftCount=server?serverVersions.size:savedIds.size+(savedCollection?1:0);
+  const pendingDrafts=new Map(serverVersions);
+  for(const [key,work] of Object.entries(drafts)){
+    if(dirtyKeys.current.has(key)||work.episodes.some(episode=>raw[episode.id]))pendingDrafts.set(key,0);
+  }
+  const localSaved=useMemo(()=>server?null:{ids:new Set(itemIds.filter(id=>!!restore(id))),collection:!!restore()},[server,savedTick]);
+  const savedIds=localSaved?.ids??new Set([...pendingDrafts.keys()].filter(k=>k.startsWith('single:')).map(k=>k.slice(7)));
+  const savedCollection=localSaved?.collection;
+  const hasCollection=server?pendingDrafts.has('collection'):savedCollection||!!drafts.collection;
+  const draftCount=server?pendingDrafts.size:savedIds.size+(savedCollection?1:0);
 
   const menu=(kind:'channel'|'group')=>server?serverSources.filter(s=>s.kind===kind):(kind==='channel'?channels:groups);
   const channelOptions=menu('channel');
@@ -355,7 +366,8 @@ function App(){
     const single=next.kind==='single'?next.id:null;
     const slot=key;
     if(mode?.kind==='server'&&!mode.ok){setIssue(`服务器未就绪（${mode.reason}）：无法读取或保存草稿。`);return}
-    const inMemory=fresh?null:drafts[key]??null;
+    const unsaved=dirtyKeys.current.has(key)||drafts[key]?.episodes.some(episode=>raw[episode.id]);
+    const inMemory=fresh||server&&!unsaved?null:drafts[key]??null;
     let stored:Draft|null=null;
     let base:number|null=serverVersions.get(slot)??null;
     if(!fresh&&server){
@@ -365,7 +377,6 @@ function App(){
           const found=await loadServerDraft(slot);
           if(request!==editorRequest.current)return;
           stored=found?.draft??null;base=found?.version??null;
-          setServerVersions(m=>{const n=new Map(m);if(found)n.set(slot,found.version);else n.delete(slot);return n});
         }catch(e){if(request===editorRequest.current)setIssue((e as Error).message);return}
       }
     }else if(!fresh){stored=restore(single)}
@@ -480,7 +491,7 @@ function App(){
       overview:<OverviewPage sources={sourcesLoading||sourceError?undefined:serverSources.length}/>,
       'telegram/accounts':<TelegramAccountsPage onAccountsChanged={()=>{clearTelegramThumbnails();setSourceAttempt(n=>n+1)}}/>,sources:<SourcesPage {...intakeProps}/>,tasks:<TasksPage {...intakeProps}/>,
       intake:<IntakePage onAssetsChanged={refreshAssets}/>,library:<LibraryPage>{grid}</LibraryPage>,
-      drafts:<><Feedback issue={issue} notice={notice}/><DraftsPage versions={new Map([...Object.keys(drafts).map(k=>[k,0] as const),...serverVersions])} open={slot=>{const next=targetForSlot(slot);if(next)void openTarget(next)}}/></>,
+      drafts:<><Feedback issue={issue} notice={notice}/><DraftsPage versions={pendingDrafts} open={slot=>{const next=targetForSlot(slot);if(next)void openTarget(next)}}/></>,
       'publishing/queue':<PublishQueuePage/>,'publishing/history':<PublishHistoryPage/>,
       'settings/site':<ConnectionsPage key="site" service="site"/>,
       'settings/stream':<ConnectionsPage key="bunny" service="bunny"/>,
@@ -502,6 +513,13 @@ function App(){
 
     <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog" label={target?.kind==='single'?'编辑单片':'编辑合集'} description="填写分集时间点和作品资料，保存草稿或提交处理。">
       {draft&&target&&<Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
+        onQueued={version=>setServerVersions(current=>{
+          const key=targetKey(target);
+          if(current.get(key)!==version)return current;
+          const updated=new Map(current);
+          updated.delete(key);
+          return updated;
+        })}
         publicMode={publicMode} choosePublicMode={next=>{publishChoices.current.set(draft.id,next);setPublicMode(next)}}
         retrySharedSettings={()=>{setSharedSettingsError('');setSharedSettingsAttempt(n=>n+1)}}
         raw={raw} setRaw={setRaw} receive={saved=>{if(!dirty&&!busy)setDraft(old=>old?.id===saved.id?saved:old)}}
@@ -625,6 +643,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
 
 type EditorProps={
   server:boolean;formal:boolean;savedVersion:number|null;
+  onQueued:(version:number)=>void;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
   updateAssetTitle:(id:string,title:AssetTitleSnapshot,sourceText:string|null)=>void;
   draft:Draft;target:Target;cardOf:(id:string)=>Card;ep:Draft['episodes'][number]|undefined;number:(id:string)=>number;
@@ -636,12 +655,13 @@ type EditorProps={
   setNotice:(s:string)=>void;setIssue:(s:string)=>void;
   save:(draft:Draft)=>Promise<number|undefined>;
 };
-function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
+function Editor({draft:D,target,server,formal,savedVersion,onQueued,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
   const single=target.kind==='single';
   const current=ep?cardOf(ep.asset):undefined;
   const routes=server?null:summarizeDestination(D,settings);
   const imageSettings=server?sharedSettings:settings;
   const siteDirectory=useSiteDirectory(server);
+  const bunny=useBunnyDirectory(server,D,siteDirectory);
   const [readingImages,setReadingImages]=useState(false);
   const [dropZone,setDropZone]=useState('');
   const imageOperation=useRef(false),alive=useRef(true),latest=useRef(D);
@@ -651,7 +671,8 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
   const shotsInput=useRef<HTMLInputElement>(null),posterInput=useRef<HTMLInputElement>(null);
   const pickerEpisode=useRef('');
   const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,save,savedVersion,dirty,publicMode,choosePublicMode,
-    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive});
+    review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields:selectedSiteOptions(D.metadata,siteDirectory)},
+    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive,onQueued});
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
     if(busy)return;
@@ -821,13 +842,13 @@ function Editor({draft:D,target,server,formal,savedVersion,publicMode,choosePubl
           {server&&sharedSettingsError&&<div className="route-actions"><small role="alert">{sharedSettingsError}</small>
             <Button className="small" onClick={retrySharedSettings}>重试读取</Button></div>}
           <div className="route-actions">
-            <PushSettings siteDirectory={siteDirectory} draft={D} edit={edit} server={server} single={target.kind==='single'?target.id:null} dirty={dirty} busy={busy}/>
+            <PushSettings siteDirectory={siteDirectory} draft={D} edit={edit} bunny={bunny} busy={busy}/>
             {imageSettings&&<WorkRoutes draft={D} server={server} settings={imageSettings} onChange={(r:Overrides)=>edit({routes:r})}/>}
             {!server&&<PublishPreview draft={D} settings={settings}/>}
           </div>
         </div>
         </section>
-        <PublishOptions key={D.id} draft={D} edit={edit} busy={busy} siteDirectory={siteDirectory}/>
+        <PublishOptions key={D.id} draft={D} edit={edit} busy={busy} siteDirectory={siteDirectory} bunny={bunny}/>
       </aside>
     </div>
     <footer className="editor-actions">

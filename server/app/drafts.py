@@ -54,9 +54,15 @@ class Route(_Strict):
         return self
 
 
+class BunnyRoute(_Strict):
+    library: str = Field(pattern=r'^(?:[1-9][0-9]{0,18}|mock-library)$')
+    id: uuid.UUID
+
+
 class Routes(_Strict):
     cover: Route | None = None
     shots: Route | None = None
+    bunny: BunnyRoute | None = None
 
 
 class Episode(_Strict):
@@ -135,8 +141,22 @@ class Draft(_Strict):
     fixedGalleryOrder: bool | None = None
     cover: Cover | None = None
 
+    @property
+    def bunny_route(self) -> BunnyRoute | None:
+        return self.routes.bunny if self.routes else None
+
+    def direct_collection(self, library: str) -> str | None:
+        route = self.bunny_route
+        if not route:
+            return None
+        if route.library != library:
+            raise ValueError('Bunny 视频库已更换，请在「发布选项」重新选择合集。')
+        return str(route.id)
+
     @model_validator(mode='after')
     def _consistent(self) -> 'Draft':
+        if self.bunny_route and self.bunnyPersonId:
+            raise ValueError('请选择一个 Bunny 去向，直接指定合集或使用人物绑定。')
         if not self.title.strip():
             raise ValueError('标题不能为空')
         if self.date:

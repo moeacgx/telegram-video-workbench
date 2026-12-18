@@ -57,9 +57,15 @@ def push_router(settings, db, authorize):
             raise HTTPException(502, 'Bunny 目录读取失败，请重试。') from None
 
     @router.get('/bunny/collections')
-    def list_collections(response: Response):
+    def list_collections(response: Response, editor: bool = False):
         response.headers['Cache-Control'] = 'private, no-store'
-        return {'collections': collections()}
+        rows = collections()
+        if not editor:
+            return {'collections': rows}
+        library = settings.bunny_library
+        with db() as conn:
+            mappings = read_mappings(conn, library)
+        return {'collections': rows, 'library': library, 'mappings': mappings}
 
     def person_name(person_id):
         if not (name := catalog().person_name(person_id)):
@@ -84,12 +90,14 @@ def push_router(settings, db, authorize):
                     yield conn, list_mock_collections(conn, library)
 
     @router.post('/bunny/collections/match/{person_id}')
-    def pull_and_match(person_id: SiteId):
+    def pull_and_match(person_id: SiteId, editor: bool = False):
         library=settings.bunny_library
         name = person_name(person_id)
         with directory_session() as (conn, rows), conn.transaction():
             match = resolve(conn, rows, person_id, name)
             result = {'collections': rows, 'state': match.state, 'collectionId': match.collection_id}
+            if editor:
+                result.update(library=library, mappings=read_mappings(conn, library))
             if match.state == 'reconcile':
                 own = next((row for row in read_creations(conn, library, person_id, name)
                             if row['person_id'] == person_id and row['collection_id'] is None), None)
@@ -166,15 +174,21 @@ def push_router(settings, db, authorize):
         if saved is None or saved[0] != body.version:
             raise HTTPException(409, '草稿版本已变化，请保存后重试。')
         draft = saved[2]
-        if not draft.bunnyPersonId:
-            raise HTTPException(422, '请选择本作品的 Bunny 路由网红。')
-        name = person_name(draft.bunnyPersonId)
+        try:
+            collection = draft.direct_collection(library)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if not collection and not draft.bunnyPersonId:
+            raise HTTPException(422, '请在「发布选项」选择 Bunny 合集。')
+        name = person_name(draft.bunnyPersonId) if draft.bunnyPersonId else None
         with directory_session() as (conn, rows), conn.transaction():
             current = conn.execute('SELECT id, version FROM drafts WHERE slot = %s FOR SHARE', (slot,)).fetchone()
             if current is None or current['id'] != draft.id or current['version'] != body.version:
                 raise HTTPException(409, '草稿版本已变化，请保存后重试。')
-            match = resolve(conn, rows, draft.bunnyPersonId, name)
-            collection = match.collection_id
+            if collection and not any(row['id'] == collection for row in rows):
+                raise HTTPException(422, '所选 Bunny 合集已失效，请重新选择。')
+            if draft.bunnyPersonId:
+                collection = resolve(conn, rows, draft.bunnyPersonId, name).collection_id
             if collection is None:
                 raise HTTPException(422, '没有可用的 Bunny 目录绑定；请拉取目录或手动指定。')
         uploaded = [bunny.upload_episode(library, collection, str(e.id), e.asset) for e in draft.episodes]

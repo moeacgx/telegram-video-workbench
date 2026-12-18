@@ -8,6 +8,7 @@ import {Button,Modal} from './ui';
 import {useSyncExternalStore} from 'react';
 import {publicationSelection,resolveRoute,subscribeRoute,writeRoute} from './app-routes';
 import {listPreparations,type PendingPreparation} from './publication-api';
+import {PreparationError} from './submission-preview';
 
 const stepNames:Record<StepKind,string>={source:'核验素材',r2_original:'R2 原片',bunny_upload:'Bunny 上传',bunny_ready:'Bunny 播放',
   image:'图片核验',site_preflight:'站点来源核对',site_draft:'站点草稿与图片',download:'下载登记',
@@ -429,7 +430,7 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
     if(!frozenSite){setItems([]);setNext(null);return}
     void load(null);
     return ()=>request.current?.abort();
-  },[frozenSite,stateFilter]);
+  },[frozenSite,stateFilter,history]);
 
   async function load(after:string|null){
     request.current?.abort();
@@ -451,9 +452,11 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
   }
 
   return <div className="push-form">
-    <label>本地记录的冻结站点<select value={frozenSite} onChange={e=>writeRoute(history?'publishing/history':'publishing/queue',new URLSearchParams({site:e.target.value,...(stateFilter?{state:stateFilter}:{})}))}>
-      <option value="">{sites.length?'请选择站点':'暂无本地站点记录'}</option>{sites.map(site=><option key={site}>{site}</option>)}{frozenSite&&!sites.includes(frozenSite)&&<option>{frozenSite}</option>}</select></label>
-    <small>只读取本地冻结记录。关闭发布或缺少当前站点配置时仍可浏览；此视图不提供写操作。</small>
+    <div className="push-line"><strong>目标站点</strong>
+      {sites.length<=1&&(!frozenSite||sites.includes(frozenSite))?<span>{frozenSite||sites[0]||'暂无记录'}</span>:
+        [...new Set([...sites,frozenSite].filter(Boolean))].map(site=><Button key={site} className="small" aria-pressed={site===frozenSite}
+          onClick={()=>writeRoute(history?'publishing/history':'publishing/queue',new URLSearchParams({site,...(stateFilter?{state:stateFilter}:{})}))}>{site}</Button>)}
+    </div>
     {stateFilter&&<p>当前筛选：{stateFilter==='pending'?'待办':stateFilter==='failed'?'失败':'待核对'} <Button onClick={()=>writeRoute(history?'publishing/history':'publishing/queue',new URLSearchParams(frozenSite?{site:frozenSite}:{}))}>清除筛选</Button></p>}
     {current&&frozenSite?<>
       <div><Button onClick={()=>{setCurrent(null);void load(null)}}>返回任务列表</Button></div>
@@ -466,15 +469,18 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         <p>请重读并核对数据库和管理员会话。未读到不代表历史为空，当前发布配置不影响此处的历史读取。</p></div>}
       {!loading&&!error&&!items.length&&!preparing.length&&<p>还没有已确认的发布任务。</p>}
       {!!preparing.length&&<ul className="route-list">{preparing.map(task=><li key={task.slot}>
-        <strong>{task.title}</strong><span>第 {task.version} 版 · {task.makePublic?'公开发布':'站点草稿'} · {task.stage}</span>
-        {task.error&&<p role="alert">{task.error}</p>}
-        <Button onClick={()=>writeRoute('drafts',new URLSearchParams({slot:task.slot}))}>{task.error?'打开编辑台重试':'查看处理进度'}</Button>
+        <strong>{task.title}</strong>
+        <span>第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
+        <p>{task.state==='failed'?'素材准备失败，本版尚未提交到站点。':'正在准备素材，完成后将进入上传流程。'}</p>
+        {task.error&&<PreparationError message={task.error}/>}
+        <Button onClick={()=>writeRoute('drafts',new URLSearchParams({slot:task.slot}))}>{task.state==='failed'?'打开编辑台重试':'查看处理进度'}</Button>
       </li>)}</ul>}
       <ul className="route-list">{items.map(item=><li key={item.workId}>
         <strong>{item.title}</strong><span>第 {item.version} 版 · {getJobStatus(item)}</span>
           {history&&<VersionHistory workId={item.workId} latest={item.version} frozenSite={frozenSite} onSelect={version=>setCurrent({workId:item.workId,version})}/>}
           <div><Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
-          aria-label={`查看 ${item.title} 第 ${item.version} 版任务`}>查看任务</Button></div>
+          aria-label={`查看 ${item.title} 第 ${item.version} 版任务`}>查看任务</Button>
+          {item.slot&&<Button className="small" onClick={()=>writeRoute('drafts',new URLSearchParams({slot:item.slot!}))}>打开编辑台</Button>}</div>
       </li>)}</ul>
       {next&&<div><Button disabled={loading} onClick={()=>void load(next)}>载入更多任务</Button></div>}
     </>}

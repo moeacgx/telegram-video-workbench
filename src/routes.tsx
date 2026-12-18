@@ -11,7 +11,8 @@ type Directory='work'|'custom';
 export type ImageRoute={mode:Mode;path:string;directory?:Directory;quality?:number;targetId?:string};
 type Kind='cover'|'shots';
 export type ImageRoutes=Record<Kind,ImageRoute>;
-export type Overrides=Partial<ImageRoutes>;
+export type BunnyRoute={library:string;id:string};
+export type Overrides=Partial<ImageRoutes>&{bunny?:BunnyRoute};
 type Settings=ImageRoutes&{bucket:string;domain:string};
 const kinds=['cover','shots'] as const;
 const names={cover:'封面',shots:'截图'};
@@ -120,7 +121,7 @@ export function resolveDestination(draft:Draft,settings:Settings,row:ImageRow):D
     }
     const bucket=bucketName(settings.bucket);
     const domain=host(settings.domain);
-    const root=['c-collection','w-'+draft.id];
+    const root=[`c-${draft.routes?.bunny?.id??'collection'}`,'w-'+draft.id];
     const folders=directory(route)==='work'
       ? root
       : segments(route.path,draft.id,row.episode);

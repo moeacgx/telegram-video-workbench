@@ -301,11 +301,14 @@ def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, r
 
 
 def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Settings,
-                   origins: Mapping[UUID, FrameOrigin] | None = None):
+                   origins: Mapping[UUID, FrameOrigin] | None = None, *, awaiting_originals: bool = False):
     """预检与冻结共用目标解析，逐图保留路由错误。"""
     root = _path(settings.work_root_template, draft.id)
-    if settings.download_bucket is None and draft.bunnyPersonId:
-        collection = settings.bunny_collections.get(draft.bunnyPersonId)
+    if settings.download_bucket is None:
+        route = draft.bunny_route
+        collection = settings.bunny_collections.get(draft.bunnyPersonId) if draft.bunnyPersonId else None
+        if route and route.library == settings.bunny_library:
+            collection = str(route.id)
         if collection:
             root = f'c-{collection}/w-{draft.id}'
     cover_route = draft.routes.cover if draft.routes and draft.routes.cover else settings.cover
@@ -319,14 +322,21 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
     known = dict(originals)
     for role, image_id, attachment, route, frame, position, name in entries:
         try:
+            if frame and not attachment and frame.source == 'frame' and frame.originId is None:
+                validate_image_route_template(route)
+                yield None, {'id': 'cover' if role == 'cover' else str(image_id), 'imageId': str(image_id),
+                             'position': position, 'mode': route.mode, 'pendingFrame': True,
+                             'blocker': '时间点已保存，等待后台截帧。'}
+                continue
             origin = (origins or {}).get(frame.originId) if frame and frame.originId else None
             original = known.get(frame.asset) if frame else None
             if frame and frame.originId is not None:
                 if origin is None or origin.id != frame.originId or not origin.matches(frame):
                     raise ValueError('找不到与图片一致的服务端截帧记录。')
-                if original is None:
+                if original is None and not awaiting_originals:
                     raise ValueError('截图来源素材缺少已登记的版本。')
-                known[frame.asset] = original.pinned_by(origin)
+                if original is not None:
+                    known[frame.asset] = original.pinned_by(origin)
             yield _image(role=role, image_id=image_id, attachment=attachment, route=route, work_id=draft.id,
                          root=root, settings=settings, frame=frame, position=position, name=name,
                          original=original, origin=origin), None
@@ -345,7 +355,9 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
            metadata: Mapping | None, *, origins: Mapping[UUID, FrameOrigin] | None = None) -> FrozenSnapshot:
     # Draft editing models are mutable; revalidate at the confirmation boundary.
     draft = Draft.model_validate(draft.doc())
-    collection = route_collection(draft.bunnyPersonId, settings.bunny_collections) if draft.bunnyPersonId is not None else None
+    collection = draft.direct_collection(settings.bunny_library)
+    if draft.bunnyPersonId:
+        collection = route_collection(draft.bunnyPersonId, settings.bunny_collections)
     site_metadata = draft.metadata if draft.metadata is not None else DraftSiteMetadata.model_validate(metadata or {})
     if problem := price_blocker(draft.permission, site_metadata.price):
         raise ValueError(problem)
