@@ -89,11 +89,22 @@ def has_unfinished_media_use(conn, asset_id: uuid.UUID) -> bool:
 
 
 # 版本提交后由发布队列负责重试和查看。原始资料仍供后台截帧、恢复和编辑下一版使用。
-PENDING_DRAFTS = '''
-    FROM drafts d
-    WHERE NOT EXISTS (SELECT 1 FROM publish_preparations p WHERE p.work_id=d.id AND p.version=d.version)
+PENDING_DRAFT_CONDITION = '''
+    NOT EXISTS (SELECT 1 FROM publish_preparations p WHERE p.work_id=d.id AND p.version=d.version)
       AND NOT EXISTS (SELECT 1 FROM publish_jobs j WHERE j.work_id=d.id AND j.version=d.version)
 '''
+
+PENDING_DRAFTS = ' FROM drafts d WHERE ' + PENDING_DRAFT_CONDITION
+
+# A failed preparation stays in history, but cannot be retried after a source is removed.
+DRAFT_HAS_REMOVED_ASSET = """EXISTS (
+    SELECT 1 FROM episodes e JOIN intake_assets a
+      ON lower(replace(e.asset_id, '-', '')) = replace(a.id::text, '-', '')
+    WHERE e.draft_id = d.id AND a.trashed_at IS NOT NULL
+)"""
+CURRENT_PREPARATIONS = """
+    FROM publish_preparations p JOIN drafts d ON (p.work_id,p.version)=(d.id,d.version)
+    WHERE (p.state='active' OR (p.state='failed' AND NOT """ + DRAFT_HAS_REMOVED_ASSET + ')) '
 
 
 def list_drafts(conn: psycopg.Connection) -> list[dict]:

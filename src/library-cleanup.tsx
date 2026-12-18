@@ -8,7 +8,7 @@ import './library-cleanup.css';
 
 type Action='remove'|'cache';
 type Item={id:string;title:string;localDraft:boolean};
-type Result={id:string;status:'ready'|'success'|'skipped'|'failed';reason?:string;bytes?:number;proof?:string};
+type Result={id:string;status:'ready'|'success'|'skipped'|'failed';reason?:string;warning?:string;bytes?:number;proof?:string};
 type Popup={x:number;y:number;id:string;trigger:HTMLElement};
 const limit=100;
 const verbs={remove:'移除',cache:'清理缓存'};
@@ -87,6 +87,7 @@ function CleanupDialog({targets,close,refresh}:{targets:Item[];close:()=>void;re
       {error&&<p role="alert">{error} {!done&&<Button className="small" onClick={()=>{setError('');retry(n=>n+1)}}>重新预检</Button>}</p>}
       {!!rows.length&&<><b>{done?`成功 ${success.length}`:`可处理 ${ready.length}`} 项，跳过 {rows.filter(r=>r.status==='skipped').length} 项，失败 {rows.filter(r=>r.status==='failed').length} 项</b>
         {bytes>0&&<p>{done?'已清理':'预计释放'} {(bytes/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})} MB</p>}
+        {!done&&ready.some(row=>row.warning)&&<p className="recollect-warning">{ready.find(row=>row.warning)?.warning}</p>}
         <ul tabIndex={0} aria-label="逐项结果">{rows.map((row,i)=><li key={row.id}><span>{targets[i].title} <small>{row.id.slice(0,8)}</small></span><span>{states[row.status]}{row.reason&&`：${row.reason}`}</span></li>)}</ul></>}
     </div>
     <footer className="actions"><Button disabled={busy} onClick={close}>{done?'完成':'取消'}</Button>

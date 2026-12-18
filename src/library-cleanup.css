@@ -8,7 +8,7 @@
 .dialog.library-cleanup-dialog{width:min(500px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;overflow-wrap:anywhere}
 .library-cleanup-dialog fieldset{display:grid;gap:6px;border:0;padding:0;margin:0}
 .library-cleanup-dialog label{display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:7px}
-.library-cleanup-dialog input{margin-top:4px;accent-color:var(--primary)}
+.library-cleanup-dialog input[type=radio]{flex:0 0 16px;width:16px;height:16px;margin:3px 0 0;padding:0;accent-color:var(--primary)}
 .library-cleanup-dialog small{color:var(--ink-3);font-size:12px}
 .library-cleanup-dialog label small{display:block;margin-top:2px}
 .cleanup-impact{font-size:13px;background:var(--surface-2);padding:12px;border-radius:8px;margin-block:12px}

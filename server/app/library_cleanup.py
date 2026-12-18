@@ -78,12 +78,22 @@ def _check_use(conn, asset_id, row, *, removing):
     if conn.execute("SELECT 1 FROM telegram_original_jobs WHERE asset_id=%s AND state IN ('queued','claimed')",
                     (asset_id,)).fetchone():
         raise Skip('原片正在下载或等待下载')
+    # Preparation retries and draft saves lock the same draft row. Check live
+    # media use after taking these locks, including during the final confirmation.
+    references = conn.execute(f"""
+        SELECT d.id, d.version, d.title, ({store.PENDING_DRAFT_CONDITION}) AS pending,
+               EXISTS (SELECT 1 FROM publish_preparations p WHERE p.work_id=d.id
+                       AND p.version=d.version AND p.state='failed') AS failed
+        FROM drafts d WHERE EXISTS (
+            SELECT 1 FROM episodes e WHERE e.draft_id=d.id
+            AND (e.asset_id=%s OR lower(replace(e.asset_id,'-',''))=%s)
+        ) ORDER BY d.id FOR UPDATE OF d NOWAIT""", (str(asset_id), asset_id.hex)).fetchall()
     if store.has_unfinished_media_use(conn, asset_id):
         raise Skip('发布任务尚未完成')
-    # Older episodes can have non-UUID references. Never cast arbitrary text to uuid.
-    if conn.execute("SELECT 1 FROM episodes WHERE asset_id=%s OR lower(replace(asset_id,'-',''))=%s LIMIT 1",
-                    (str(asset_id), asset_id.hex)).fetchone():
-        raise Skip('被单片或合集草稿引用')
+    for draft in references:
+        if draft['pending']:
+            raise Skip(f"草稿「{draft['title']}」正在使用此素材，请在素材库点「继续编辑」查看。")
+    return [(d['id'], d['version']) for d in references if d['failed']]
 
 
 def _lock(conn, asset_id, *, removing):
@@ -102,7 +112,7 @@ def _lock(conn, asset_id, *, removing):
         raise Skip('素材不存在')
     if row['trashed_at'] is not None:
         raise Skip('素材已移除')
-    _check_use(conn, asset_id, row, removing=removing)
+    row['failed_preparations'] = _check_use(conn, asset_id, row, removing=removing)
     if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked',
                         (f'wvb-telegram-original:{asset_id}',)).fetchone()['locked']:
         raise Skip('原片正在下载')
@@ -226,11 +236,15 @@ def _one(conn, auth, cache, target, action, apply):
         size = candidate[3][2] if candidate else 0
         now = int(time.time())
         expiry = int(target.proof.split(':')[0]) if apply else now + 600
-        digest = repr(('library-cleanup-v1', expiry, action, asset_id, row['cleanup_revision'],
+        affected = row['failed_preparations'] if action == 'remove' else []
+        digest = repr(('library-cleanup-v2', expiry, action, asset_id, row['cleanup_revision'], affected,
                        candidate[2:] if candidate else None)).encode()
         proof = f'{expiry}:{auth.sign_field_preview(digest)}'
         if not apply:
-            return {'status': 'ready', 'bytes': size, 'proof': proof}
+            result = {'status': 'ready', 'bytes': size, 'proof': proof}
+            if affected:
+                result['warning'] = '移除后，关联的失败任务会退出发布队列，无法直接重试。'
+            return result
         if expiry < now or not hmac.compare_digest(proof, target.proof):
             raise Skip('预检已过期或素材已变化，请重新检查')
         if candidate:
