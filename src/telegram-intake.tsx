@@ -293,7 +293,7 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
   function choose(ids:number[],remove=false){
     if(locked)return;
     const next=remove?picked.filter(id=>!ids.includes(id)):[...new Set([...picked,...ids])];
-    if(next.length>intakeLimit){setSubmitError(`最多选择 ${intakeLimit} 个视频，请先取消部分勾选。`);return}
+    if(next.length>intakeLimit){setSubmitError(`最多选择 ${intakeLimit} 个媒体，请先取消部分勾选。`);return}
     setSubmitError('');setPicked(next);
   }
   function toggleGroup(members:HistoryItem[]){
@@ -343,25 +343,25 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
     }finally{check.current=null;setChecking(false)}
   }
 
-  return <section aria-label="可采集视频" className="route-form intake-history-results" aria-busy={loading||sending}>
+  return <section aria-label="可采集媒体" className="route-form intake-history-results" aria-busy={loading||sending}>
     <small>当前读取{topic?`话题 ${topic}`:'来源全部话题'} · 消息 {range.first??'最早'} 至 {range.last??'最新'}{range.start||range.end?' · 同时按已应用日期过滤':''}。消息 ID 是群内消息编号，不是话题编号。</small>
-    <small>只列出 Telegram 标识为视频的媒体；文字、图片和普通文件不计为可采集视频。</small>
+    <small>列出 Telegram 视频和图片；文字和普通文件不计入可采集媒体。</small>
     {loading&&<p className="topic-state" role="status"><i className="spinner"/>正在读取历史…</p>}
     {error&&<div className="topic-state error" role="alert">{error}<Button className="small" disabled={disabled||sending} onClick={()=>void load(loaded?next:null)}>重试</Button></div>}
     {loaded&&!loading&&!error&&<p className="muted" role="status">
-      {scan?`本页检查 ${scan.messages} 条消息${scan.first!==null?`（${scan.first} 至 ${scan.last}）`:''}，累计检查 ${scanned} 条，已载入 ${items.length} 条视频。 `:`已载入 ${items.length} 条视频。 `}
+      {scan?`本页检查 ${scan.messages} 条消息${scan.first!==null?`（${scan.first} 至 ${scan.last}）`:''}，累计检查 ${scanned} 条，已载入 ${items.length} 条媒体。 `:`已载入 ${items.length} 条媒体。 `}
       {next!==null?(items.length?'当前范围尚未读完。':'目前检查的这一段未找到符合话题和日期条件的视频，范围尚未读完。'):
-        items.length?'已读完当前范围。':'已读完当前范围，未找到符合条件的视频；可核对消息编号、话题和日期范围。'}
+        items.length?'已读完当前范围。':'已读完当前范围，未找到符合条件的媒体；可核对消息编号、话题和日期范围。'}
     </p>}
     {items.length>0&&<>
       <div className="intake-actions history-selection-bar">
-        <small role="status" aria-live="polite">已选 {pickedGroups} 条消息 · {picked.length} / {intakeLimit} 个视频</small>
+        <small role="status" aria-live="polite">已选 {pickedGroups} 条消息 · {picked.length} / {intakeLimit} 个媒体</small>
         <Button className="small" disabled={locked||items.length>intakeLimit||picked.length===items.length} onClick={()=>choose(items.map(item=>item.messageId))}>全选已加载</Button>
         <Button className="small" disabled={locked||!picked.length} onClick={()=>{setPicked([]);setMenu(null)}}>清空勾选</Button>
         <Button variant="primary" disabled={!workerReady||!picked.length||locked} onClick={()=>void collect()}>{sending?'正在提交…':checking?'正在预检…':actionLabel}</Button>
         <Button className="small" disabled={locked||(!picked.length&&!menu&&!opened)} onClick={()=>{setPicked([]);setMenu(null);setOpened(null)}}>取消</Button>
       </div>
-      {items.length>intakeLimit&&<small>已加载超过 100 个视频，请分批选择采集。</small>}
+      {items.length>intakeLimit&&<small>已加载超过 100 个媒体，请分批选择采集。</small>}
       <div className="history-pane" onScroll={()=>setMenu(null)}><ul className="grid intake-grid history-albums">{groups.map(group=>{
         const {members,title,key}=group,item=members[0];
         const count=members.filter(value=>picked.includes(value.messageId)).length;
@@ -371,12 +371,12 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
             event.preventDefault();const button=event.currentTarget.querySelector<HTMLButtonElement>('.history-pick');if(button)openMenu(key,button);
           }}>
             <div className="history-card-frame"><button className="history-pick" disabled={locked} aria-pressed={mixed?'mixed':count>0}
-              aria-label={`${title}，${members.length} 个视频，${mixed?'部分选中':count?'已选':'未选'}`} onClick={()=>toggleGroup(members)}
+              aria-label={`${title}，${members.length} 个媒体，${mixed?'部分选中':count?'已选':'未选'}`} onClick={()=>toggleGroup(members)}
               onKeyDown={event=>{if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();openMenu(key,event.currentTarget)}}}>
               <div className={`card-media history-art ${members.length>1?'is-album':''}`}>
                 {members.slice(0,3).map(member=><TelegramThumbnail key={member.messageId} historyKey={member.thumbnailKey} className="thumb-blank" size={24}/>)}
                 <span className={`history-check ${count?'checked':''}`} aria-hidden="true">{mixed?<Minus size={15}/>:count?<Check size={15}/>:null}</span>
-                <span className="duration">{members.length>1?(mixed?`已选 ${count}/${members.length}`:`相册 · ${members.length} 个视频`):item.media.duration_ms?time(item.media.duration_ms):'视频'}</span>
+                <span className="duration">{members.length>1?(mixed?`已选 ${count}/${members.length}`:`相册 · ${members.length} 个媒体`):item.media.duration_ms?time(item.media.duration_ms):item.media.kind==='photo'?'图片':'视频'}</span>
               </div>
               <div className="card-body"><h3 className="card-title" title={title}>{members.some(m=>m.removed)&&(members.length===1?'已移除 · ':`${members.filter(m=>m.removed).length} 项已移除 · `)}{title}</h3></div>
             </button>
@@ -394,7 +394,7 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
                 buttons[event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length]?.focus();
               }
             }}>
-            <small>已选 {pickedGroups} 条消息 · {picked.length} 个视频</small>
+            <small>已选 {pickedGroups} 条消息 · {picked.length} 个媒体</small>
             <Button role="menuitem" disabled={!workerReady||!picked.length||locked} onClick={()=>{closeMenu();void collect()}}>{actionLabel}</Button>
             <Button role="menuitem" disabled={locked} onClick={()=>{toggleGroup(members);closeMenu()}}>{mixed?'选中整组':count?'取消勾选此条':'将此条加入已选'}</Button>
             <Button role="menuitem" disabled={locked||items.length>intakeLimit} onClick={()=>{choose(items.map(value=>value.messageId));closeMenu()}}>全选已加载</Button>
@@ -407,7 +407,7 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
             {members.map(member=><label className="history-member" key={member.messageId}>
               <input type="checkbox" checked={picked.includes(member.messageId)} disabled={locked} onChange={()=>choose([member.messageId],picked.includes(member.messageId))}/>
               <span className="history-member-art"><TelegramThumbnail historyKey={member.thumbnailKey} className="thumb-blank" size={20}/></span>
-              <span>{member.media.caption?.split(/\r?\n/).map(line=>line.trim()).find(Boolean)||member.media.file_name||`视频 ${member.messageId}`}<small>消息 {member.messageId}{member.removed?' · 已移除':''}</small></span>
+              <span>{member.media.caption?.split(/\r?\n/).map(line=>line.trim()).find(Boolean)||member.media.file_name||(member.media.kind==='photo'?`图片 ${member.messageId}`:`视频 ${member.messageId}`)}<small>消息 {member.messageId}{member.removed?' · 已移除':''}</small></span>
               <small>{member.media.duration_ms?time(member.media.duration_ms):'时长未提供'}</small>
             </label>)}
           </section>}
@@ -417,12 +417,12 @@ function HistoryResults({source,topic,range,disabled,sending,submit,showJobs,wor
     </>}
     {next!==null&&!error&&<div className="intake-history-more"><Button disabled={loading||sending||disabled} onClick={()=>void load(next)}>继续检查此范围</Button><small>从消息 {next-1} 向前读取，仍受当前起止范围限制。</small></div>}
     {confirmation&&<Modal open className="library-cleanup-dialog" label={`重新采集 ${confirmation.removed.length} 项？`}
-      description="仅为选中的已移除视频发送新的无引用副本。确认送达后，新素材才会显示在素材库。" onOpenChange={open=>{if(!open)cancelConfirmation()}}>
+      description="仅为选中的已移除媒体发送新的无引用副本。确认送达后，新素材才会显示在素材库。" onOpenChange={open=>{if(!open)cancelConfirmation()}}>
       <div className="cleanup-impact" aria-busy={sending}>
         <strong>来源 {source}{topic&&` · 话题 ${topic}`} · 共 {picked.length} 项，其他 {picked.length-confirmation.removed.length} 项按普通采集处理</strong>
         <ul tabIndex={0} aria-label="本次采集范围">{[...picked].sort((a,b)=>a-b).map(id=>{
           const item=items.find(value=>value.messageId===id);
-          return <li key={id}><span>{item?.media.file_name||item?.media.caption?.split('\n')[0]||'视频'} · #{id}</span>
+          return <li key={id}><span>{item?.media.file_name||item?.media.caption?.split('\n')[0]||(item?.media.kind==='photo'?'图片':'视频')} · #{id}</span>
             <span>{confirmation.removed.includes(id)?'重新发送':'普通采集'}{confirmation.unknown.includes(id)?' · 旧回执未知':''}</span></li>;
         })}</ul>
       </div>

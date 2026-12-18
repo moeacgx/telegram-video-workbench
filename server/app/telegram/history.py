@@ -18,7 +18,7 @@ async def history_page(tg, source, *, read_media, limit, before=None, first=None
     offset = min(before or MAX_MESSAGE_ID + 1, (last or MAX_MESSAGE_ID) + 1)
     if first is not None and offset <= first:
         return {'source': source.id, 'topic':str(topic) if topic else '', 'items': [], 'next': None,
-                'scan':{'messages':0,'videos':0,'first':None,'last':None,'complete':True}}
+                'scan':{'messages':0,'videos':0,'media':0,'first':None,'last':None,'complete':True}}
     # Telegram 的时间偏移为秒级。发送上界的下一秒并在本地核对精确范围。
     offset_date = end.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1) if end else None
     # A page may finish the last album, within the same applied scope only.
@@ -40,7 +40,8 @@ async def history_page(tg, source, *, read_media, limit, before=None, first=None
             key = (item['albumGroupId'], item['topicId'])
             item['albumCaption'] = captions.get(key, (0, None))[1] if item['albumGroupId'] else None
         return {'source':source.id,'topic':str(topic) if topic else '', 'items':items,'next':next_id,
-                'scan':{'messages':scanned,'videos':len(items),'first':first_scanned,'last':last_scanned,
+                'scan':{'messages':scanned,'videos':sum(item['media']['kind']=='video' for item in items),
+                        'media':len(items),'first':first_scanned,'last':last_scanned,
                         'complete':next_id is None}}
     async for message in tg.iter_messages(peer, **params):
         if message.id>=offset:
@@ -61,7 +62,7 @@ async def history_page(tg, source, *, read_media, limit, before=None, first=None
                 key = (str(group[0]), actual_topic)
                 if line and (key not in captions or message.id < captions[key][0]):
                     captions[key] = (message.id, line)
-            if media is not None and media.kind=='video' and (topic is None or actual_topic==topic):
+            if media is not None and media.kind in ('video', 'photo') and (topic is None or actual_topic==topic):
                 if len(items) >= limit and (not tail_group or not group[0] or group != tail_group):
                     return result(last_scanned)
                 item = {'messageId': message.id, 'date': message.date, 'media': asdict(media),

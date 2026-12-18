@@ -29,9 +29,9 @@ export type RangeFields={first:string;last:string;start:string;end:string};
 export type HistoryRange={first?:number;last?:number;start?:string;end?:string};
 export type IntakeScope=HistoryRange&{topic?:number};
 type HistoryQuery=HistoryRange&{source:string;topic?:string};
-type HistoryMedia={kind:'video'|'document';file_name:string|null;size_bytes:number|null;duration_ms:number|null;caption:string|null};
+type HistoryMedia={kind:'video'|'photo'|'document';file_name:string|null;size_bytes:number|null;duration_ms:number|null;caption:string|null};
 export type HistoryItem={messageId:number;date:string;media:HistoryMedia;topicId:number|null;albumGroupId:string|null;albumCaption?:string|null;thumbnailKey?:string;removed?:boolean};
-export type HistoryScan={messages:number;videos:number;first:number|null;last:number|null;complete:boolean};
+export type HistoryScan={messages:number;videos:number;media?:number;first:number|null;last:number|null;complete:boolean};
 type HistoryPage={source:string;topic?:string;items:HistoryItem[];next:number|null;scan?:HistoryScan};
 
 export type IntakeJob={id:string;source:string;ids:number[];state:'queued'|'claimed'|'needs_reconcile'|'failed'|'finished';error:string|null;
@@ -98,7 +98,7 @@ export function topicAvailable(topic:string,forum:boolean,topics:{status:string;
 export function historyCandidates(current:HistoryItem[],incoming:HistoryItem[],topic:string){
   const items=new Map(current.map(item=>[item.messageId,item]));
   for(const item of incoming){
-    if(item.media.kind==='video'&&(!topic||String(item.topicId)===topic)){
+    if((item.media.kind==='video'||item.media.kind==='photo')&&(!topic||String(item.topicId)===topic)){
       const previous=items.get(item.messageId);
       items.set(item.messageId,previous?{...previous,...item}:item);
     }
@@ -155,6 +155,7 @@ export async function readHistory(query:HistoryQuery,before:number|null,signal?:
   const page=await request<HistoryPage>(`/sources/${encodeURIComponent(query.source)}/history?${params}`,signal);
   if(page.source!==query.source||!Array.isArray(page.items))throw Error('服务端返回的历史页与当前来源不符。');
   if(page.items.some(item=>!messageId(item.messageId)||!item.media||
+    !['video','photo'].includes(item.media.kind)||
     (item.thumbnailKey!==undefined&&(typeof item.thumbnailKey!=='string'||! /^[\w-]{32}$/.test(item.thumbnailKey)))||
     (item.albumGroupId!==null&&(typeof item.albumGroupId!=='string'||! /^-?\d+$/.test(item.albumGroupId)))))throw Error('历史消息或相册身份无效，请重新读取。');
   if(query.topic&&page.topic!==query.topic)throw Error('服务端未确认所选话题，本页未应用。请重新读取。');

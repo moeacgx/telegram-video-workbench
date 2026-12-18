@@ -28,6 +28,7 @@ from .telegram.runtime import (
 )
 from .telegram.transports import TelethonSourceTransport
 from .telegram.worker_api import call, media_for, report_worker_ready, wait_for_worker_auth
+from .telegram.source_copies import media_identity
 from .telegram.history import ALBUM_TAIL_LIMIT
 from .topics import Source, SourceRegistry, load_sources
 from .telegram_sources_api import SourceStore
@@ -106,7 +107,7 @@ async def collect_job(store, tg, relay, task, *, checkpoint=None):
             rejected[message_id] = rejection
             continue
         media = media_for(message) if message else None
-        if media is None or media.kind != 'video':
+        if media is None or media.kind not in ('video', 'photo'):
             continue
         if caption := album_captions.get(getattr(message, 'grouped_id', None)):
             media = replace(media, caption=caption)
@@ -123,7 +124,7 @@ async def collect_job(store, tg, relay, task, *, checkpoint=None):
             continue
         # 消息 ID 是同一来源内稳定的成员排序键，选片、交叠或重启都不改变顺序。
         album = Album(message.grouped_id, message_id) if message.grouped_id else None
-        transport.source_media[ref] = (message.document.id, message.grouped_id)
+        transport.source_media[ref] = (media_identity(message), message.grouped_id)
         available.append(SourceMessage(ref, media, album))
 
     # 已登记的消息即使从来源消失，也从数据库恢复其元数据和回执。

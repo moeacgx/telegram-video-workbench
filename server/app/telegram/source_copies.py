@@ -22,25 +22,29 @@ def copy_identity(ticket):
 
 def copy_evidence(message, ticket):
     identity = copy_identity(ticket)
-    return bool(identity and getattr(message, 'document', None)
-                and message.document.id == identity[3]
+    return bool(identity and media_identity(message) == identity[3]
                 and (getattr(message, 'raw_text', '') or '').splitlines()[-1:] == [ticket]
                 and not getattr(message, 'fwd_from', None)
                 and not getattr(message, 'reply_to', None)
                 and not media_rejection(message))
 
 
+def media_identity(message):
+    media = getattr(message, 'document', None) or getattr(message, 'photo', None)
+    return getattr(media, 'id', None)
+
+
 def prepare_member(ref, message, batch, count, position):
-    document = getattr(message, 'document', None)
-    if not document or type(document.id) is not int or document.id <= 0:
-        raise ValueError('来源消息缺少可重用的文档媒体身份。')
+    media_id = media_identity(message)
+    if type(media_id) is not int or media_id <= 0:
+        raise ValueError('来源消息缺少可重用的媒体身份。')
     random_id = randbits(63) or 1
-    ticket = f'wvbsource{ref.chat_id}m{ref.message_id}c{random_id:016x}d{document.id}b{batch}n{count}p{position}'
+    ticket = f'wvbsource{ref.chat_id}m{ref.message_id}c{random_id:016x}d{media_id}b{batch}n{count}p{position}'
     caption = (message.raw_text or '') + '\n' + ticket
     # Appending leaves all existing UTF-16 entity offsets unchanged. Never truncate
     # captions or entities to make room for delivery evidence.
     media = utils.get_input_media(message.media)
-    if not isinstance(media, types.InputMediaDocument) or media.id.id != document.id:
+    if not isinstance(media, (types.InputMediaDocument, types.InputMediaPhoto)) or media.id.id != media_id:
         raise ValueError('来源媒体引用与文档身份不符。')
     return ticket, types.InputSingleMedia(media=media, random_id=random_id,
                                          message=caption, entities=message.entities or [])

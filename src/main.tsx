@@ -46,7 +46,8 @@ function cardOfAsset(a:ServerAsset):Card{
   const d=a.delivery;
   return {id:a.id,title:a.title,source:a.sourceId??'',sourceName:a.sourceName??ORIGIN_LABEL[a.origin]??'来源不明',kind:a.sourceKind,
     topicId:a.topicId??undefined,received:a.receivedAt?a.receivedAt.slice(0,10):'',still:'',
-    duration:(a.media.durationMs??0)/1000,real:true,note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
+    duration:(a.media.durationMs??0)/1000,real:true,mediaKind:a.media.kind as Card['mediaKind'],
+    note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
 }
 const unloaded=(id:string):Card=>({id,title:`素材 ${id.slice(0,8)}`,source:'',sourceName:'未在当前列表中',kind:null,received:'',still:'',duration:0,real:true});
 function sourceStrip(st:IntakeStatus|null){
@@ -601,7 +602,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
         </>}
         <span className="grow"/>
         <span className="count" role="status">显示 {visible.length} 条 · 总计已选 {picked.length} 条</span>
-        {formal&&<Button className="small" disabled={!visible.length} onClick={()=>setPicked([...new Set([...picked,...visible.map(it=>it.id)])])}>全选已加载</Button>}
+        {formal&&<Button className="small" disabled={!visible.some(it=>it.mediaKind!=='photo')} onClick={()=>setPicked([...new Set([...picked,...visible.filter(it=>it.mediaKind!=='photo').map(it=>it.id)])])}>全选已加载</Button>}
       </div>
 
       {server&&!formal?<div className="empty" role="alert"><AlertCircle size={20}/><strong>服务器未就绪</strong><span>{unavailable}：不显示任何样例素材来代替。</span></div>
@@ -613,11 +614,13 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
         const cache=cacheState(it.id);
         return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
           <div className="card-media">
-            <button className="thumb" onClick={()=>openTarget({kind:'single',id:it.id})} aria-label={`编辑作品 ${it.title}`}>
-              {it.real?<TelegramThumbnail assetId={it.id}/>:it.still?<img src={it.still} alt="" loading="lazy"/>:<span className="thumb-blank"><Film size={24}/></span>}
+            <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
+              aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
+              {it.mediaKind==='photo'?<span className="thumb-blank"><Images size={24}/></span>:
+                it.real?<TelegramThumbnail assetId={it.id}/>:it.still?<img src={it.still} alt="" loading="lazy"/>:<span className="thumb-blank"><Film size={24}/></span>}
               {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
             </button>
-            <label className="pick"><input type="checkbox" aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
+            <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
             {formal&&cleanup.more(it.id,it.title)}
             {savedIds.has(it.id)&&<span className="draft-flag">有草稿</span>}
           </div>
@@ -634,12 +637,13 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
           </div>
           <div className="card-foot">
             <span className="card-id" title={it.id}>{it.real?it.id.slice(0,8):it.id}</span>
-            <span className="card-actions">
-              <Button className="small" aria-label={`编辑${it.title}`} onClick={()=>openTarget({kind:'single',id:it.id})}><Pencil size={13}/>编辑</Button>
+              <span className="card-actions">
+              {it.mediaKind==='photo'?<small>图片相册素材</small>:
+                <Button className="small" aria-label={`编辑${it.title}`} onClick={()=>openTarget({kind:'single',id:it.id})}><Pencil size={13}/>编辑</Button>}
             </span>
           </div>
         </li>})}</ul>
-      :server&&!filtered?<div className="empty"><Search size={20}/><strong>素材库暂无素材</strong><span>可在采集历史中选择视频重新采集。</span></div>
+      :server&&!filtered?<div className="empty"><Search size={20}/><strong>素材库暂无素材</strong><span>可在采集历史中选择视频或图片重新采集。</span></div>
       :<div className="empty"><Search size={20}/><strong>这个筛选下没有素材</strong><span>换一个来源、群组或话题再看；群组筛选只统计该群的素材。</span></div>}
       {server&&hasMore&&<div className="load-more"><Button disabled={assetStatus==='more'} onClick={loadMore}>{assetStatus==='more'?'正在载入…':'载入更多素材'}</Button></div>}
 

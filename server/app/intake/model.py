@@ -12,7 +12,7 @@ from typing import Literal
 Origin = Literal['source', 'bot_dm', 'relay']
 # 一条回执属于哪一次投递尝试。
 Lane = Literal['forward', 'resend', 'dm', 'relay', 'titlecopy']
-MediaKind = Literal['video', 'document']
+MediaKind = Literal['video', 'photo', 'document']
 # 传输适配器对一次投递的回答。四类失败分开记，不合并成「失败」。
 Outcome = Literal['sent', 'unsupported_form', 'permission_denied', 'content_protected', 'unknown']
 # 回执在库里的状态：投递前先落 pending，结果回来再结案。
@@ -93,8 +93,8 @@ class Media:
     caption: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ('video', 'document'):
-            raise ValueError(f'不认识的媒体类型 {self.kind!r}：只接受 video 或 document')
+        if self.kind not in ('video', 'photo', 'document'):
+            raise ValueError(f'不认识的媒体类型 {self.kind!r}：只接受 video、photo 或 document')
         if self.file_name is not None and not 1 <= len(self.file_name) <= 300:
             raise ValueError('文件名长度须在 1..300 之间')
         for name, value in (('文件大小', self.size_bytes), ('时长', self.duration_ms)):

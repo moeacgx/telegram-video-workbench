@@ -8,7 +8,7 @@ from ..intake.model import Lookup, Sent
 from ..intake.transport import classify
 from .protection import CONTENT_PROTECTED, media_rejection
 from .runtime import source_topic
-from .source_copies import copy_evidence, copy_identity, prepare_member, send_copies
+from .source_copies import copy_evidence, copy_identity, media_identity, prepare_member, send_copies
 
 
 def failure(exc):
@@ -28,7 +28,7 @@ async def find_marker(client, relay, marker):
     rejection = None
     hits = []
     async for message in client.iter_messages(relay, search=marker, limit=50):
-        if getattr(message, 'document', None) and (message.raw_text or '').splitlines()[-1:] == [marker]:
+        if media_identity(message) and (message.raw_text or '').splitlines()[-1:] == [marker]:
             rejection = media_rejection(message)
             if not rejection and not getattr(message, 'fwd_from', None) and not getattr(message, 'reply_to', None):
                 hits.append(message.id)
@@ -66,7 +66,7 @@ class TelethonSourceTransport:
             from telethon.errors import ChatForwardsRestrictedError
             raise ChatForwardsRestrictedError(None)
         if self.source and any(m.chat_id != utils.get_peer_id(peer) or source_topic(self.source, m) != ref.topic_id
-                               or self.source_media.get(ref) != (getattr(m.document, 'id', None), m.grouped_id)
+                               or self.source_media.get(ref) != (media_identity(m), m.grouped_id)
                                for ref, m in zip(refs, selected)):
             raise ValueError('来源消息的聊天、话题、文档或相册已改变，未发送。')
         if len(refs) > 1 and (not selected[0].grouped_id or any(m.grouped_id != selected[0].grouped_id for m in selected)):
@@ -130,9 +130,7 @@ class TelethonSourceTransport:
                     file = await self.client.download_media(message, file=str(member_dir) + '/')
                     if not file:
                         return [Sent('unknown', error='原相册下载未完成，未发送。') for _ in refs]
-                    uploaded = await self.client.upload_file(file)
-                    files.append(types.InputMediaUploadedDocument(file=uploaded,
-                        mime_type=message.document.mime_type, attributes=message.document.attributes))
+                    files.append(file)
                 sent = await self.client.send_file(self.relay, files,
                     caption=[f'{message.raw_text or ""}\n{marker}' for message, marker in zip(selected, markers)],
                     formatting_entities=[message.entities or [] for message in selected],
@@ -140,7 +138,7 @@ class TelethonSourceTransport:
                 if (len(sent) != len(refs) or not all(sent) or len({m.id for m in sent}) != len(refs)
                         or not sent[0].grouped_id or any(m.grouped_id != sent[0].grouped_id for m in sent)
                         or [m.id for m in sent] != sorted(m.id for m in sent)
-                        or any(not getattr(m, 'document', None) or m.document.size != original.document.size
+                        or any(not media_identity(m)
                                or (m.raw_text or '').splitlines()[-1:] != [marker]
                                or getattr(m, 'fwd_from', None) or getattr(m, 'reply_to', None)
                                for m, original, marker in zip(sent, selected, markers))):
@@ -166,9 +164,8 @@ class TelethonSourceTransport:
                 if not file:
                     return Sent('unknown', error='未能下载来源媒体', ticket=marker)
                 sent = await self.client.send_file(self.relay, file, caption=f'{message.raw_text or ""}\n{marker}',
-                    attributes=message.document.attributes, mime_type=message.document.mime_type,
                     formatting_entities=message.entities or [], parse_mode=None)
-                if (not getattr(sent, 'document', None) or sent.document.size != message.document.size
+                if (not media_identity(sent)
                         or (sent.raw_text or '').splitlines()[-1:] != [marker]
                         or getattr(sent, 'fwd_from', None) or getattr(sent, 'reply_to', None)
                         or getattr(sent, 'grouped_id', None)):
@@ -203,7 +200,7 @@ class TelethonSourceTransport:
                     nearby = []
                     async for member in self.client.iter_messages(self.relay,
                             min_id=max(0, message.id - 30), max_id=message.id + 31, limit=60):
-                        if (member.chat_id == message.chat_id and member.grouped_id == group and getattr(member, 'document', None)
+                        if (member.chat_id == message.chat_id and member.grouped_id == group and media_identity(member)
                                 and not getattr(member, 'fwd_from', None) and not getattr(member, 'reply_to', None)
                                 and not media_rejection(member)):
                             nearby.append(member)
@@ -232,7 +229,7 @@ class TelethonSourceTransport:
                 hits.append(msg)
         if len(hits) == 1:
             msg = hits[0]
-            if (msg.out and not media_rejection(msg) and getattr(msg.document, 'id', None) == evidence[0]
+            if (msg.out and not media_rejection(msg) and media_identity(msg) == evidence[0]
                     and 0 < msg.id < 2**31):
                 return Lookup(True, msg.id)
         raise LookupError('最近 200 条中转消息中未能唯一核实旧转发来源、发送者及文档，保留未知结果。')

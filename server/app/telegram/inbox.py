@@ -7,6 +7,7 @@ from ..asset_titles import COPY_PREFIX, PgAssetTitles, TitleWorkflow
 from ..intake import BotRef, IntakeConflict, IntakeService, Media, NewAsset, PgIntakeStore, RelayEvent, Sent, SourceRef, dm_key, raw_chat_id
 from .protection import inbox_rejection, media_rejection
 from .source_copies import copy_identity
+from .source_copies import media_identity
 
 
 class PgInbox:
@@ -266,7 +267,7 @@ def relay_payload(message, media, origin, *, peer=None, own_bot_id=None):
     if media is None:
         return None
     return {'media': asdict(media), 'origin': asdict(origin) if origin else None,
-            'document_id': message.document.id, 'sender_id': message.sender_id, 'own_bot_id': own_bot_id,
+            'document_id': media_identity(message), 'sender_id': message.sender_id, 'own_bot_id': own_bot_id,
              'post': bool(getattr(message, 'post', False)),
              'reply_to': bool(getattr(message, 'reply_to', None)),
             'forwarded': getattr(message, 'fwd_from', None) is not None}
