@@ -379,6 +379,8 @@ input:hover:not(:disabled),select:hover:not(:disabled),textarea:hover:not(:disab
 .push-form,.push-form section{display:grid;gap:10px;min-width:0}
 .push-form section+section{border-top:1px solid var(--line);padding-top:12px}
 .push-form h3{font-size:14px;font-weight:700}
+.push-form details{min-width:0;overflow-wrap:anywhere}
+.push-form summary{display:list-item;list-style:revert;padding:6px 0;font-size:13px}
 .push-form p,.push-form small{font-size:12px;color:var(--ink-3);overflow-wrap:anywhere}
 .push-form [role=alert]{color:var(--danger);font-weight:600}
 .site-options{--site-blue:color-mix(in oklch,var(--primary) 70%,var(--ink));grid-column:1/-1;border-top:1px solid var(--line);padding-top:12px;font-size:12px;overflow-wrap:anywhere}

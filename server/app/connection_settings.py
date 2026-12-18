@@ -100,6 +100,12 @@ class ServiceStore:
     def __init__(self, db, role='api'):
         self.db, self.role = db, role
 
+    def read_targets(self):
+        """发布接口只需要当前修订和公开目标，避免读取凭据。"""
+        with self.db() as conn:
+            row = conn.execute('SELECT revision,targets FROM service_config WHERE singleton').fetchone()
+            return row['revision'], row['targets'], {}
+
     def read(self):
         view = 'service_directory' if self.role=='api' else 'service_publication'
         with self.db() as conn, conn.transaction():

@@ -4,6 +4,7 @@ export type StepKind='source'|'r2_original'|'bunny_upload'|'bunny_ready'|'image'
 export type Recovery='retry'|'reconcile';
 export type PublishStep={
   kind:StepKind;subject:string;status:'pending'|'running'|'unknown'|'retry'|'failed'|'succeeded';
+  attempts?:number;
   action:'execute'|'reconcile'|'blocked'|'wait'|'skip';reason:string|null;retryAt:string|null;
   originalUnavailable?:boolean;
   canFenceSiteWrite?:boolean;
@@ -200,6 +201,12 @@ export async function requestSiteWriteFence(job:PublishJob,step:PublishStep,sign
   return checkJob(result,job.workId,job.version);
 }
 
+export function isSavedSiteDraft(job:PublishJob){
+  return !job.published && !job.publicApproved
+    && job.steps.some(step=>step.kind==='site_ready' && step.status==='succeeded')
+    && job.steps.some(step=>step.kind==='publish' && step.status==='pending' && step.attempts===0);
+}
+
 export function getJobStatus(job:PublishJob){
   if(job.published)return '已公开';
   if(job.steps.some(step=>step.status==='unknown'||step.action==='reconcile'))return '待对账';
@@ -208,6 +215,6 @@ export function getJobStatus(job:PublishJob){
   if(job.steps.some(step=>step.status==='failed'))return 'Bunny 处理失败';
   if(job.steps.some(step=>step.status==='retry'))return '等待重试';
   if(job.publicApproved)return '已授权公开，等待回执';
-  if(job.canPublish||job.steps.some(step=>step.kind==='site_ready'&&step.status==='succeeded'))return '已保存为站点草稿，未公开';
+  if(job.steps.some(step=>step.kind==='site_ready'&&step.status==='succeeded'))return '已保存为站点草稿，未公开';
   return '已确认入队';
 }

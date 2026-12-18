@@ -6,7 +6,7 @@ import os
 import psycopg
 from fastapi import APIRouter,Request,HTTPException
 
-from .store import CURRENT_PREPARATIONS, PENDING_DRAFTS
+from .store import CURRENT_PREPARATIONS, PENDING_DRAFTS, PENDING_PUBLISH_STEP
 
 
 def console_router(db,authorize):
@@ -43,11 +43,11 @@ def console_router(db,authorize):
         run('collection',intake)
         def publication(c):
             # One row per frozen site/work at its latest version, regardless of step count.
-            base="""WITH latest AS (SELECT DISTINCT ON(site,work_id) site,work_id,version,snapshot,confirmed_at
+            base=f"""WITH latest AS (SELECT DISTINCT ON(site,work_id) site,work_id,version,snapshot,confirmed_at
                     FROM publish_jobs ORDER BY site,work_id,version DESC), states AS (
                     SELECT j.site,j.work_id,j.version,j.snapshot,j.confirmed_at,
                     bool_or(s.status='failed') AS failed,bool_or(s.status='unknown') AS reconcile,
-                    bool_or(s.status IN ('pending','running','retry')) AS pending,
+                    bool_or({PENDING_PUBLISH_STEP}) AS pending,
                     bool_or(s.kind='publish' AND s.status='succeeded') AS published
                     FROM latest j JOIN publish_steps s USING(site,work_id,version)
                     GROUP BY j.site,j.work_id,j.version,j.snapshot,j.confirmed_at) """

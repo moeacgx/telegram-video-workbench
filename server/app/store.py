@@ -96,6 +96,18 @@ PENDING_DRAFT_CONDITION = '''
 
 PENDING_DRAFTS = ' FROM drafts d WHERE ' + PENDING_DRAFT_CONDITION
 
+# 已核验的站点草稿会保留一个可选的公开步骤。获得公开授权后才计入待办。
+PENDING_PUBLISH_STEP = """
+    s.status IN ('pending','running','retry') AND NOT (
+        s.kind='publish' AND s.status='pending' AND s.attempts=0
+        AND EXISTS (SELECT 1 FROM publish_steps ready
+                    WHERE (ready.site,ready.work_id,ready.version)=(s.site,s.work_id,s.version)
+                      AND ready.kind='site_ready' AND ready.status='succeeded')
+        AND NOT EXISTS (SELECT 1 FROM publish_approvals a
+                        WHERE (a.site,a.work_id,a.version)=(s.site,s.work_id,s.version))
+    )
+"""
+
 # A failed preparation stays in history, but cannot be retried after a source is removed.
 DRAFT_HAS_REMOVED_ASSET = """EXISTS (
     SELECT 1 FROM episodes e JOIN intake_assets a
