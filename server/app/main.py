@@ -133,10 +133,13 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
                     tg_token=telegram_application.current.set(await run_in_threadpool(telegram_application.load,db,with_relay=not login_request))
                     if not login_request:
                         sources.refresh(await run_in_threadpool(source_store.all))
-                if persistent and path.startswith(('/api/push/','/api/publish')) and not path.startswith('/api/publish/local-'):
-                    state=await run_in_threadpool(services.read)
+                # 发布记录的列表和详情也要用当前目标核对回执，其他本地查询只读历史数据。
+                history_only = path.startswith(('/api/publish/local-sites', '/api/publish/local-versions',
+                                                '/api/publish/local-preparations'))
+                if persistent and path.startswith(('/api/push/','/api/publish')) and not history_only:
                     directory={'/api/push/metadata':'site',
                                '/api/push/bunny/collections':'bunny'}.get(path, '' if path.startswith('/api/publish') else None)
+                    state=await run_in_threadpool(services.read_targets if directory == '' else services.read)
                     service_token=active.current.set(effective(settings,state,'api',directory=directory))
             except (HTTPException,psycopg.Error):
                 return await JSONResponse({'detail':'服务配置暂不可用，请检查应用设置和数据库。'},503)(scope,receive,send_private)

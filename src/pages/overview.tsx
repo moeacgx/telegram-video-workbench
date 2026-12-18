@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react';
 import {Film,FolderPen,ClipboardList,AlertCircle,Send,Radio} from 'lucide-react';
 import {Button} from '../ui';
-type Recent={id?:string;title?:string;source_id?:string;site?:string;state?:string;failed?:boolean;reconcile?:boolean;published?:boolean;created_at?:string;confirmed_at?:string;url:string};
+type Recent={id?:string;title?:string;source_id?:string;site?:string;state?:string;failed?:boolean;reconcile?:boolean;pending?:boolean;published?:boolean;created_at?:string;confirmed_at?:string;url:string};
 type Section={status:'ok'|'error';message?:string;total?:number;today?:number;pending?:number;failed?:number;reconcile?:number;recent?:Recent[]};
 type Summary={timezone:string;error?:string;sections:Record<string,Section>};
 export function OverviewPage({sources}:{sources?:number}){
@@ -27,7 +27,7 @@ export function OverviewPage({sources}:{sources?:number}){
     {Object.entries(data?.sections??{}).filter(([,s])=>s.status==='error').map(([name,s])=><p role="alert" key={name}>{({videos:'视频',drafts:'草稿',collection:'采集',publication:'发布'} as Record<string,string>)[name]}板块：{s.message}</p>)}
     <small>今日视频按业务时区的登记时间统计，非 Telegram 发帖日期；草稿按尚未确认入队的最新版本统计。发布按站点/作品去重，不累计步骤数。</small>
     {(['collection','publication'] as const).map(name=><section className="source-directory" key={name}><div className="source-toolbar"><h2>{name==='collection'?'最近采集任务':'最近发布任务'}</h2><a href={name==='collection'?'#/tasks':'#/publishing/history'}>全部记录</a></div>
-      {data?.sections[name]?.status==='ok'?(data.sections[name].recent?.length?data.sections[name].recent!.map((r,i)=><article className="overview-recent" key={r.url+i}><div><strong>{r.title??r.source_id}</strong><small>{r.site??r.id} · {r.state??(r.published?'已公开回执':r.failed?'失败':r.reconcile?'待核对':'处理中')}</small></div><span>{new Date(r.created_at??r.confirmed_at??'').toLocaleString()}</span><a href={r.url}>查看明细</a></article>):<p className="source-empty">查询成功，暂无记录。</p>):<p className="source-empty">{data?.sections[name]?.message??'正在读取最近任务…'}</p>}
+      {data?.sections[name]?.status==='ok'?(data.sections[name].recent?.length?data.sections[name].recent!.map((r,i)=><article className="overview-recent" key={r.url+i}><div><strong>{r.title??r.source_id}</strong><small>{r.site??r.id} · {r.state??(r.published?'已公开回执':r.failed?'失败':r.reconcile?'待核对':r.pending===false?'已保存为站点草稿，未公开':'处理中')}</small></div><span>{new Date(r.created_at??r.confirmed_at??'').toLocaleString()}</span><a href={r.url}>查看明细</a></article>):<p className="source-empty">查询成功，暂无记录。</p>):<p className="source-empty">{data?.sections[name]?.message??'正在读取最近任务…'}</p>}
     </section>)}
   </div>;
 }

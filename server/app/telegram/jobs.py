@@ -241,14 +241,15 @@ class PgOriginalJobs:
             self.conn.execute(
                 'INSERT INTO telegram_original_jobs (asset_id) SELECT id FROM intake_assets WHERE id=%s AND trashed_at IS NULL '
                 "ON CONFLICT (asset_id) DO UPDATE SET state = 'queued', attempts = 0, available_at = now(), error = NULL "
-                ', downloaded_bytes = 0, downloaded_size = NULL, download_started_at = NULL, '
-                'download_updated_at = NULL, download_speed_bps = NULL '
                 "WHERE telegram_original_jobs.state IN ('ready', 'failed', 'missing')", (asset_id,))
             return self.get(asset_id)
 
     def claim(self, relay, allowed_chats):
+        # 下载进度由 Agent 在领取时重置，包含过期后重新领取的任务。
         return self.conn.execute(
             "UPDATE telegram_original_jobs SET state = 'claimed', lease_token = %s, "
+            'downloaded_bytes = 0, downloaded_size = NULL, download_started_at = NULL, '
+            'download_updated_at = NULL, download_speed_bps = NULL, '
             'lease_until = clock_timestamp() + make_interval(secs => %s), attempts = attempts + 1 WHERE asset_id = ('
             ' SELECT j.asset_id FROM telegram_original_jobs j JOIN intake_assets a ON a.id = j.asset_id '
             " WHERE ((j.state = 'queued' AND j.available_at <= clock_timestamp()) OR "

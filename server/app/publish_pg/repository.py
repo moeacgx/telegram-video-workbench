@@ -176,7 +176,15 @@ class PostgresPublishStore:
         return [SnapshotKey(site=site, **row) for row in rows]
 
     def list_latest_local(self, site: str, *, after: UUID | None, limit: int, state: str | None):
-        conditions={None:'true','pending':"s.status IN ('pending','running','retry') AND NOT EXISTS (SELECT 1 FROM publish_steps done WHERE done.site=s.site AND done.work_id=s.work_id AND done.version=s.version AND done.kind='publish' AND done.status='succeeded')",'failed':"s.status='failed'",'unknown':"s.status='unknown'"}
+        conditions = {
+            None: 'true',
+            'pending': store.PENDING_PUBLISH_STEP + """ AND NOT EXISTS (
+                SELECT 1 FROM publish_steps done
+                WHERE (done.site,done.work_id,done.version)=(s.site,s.work_id,s.version)
+                  AND done.kind='publish' AND done.status='succeeded')""",
+            'failed': "s.status='failed'",
+            'unknown': "s.status='unknown'",
+        }
         if state=='':state=None
         if state not in conditions:
             raise ValueError('未知发布筛选状态。')

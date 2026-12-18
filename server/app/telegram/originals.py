@@ -340,8 +340,8 @@ async def _download_to_cache(cache, metadata, stream, relay, target, verified, e
     checksum, written, created, saved = sha256(), 0, False, False
     try:
         size = metadata.size
-        started = time.monotonic()
-        last_report = started - 1
+        last_report = time.monotonic()
+        last_bytes = 0
         if progress is not None:
             progress(0, size, 0)
         if expected.get('size', size) != size or (verified and
@@ -362,9 +362,10 @@ async def _download_to_cache(cache, metadata, stream, relay, target, verified, e
                 file.write(chunk)
                 now = time.monotonic()
                 if progress is not None and (now - last_report >= 1 or written == size):
-                    speed = int(written / max(now - started, 0.001))
+                    elapsed = now - last_report
+                    speed = int((written - last_bytes) / elapsed) if elapsed >= 1 else 0
                     progress(written, size, speed)
-                    last_report = now
+                    last_report, last_bytes = now, written
             if written != size:
                 raise CacheRejected('原片下载未达到中转消息标明的字节数。')
             file.flush()

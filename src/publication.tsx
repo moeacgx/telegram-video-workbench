@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import type {Draft} from './model';
 import {originalCachePath,observeOriginalCache,type CacheState} from './original-cache';
-import {canConfirmVersion,getJobStatus,getStepRecovery,isPublicImageUrl,listPublishJobs,listPublishVersions,listLocalSites,
+import {canConfirmVersion,getJobStatus,getStepRecovery,isPublicImageUrl,isSavedSiteDraft,listPublishJobs,listPublishVersions,listLocalSites,
   readPreflight,readPublishCapability,readPublishJob,requestSiteWriteFence,requestStepRecovery,submitPublication} from './publication-api';
 import type {PlannedImage,Preflight,PublishCapability,PublishEpisode,PublishImage,PublishJob,PublishStep,PublishVersion,StepKind} from './publication-api';
 import {Button,Modal} from './ui';
@@ -27,11 +27,11 @@ const message=(error:unknown)=>error instanceof Error?error.message:'操作未�
 const formatRetry=(date:string)=>new Date(date).toLocaleString('zh-CN',{hour12:false});
 const formatBytes=(value:number)=>{
   if(value<1024)return `${value} B`;
-  const units=['KB','MB','GB'];
+  const units=['B','KB','MB','GB','TB'];
   let amount=value;
   let unit=0;
   while(amount>=1024&&unit<units.length-1){amount/=1024;unit++}
-  return `${amount.toFixed(amount>=100||unit===0?0:1)} ${units[unit]}`;
+  return `${amount.toFixed(amount>=100||unit===1?0:1)} ${units[unit]}`;
 };
 const formatSpeed=(value:number|null|undefined)=>value&&value>0?`${formatBytes(value)}/秒`:'速度计算中';
 const imageLabel=(image:PlannedImage)=>image.position===null?'主封面':`截图 ${image.position}`;
@@ -322,6 +322,7 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
   const awaitingPublicWrite=job?.steps.some(step=>step.kind==='publish'&&step.status==='unknown');
   const jobStatus=job&&getJobStatus(job);
   const blockers=job&&[...job.configurationMissing,...job.contractBlockers,...job.routeBlockers];
+  const draftSaved=job&&isSavedSiteDraft(job);
 
   return <div className="push-form">
     {!loaded&&<p role="status">正在读取发布任务…</p>}
@@ -338,7 +339,7 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
     {job&&<section aria-label="已确认任务详情">
       <h3>{job.title}</h3>
       <p role="status">第 {job.version} 版 · {jobStatus}{job.superseded&&jobStatus!=='已由新版本替代'&&' · 已由新版本替代'}</p>
-      {job.defaultsRevision!=null&&<p>确认时的共享图片默认值修订 {job.defaultsRevision}</p>}
+      {job.defaultsRevision!=null&&job.defaultsRevision>0&&<p>提交时的图片设置版本 {job.defaultsRevision}</p>}
       {!!blockers?.length&&<ul className="publish-checklist" role="alert">
         {blockers.map((reason,i)=><li key={`${i}:${reason}`}>{reason}</li>)}
       </ul>}
@@ -348,7 +349,8 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
         steps={job.steps.filter(step=>step.subject===episode.id&&step.kind!=='image')} disabled={blocked} onRecover={recover} onFence={fence}/>)}
       {job.images.length>0&&<ImageSteps key={job.version} images={job.images} steps={job.steps.filter(step=>step.kind==='image')}
         disabled={blocked} onRecover={recover}/>}
-      <ul>{job.steps.filter(step=>!step.subject).map(step=><StepLine key={`${job.version}:${step.kind}`} step={step} disabled={blocked} onRecover={recover} onFence={fence}/>)}</ul>
+      <ul>{job.steps.filter(step=>!step.subject&&!(draftSaved&&step.kind==='publish')).map(step=>
+        <StepLine key={`${job.version}:${step.kind}`} step={step} disabled={blocked} onRecover={recover} onFence={fence}/>)}</ul>
       {canPublish&&(review===job.version?<div className="push-line">
         <p>{awaitingPublicWrite
           ?'补录批准后，可通过「请求对账」核验原公开请求。'
@@ -443,7 +445,7 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
 
   useEffect(()=>{
     if(history||!frozenSite||!(preparing.some(task=>task.state==='active')||
-      items.some(job=>!job.published&&job.steps.some(step=>['pending','running','retry'].includes(step.status)))))return;
+      items.some(job=>!job.published&&!isSavedSiteDraft(job)&&job.steps.some(step=>['pending','running','retry'].includes(step.status)))))return;
     const abort=new AbortController();
     const timer=window.setInterval(()=>{
       void Promise.all([listPreparations(frozenSite,abort.signal),listPublishJobs(null,abort.signal,frozenSite,stateFilter)]).then(([result,page])=>{
@@ -497,6 +499,8 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         const remaining=download?.downloadSize&&download.downloadSpeedBps
           ?Math.max(0,download.downloadSize-download.downloadedBytes)/download.downloadSpeedBps:null;
         const progress=task.state==='failed'?'素材准备失败，本版尚未提交到站点。'
+          :download?.state==='claimed'&&download.downloadSize&&download.downloadedBytes>=download.downloadSize
+            ?'原片已下载，后台正在核验并继续处理。'
           :download?.state==='claimed'
             ?`正在下载原片 · ${formatBytes(download.downloadedBytes)} / ${download.downloadSize?formatBytes(download.downloadSize):'未知大小'} · ${formatSpeed(download.downloadSpeedBps)}${remaining!==null?` · 预计剩余 ${Math.ceil(remaining/60)} 分钟`:''}`
           :download?.state==='queued'?'原片已加入下载队列，正在等待下载。'
