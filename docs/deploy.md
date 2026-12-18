@@ -36,7 +36,7 @@ docker compose --env-file server/.env -f server/compose.yaml ps -a
 | `WVB_OPERATOR_TOKEN` | 工作台操作员令牌，用于素材、预览及正式话题接口。浏览器通过工作台登录取得 HttpOnly Cookie |
 | `WVB_TELEGRAM_AGENT_INTERNAL_TOKEN` | API 和 Agent 持有，允许 Agent 心跳及领取、续期和完成收片任务 |
 | `WVB_TELEGRAM_BOT_INTERNAL_TOKEN` | API 和 Bot 持有，只允许 Bot 心跳。私聊收片和中转更新仍通过 Bot 的数据库角色写入 |
-| `WVB_TELEGRAM_ACCOUNT_ID` | 中转历史核对账号，也是原片「自动」优先使用的用户。来源采集按 `WVB_SOURCES` 的各来源绑定账号执行 |
+| `WVB_TELEGRAM_ACCOUNT_ID` | 中转历史核对账号，也是原片「自动」中的用户回退账号。来源采集按 `WVB_SOURCES` 的各来源绑定账号执行 |
 | `WVB_TELEGRAM_RELAY` | 中转频道的 `-100…` 标记 ID |
 | `WVB_SOURCES` | 来源 JSON 数组，包含 `id`、`name`、`kind`、`peer`、`account`（如 `user:<ID>`）。论坛超级群组设 `forum:true`，可读取原片且允许复制的来源按需设 `allowCopy:true` |
 | `WVB_TELEGRAM_BOT_TOKEN`, `WVB_TELEGRAM_BOT_SENDERS` | Bot token 和逗号分隔的私聊发送者 ID 白名单 |
@@ -48,7 +48,7 @@ HTTPS 入口应在反向代理终止 TLS，并将公开的 HTTP 请求重定向�
 
 升级时分别生成两个内部令牌，使用至少 16 个无空白的可打印 ASCII 字符，并确保两者与操作员令牌都不同。旧的 `WVB_TELEGRAM_INTERNAL_TOKEN` 已退役。Bot 密钥切换前，须另行迁移已有的 Bot 加密会话，使用原密钥解密后原位以独立密钥重新封装。也可以在确认后仅清理对应 Bot 的会话行，重启时由 Bot token 建立新会话。用户会话与其轮换版本继续由 API 和 Agent 共用。
 
-「系统设置」保存服务器共用的中转原片读取通道，默认使用「自动」。自动依次试中转默认用户、该素材的来源绑定用户和配置的 Bot，每条通道都须核实当前中转消息和读取权限。指定用户或 Bot 时，失败原因会显示在预览和缓存任务中。已核验的本地缓存可继续复用。部署来源绑定、中转频道及 Bot 凭据使用上表的既有配置。
+「系统设置」保存服务器共用的中转原片读取通道，默认使用「自动」。自动优先使用配置的 Bot，读取失败时再尝试中转默认用户和该素材的来源绑定用户。每条通道都须核实当前中转消息和读取权限。指定用户或 Bot 时，失败原因会显示在预览和缓存任务中。已核验的本地缓存可继续复用。部署来源绑定、中转频道及 Bot 凭据使用上表的既有配置。
 
 `0013_telegram_original_channel` 保存通道设置，并为 Bot 授予只读原片核验记录的列权限。Compose 通过 `bot-socket` 卷提供 Unix 套接字。`/run/wvb-bot` 由 UID `10001` 持有且权限为 `0700`。Bot 写入套接字，API 和 Agent 只读挂载。Web 和发布进程无此卷。Bot token、Bot 会话密钥及其媒体引用均留在服务端。
 

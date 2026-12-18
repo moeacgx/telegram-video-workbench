@@ -1,5 +1,5 @@
 export const titles={
-  overview:'概览',sources:'频道与群组',tasks:'采集任务',intake:'中转收件',library:'素材库',drafts:'作品草稿',
+  overview:'概览',sources:'频道与群组',tasks:'采集任务',library:'素材库',drafts:'作品草稿',
   'publishing/queue':'发布队列','publishing/history':'发布记录',
   'settings/buckets':'图片设置','settings/media':'图片设置',
   'settings/r2':'Cloudflare R2 图片连接',
@@ -9,7 +9,7 @@ export const titles={
 export type PageId=keyof typeof titles;
 export function rememberPage(previous:Partial<Record<PageId,string>>,hash:string){
   const {page,query}=resolveRoute(hash);
-  const allowed=['batch','source','dimension','topic','q','slot','work','version','site','received','state','first','last','start','end',...(page==='sources'?['account']:[]),...(page==='tasks'?['returnScope']:[])];
+  const allowed=['batch','source','dimension','topic','q','slot','work','version','site','received','state','first','last','start','end',...(page==='sources'?['account']:[]),...(page==='tasks'?['returnScope','recovery']:[])];
   const saved=new URLSearchParams([...query].filter(([key])=>allowed.includes(key)));
   return {...previous,[page]:saved.toString()};
 }
@@ -19,9 +19,11 @@ export function publicationSelection(query:URLSearchParams){
 }
 export function resolveRoute(hash:string):{page:PageId;query:URLSearchParams}{
   const [path,...parts]=hash.split('?');
-  const aliases:{[path:string]:PageId}={'#/settings/connections':'settings/site','#/settings/buckets':'settings/media'};
+  const aliases:{[path:string]:PageId}={'#/settings/connections':'settings/site','#/settings/buckets':'settings/media','#/intake':'tasks'};
   const page=aliases[path]??path.slice(2);
-  return path.startsWith('#/')&&Object.hasOwn(titles,page)?{page:page as PageId,query:new URLSearchParams(parts.join('?'))}:{page:'overview',query:new URLSearchParams()};
+  const query=new URLSearchParams(parts.join('?'));
+  if(path==='#/intake')query.set('recovery','true');
+  return path.startsWith('#/')&&Object.hasOwn(titles,page)?{page:page as PageId,query}:{page:'overview',query:new URLSearchParams()};
 }
 export function writeRoute(page:PageId,query=new URLSearchParams()){
   const url=`#/${page}${query.size?'?'+query:''}`;

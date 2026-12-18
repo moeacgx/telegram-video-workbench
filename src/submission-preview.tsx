@@ -111,7 +111,7 @@ export function PreparationError({message}:{message:string}){
       ?'Telegram 尚未确认视频送达当前中转频道，工作台暂时无法取得发布用原片。':message}</p>
     {relay&&<div className="push-line">
       <a href="#/tasks">查看采集任务与回执</a>
-      <a href="#/intake">核对中转频道</a>
+      <a href="#/tasks?recovery=true">中转核对</a>
     </div>}
   </div>;
 }

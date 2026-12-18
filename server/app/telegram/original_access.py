@@ -193,7 +193,7 @@ class OriginalAccess:
             return ('bot',)
         channels = tuple(dict.fromkeys(channel for channel in
                                        (self.default_account, target.source_account) if channel))
-        return (*channels, 'bot') if self.open_bot or not channels else channels
+        return ('bot', *channels) if self.open_bot else (*channels, 'bot')
 
     def _open(self, channel, relay, target, verified, offset, blocks):
         if channel != 'bot':

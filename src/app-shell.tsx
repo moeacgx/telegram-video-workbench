@@ -1,17 +1,17 @@
 import {useEffect,useState,type ReactNode} from 'react';
-import {Activity,Clapperboard,Film,FolderOpen,Globe,History,Inbox,LayoutDashboard,ListChecks,Menu,PanelLeft,Radio,Route,Send,SlidersHorizontal,SquarePen,UserCircle,Users,Bot} from 'lucide-react';
+import {Activity,Clapperboard,Film,FolderOpen,Globe,History,LayoutDashboard,ListChecks,Menu,PanelLeft,Radio,Route,Send,SlidersHorizontal,SquarePen,UserCircle,Users,Bot} from 'lucide-react';
 import {AdminControls} from './admin-auth';
 import {Button,Modal} from './ui';
 import {rememberPage,titles,writeRoute,type PageId} from './app-routes';
 
 const groups:[string,PageId[]][]=[
-  ['',['overview']],['采集管理',['sources','tasks','intake']],['内容',['library','drafts']],
+  ['',['overview']],['采集管理',['sources','tasks']],['内容',['library','drafts']],
   ['发布',['publishing/queue','publishing/history']],
   ['服务连接',['settings/site','settings/stream','settings/telegram']],
   ['工作台设置',['settings/media','telegram/accounts','settings/fields','settings/operations']]
 ];
 const icons={
-  overview:LayoutDashboard,'telegram/accounts':Users,sources:Radio,tasks:ListChecks,intake:Inbox,library:FolderOpen,drafts:SquarePen,
+  overview:LayoutDashboard,'telegram/accounts':Users,sources:Radio,tasks:ListChecks,library:FolderOpen,drafts:SquarePen,
   'publishing/queue':Send,'publishing/history':History,'settings/media':Route,'settings/buckets':Route,'settings/r2':Route,
   'settings/site':Globe,'settings/stream':Film,'settings/telegram':Bot,'settings/fields':SlidersHorizontal,'settings/operations':Activity
 };

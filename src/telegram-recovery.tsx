@@ -77,6 +77,7 @@ export function RecoveryPanel({onAssetsChanged}:{onAssetsChanged:()=>void}){
       <section aria-labelledby="relay-recovery" className="intake-recovery-section">
         <h3 id="relay-recovery">中转频道核对</h3>
         <p>上次核对到中转频道消息编号 {status.relay.last_message_id?`#${status.relay.last_message_id}`:'—'} · 待处理的中转消息 {status.relay.pendingEvents} 条</p>
+        <p>扫描位置表示频道读取进度。每条视频是否已关联回执，请查看对应采集任务结果。</p>
         <p>{checked?`最近一次扫描 ${date(checked)}`:'服务器尚未记录扫描结果。'}</p>
         {status.relay.error&&<p role="alert">{status.relay.error}</p>}
         {check&&<p role="status">{observed?'已读到请求后的扫描进度。':'已安排核对，刷新可查看扫描和登记进度。'}</p>}

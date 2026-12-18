@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {build} from 'esbuild';
 import {createRequire} from 'node:module';
 import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
 const intakeJobId='00000000-0000-0000-0000-000000000201';
 const otherJobId='00000000-0000-0000-0000-000000000202';
 const applied={source:'forum-a',topic:'7',first:'101',last:'500',start:'2026-12-01T10:00',end:'2026-12-02T10:00'};
@@ -200,7 +201,6 @@ test('asset filters persist through pagination and draft route preserves three e
   assert.match(urls[0],/batch=201/);assert.match(urls[0],/q=title/);
   assert.deepEqual((await loadServerDraft('collection')).draft,draft);
 });
-import {renderToStaticMarkup} from 'react-dom/server';
 test('batch URL identifies real source and retry excludes uncertain outcomes',async()=>{
   const {batchUrl,retryIds,historyRange}=await import('../src/telegram-intake-api.ts');
   const job={id:'201',source:'chat-1',state:'finished',ids:[1,2,3],results:['unknown','sent','absent'].map((status,i)=>({status,messageId:i+1}))};
@@ -209,7 +209,7 @@ test('batch URL identifies real source and retry excludes uncertain outcomes',as
   assert.throws(()=>historyRange({first:'3',last:'2',start:'',end:''}));
 });
 export async function component(entry,overrides={}){
-  const {outputFiles}=await build({entryPoints:[entry],bundle:true,platform:'node',packages:'external',write:false,format:'cjs',loader:{'.webm':'empty','.jpg':'empty'},define:{'import.meta.env.DEV':'false'}});
+  const {outputFiles}=await build({entryPoints:[entry],bundle:true,platform:'node',packages:'external',write:false,format:'cjs',loader:{'.webm':'empty','.jpg':'empty','.css':'empty'},define:{'import.meta.env.DEV':'false'}});
   const module={exports:{}};
   const require=createRequire(import.meta.url);
   Function('require','module',outputFiles[0].text)(name=>overrides[name]??require(name),module);
@@ -220,10 +220,19 @@ test('navigation renders every deep link; filter replace and history restore',as
   const hash='#/library?batch=201&source=chat-1';
   assert.equal(resolveRoute('').page,'overview');assert.equal(resolveRoute('#/bad').page,'overview');
   assert.deepEqual(Object.fromEntries(resolveRoute(hash).query),{batch:'201',source:'chat-1'});
+  const legacyIntake=resolveRoute('#/intake');
+  assert.equal(legacyIntake.page,'tasks');assert.equal(legacyIntake.query.get('recovery'),'true');
   const {AppShell}=await component('src/app-shell.tsx');
   const html=renderToStaticMarkup(createElement(AppShell,{page:'library'}));
-  assert.equal(new Set(Array.from(html.matchAll(/href="#\/([^"]+)"/g),m=>m[1])).size,12);
+  assert.match(html,/href="#\/tasks/);
+  assert.doesNotMatch(html,/href="#\/intake(?:[?"])/);
+  assert.doesNotMatch(html,/中转收件/);
   assert.match(html,/aria-current="page"/);
+  const {TasksPage}=await component('src/pages/collection-tasks.tsx');
+  const tasks=renderToStaticMarkup(createElement(TasksPage,{query:legacyIntake.query,onAssetsChanged(){}}));
+  assert.match(tasks,/<details class="task-recovery" open="">/);
+  assert.match(tasks,/刷新补录状态/);
+  assert.match(tasks,/任务编号/);
   const events=[],calls=[];
   global.window=Object.assign(new EventTarget(),{location:{hash},history:{pushState(){calls.push('push')},replaceState(){calls.push('replace')}}});
   const off=subscribeRoute(()=>events.push(window.location.hash));
