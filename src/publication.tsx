@@ -25,6 +25,15 @@ const reasons:Record<string,string>={
 };
 const message=(error:unknown)=>error instanceof Error?error.message:'操作未完成，请重试。';
 const formatRetry=(date:string)=>new Date(date).toLocaleString('zh-CN',{hour12:false});
+const formatBytes=(value:number)=>{
+  if(value<1024)return `${value} B`;
+  const units=['KB','MB','GB'];
+  let amount=value;
+  let unit=0;
+  while(amount>=1024&&unit<units.length-1){amount/=1024;unit++}
+  return `${amount.toFixed(amount>=100||unit===0?0:1)} ${units[unit]}`;
+};
+const formatSpeed=(value:number|null|undefined)=>value&&value>0?`${formatBytes(value)}/秒`:'速度计算中';
 const imageLabel=(image:PlannedImage)=>image.position===null?'主封面':`截图 ${image.position}`;
 
 function StepLine({step,label,disabled,onRecover,onFence,originalReady=false}:{step:PublishStep;label?:string;disabled:boolean;
@@ -484,11 +493,15 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         <p>请重读并核对数据库和管理员会话。未读到不代表历史为空，当前发布配置不影响此处的历史读取。</p></div>}
       {!loading&&!error&&!items.length&&!preparing.length&&<p>还没有已确认的发布任务。</p>}
       {!!preparing.length&&<ul className="route-list">{preparing.map(task=>{
+        const download=task.download;
+        const remaining=download?.downloadSize&&download.downloadSpeedBps
+          ?Math.max(0,download.downloadSize-download.downloadedBytes)/download.downloadSpeedBps:null;
         const progress=task.state==='failed'?'素材准备失败，本版尚未提交到站点。'
-          :task.originalState==='claimed'?'正在下载原片，完成后自动核验。'
-          :task.originalState==='queued'?'原片已加入下载队列，正在等待下载。'
-          :task.originalState==='ready'?'原片已下载，后台正在核验并继续处理。'
-          :task.originalState==='failed'?'原片下载失败，正在更新任务状态。'
+          :download?.state==='claimed'
+            ?`正在下载原片 · ${formatBytes(download.downloadedBytes)} / ${download.downloadSize?formatBytes(download.downloadSize):'未知大小'} · ${formatSpeed(download.downloadSpeedBps)}${remaining!==null?` · 预计剩余 ${Math.ceil(remaining/60)} 分钟`:''}`
+          :download?.state==='queued'?'原片已加入下载队列，正在等待下载。'
+          :download?.state==='ready'?'原片已下载，后台正在核验并继续处理。'
+          :download?.state==='failed'?'原片下载失败，正在更新任务状态。'
           :task.waitingFor?'正在请求原片，随后会开始下载。'
           :'后台正在准备素材。';
         return <li key={task.slot}>
