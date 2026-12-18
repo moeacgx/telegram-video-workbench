@@ -99,11 +99,11 @@ export async function loadServerDraft(slot:Slot):Promise<Saved|null>{
   return {draft:body.draft,version:body.version,savedAt:body.savedAt};
 }
 
-export async function listServerDrafts():Promise<Map<string,number>>{
+export async function listServerDrafts():Promise<Map<string,{version:number;title:string}>>{
   const res=await request('/api/drafts',{cache:'no-store'});
   if(!res.ok)throw new SaveError(`读取服务器草稿列表失败：${(await detail(res)).text}`,res.status);
   const body=await res.json();
-  return new Map((body.drafts as {slot:string;version:number}[]).map(d=>[d.slot,d.version]));
+  return new Map((body.drafts as {slot:string;version:number;title?:string}[]).map(d=>[d.slot,{version:d.version,title:d.title??''}]));
 }
 
 export async function saveServerDraft(slot:Slot,draft:Draft,baseVersion:number|null):Promise<Saved>{

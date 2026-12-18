@@ -137,7 +137,7 @@ test('two saved collections retain independent keys, revisions, covers and deep 
   const {reorder}=await component('src/model.ts');
   const rows=new Map();
   t.mock.method(globalThis,'fetch',async(url,init)=>{
-    if(url==='/api/drafts')return Response.json({drafts:Array.from(rows,([slot,row])=>({slot,version:row.version}))});
+    if(url==='/api/drafts')return Response.json({drafts:Array.from(rows,([slot,row])=>({slot,version:row.version,title:row.draft.title}))});
     const slot=decodeURIComponent(url.split('/').at(-1));
     if(init.method==='PUT'){
       const {draft,baseVersion}=JSON.parse(init.body);
@@ -152,15 +152,16 @@ test('two saved collections retain independent keys, revisions, covers and deep 
     assert.equal(slot,'collection:'+id);
     const episodes=['a','b','c'].map(asset=>({asset,id:crypto.randomUUID()}));
     const frames=episodes.flatMap(e=>[1,2].map(ms=>({episode:e.id,ms,id:crypto.randomUUID(),image:`/api/attachments/${crypto.randomUUID()}.jpg`})));
-    const draft={id,episodes,frames,cover:null};
+    const draft={id,title:'合集 '+i,episodes,frames,cover:null};
     await saveServerDraft(slot,draft,null);
     const moved={...draft,episodes:reorder(episodes,0,i),frames:reorder(frames,5,i),cover:{frameId:frames[i].id,image:frames[i].image}};
     await saveServerDraft(slot,moved,1);works.push(moved);
   }
   const versions=await listServerDrafts();assert.equal(versions.size,2);
-  for(const [slot,version] of versions){
+  for(const [slot,summary] of versions){
     const key=resolveRoute('#/drafts?'+new URLSearchParams({slot})).query.get('slot');
-    const target=targetForSlot(key);assert.equal(version,2);
+    const target=targetForSlot(key);assert.equal(summary.version,2);
+    assert.equal(summary.title,works.find(d=>d.id===target.id).title);
     assert.deepEqual((await loadServerDraft(slotOf(null,target.id))).draft,works.find(d=>d.id===target.id));
   }
   assert.deepEqual(targetForSlot('collection'),{kind:'collection'});
@@ -226,7 +227,11 @@ test('navigation renders every deep link; filter replace and history restore',as
   const html=renderToStaticMarkup(createElement(AppShell,{page:'library'}));
   assert.match(html,/href="#\/tasks/);
   assert.doesNotMatch(html,/href="#\/intake(?:[?"])/);
-  assert.doesNotMatch(html,/中转收件/);
+  assert.doesNotMatch(html,/中转收件|作品草稿|href="#\/drafts/);
+  const oldDraft=resolveRoute('#/drafts?slot=collection%3Aabc');
+  assert.equal(oldDraft.page,'library');
+  assert.equal(oldDraft.query.get('slot'),'collection:abc');
+  assert.equal(resolveRoute('#/drafts').page,'library');
   assert.match(html,/aria-current="page"/);
   const {TasksPage}=await component('src/pages/collection-tasks.tsx');
   const tasks=renderToStaticMarkup(createElement(TasksPage,{query:legacyIntake.query,onAssetsChanged(){}}));

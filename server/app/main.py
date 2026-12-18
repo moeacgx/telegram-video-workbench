@@ -333,7 +333,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
         with db() as conn:
             rows = store.list_drafts(conn)
         return {'drafts': [
-            {'slot': r['slot'], 'version': r['version'], 'draftId': str(r['id']), 'savedAt': r['updated_at'].isoformat()}
+            {'slot': r['slot'], 'version': r['version'], 'draftId': str(r['id']), 'title': r['title'], 'savedAt': r['updated_at'].isoformat()}
             for r in rows]}
 
     @app.get('/api/drafts/{slot}')

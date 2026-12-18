@@ -193,6 +193,46 @@ def test_inbox_restart_retries_unstarted_events_and_reconciles_interrupted_deliv
         assert [e['state'] for e in status['privateEvents']] == ['needs_resubmit']
 
 
+def test_failed_job_retries_only_active_unstarted_members(database):
+    source = Source('s', 'channel', '来源', 24, 'user:7')
+    with database() as conn:
+        jobs = PgTelegramJobs(conn)
+        store = PgIntakeStore(conn)
+        items = []
+        for mid in (7, 8, 9, 10):
+            ref = SourceRef(24, mid)
+            reg = store.register(NewAsset('source', Media('video'), ref=ref), 'forward', forward_key(ref))
+            if mid in (9, 10):
+                store.start_delivery([reg.receipt.id], ticket=f'ticket{mid}')
+            store.settle(reg.receipt.id, 'unknown')
+            if mid == 8:
+                conn.execute('UPDATE intake_assets SET trashed_at = now() WHERE id = %s', (reg.asset.id,))
+            if mid == 10:
+                store.settle(reg.receipt.id, 'sent', relay=(22, 98))
+            items.append(dict(messageId=mid, receipt=str(reg.receipt.id), status='unknown'))
+        job = dict(results=items, source_peer=source.peer, paused_ids=[])
+        jobs.refresh_failed_results(job)
+        assert [i['status'] for i in items] == ['absent', 'skipped', 'unknown', 'sent']
+        claimed = store.claim(items[0]['receipt'])
+        assert claimed and not claimed.attempt_started and claimed.status == 'pending'
+        assert all(store.claim(i['receipt']) is None for i in items)
+
+
+def test_recovery_status_explains_rejected_relay_messages(database):
+    relay = -1000000000022
+    reason = 'Telegram 已启用内容保护，禁止复制或保留该媒体。'
+    with database() as conn:
+        inbox = PgInbox(conn)
+        inbox.receive('relay', 0, relay, 92, {'rejection': reason})
+        row, = inbox.ready('relay', 0, chat_id=relay)
+        inbox.apply_relay(row)
+
+        status = inbox.recovery_status(relay)
+
+    assert status['relay']['pendingEvents'] == 0
+    assert status['relayIssues'] == [{'chat_id': relay, 'message_id': 92, 'state': 'done', 'error': reason}]
+
+
 def test_account_route_requires_saved_session_and_expires_legacy_unrouted_job(database):
     from app.session_crypto import SessionCipher
     from app.sessions import save_session

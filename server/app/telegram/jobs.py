@@ -124,6 +124,35 @@ class PgTelegramJobs:
         return self.conn.execute(
             f'SELECT {JOB_COLUMNS} FROM telegram_intake_jobs WHERE id = %s', (job_id,)).fetchone()
 
+    def refresh_failed_results(self, job):
+        """Expose safe retries for older tasks whose pre-send failure was recorded as unknown."""
+        from ..intake import raw_chat_id
+        pending = [item for item in job['results'] if item['status'] in ('unknown', 'pending', 'absent', 'skipped')
+                   and item.get('receipt') and item['messageId'] not in job.get('paused_ids', [])]
+        if not pending:
+            return
+        records = self.conn.execute(
+            "SELECT r.id::text AS receipt, r.status, r.attempt_started, r.ticket, r.relay_message_id, "
+            "a.source_message_id, a.trashed_at, a.retired, a.generation FROM intake_receipts r "
+            "JOIN intake_assets a ON a.id = r.asset_id WHERE r.id = ANY(%s::uuid[]) "
+            "AND a.source_chat_id = %s AND r.lane = 'forward'",
+            ([item['receipt'] for item in pending], raw_chat_id(job['source_peer'])))
+        rows = {(row['receipt'], row['source_message_id']): row for row in records}
+        for item in pending:
+            row = rows.get((item['receipt'], item['messageId']))
+            if row is None:
+                continue
+            if row['trashed_at'] or row['retired']:
+                item.update(status='skipped', error='素材已移除。')
+            elif row['status'] == 'sent':
+                item.update(status='sent', error=None)
+            elif (row['status'] == 'unknown' and not row['attempt_started'] and row['ticket'] is None
+                  and row['relay_message_id'] is None and not row['generation']):
+                reason = item.get('error') if item['status'] == 'skipped' else None
+                item.update(status='absent', error=reason or '采集时尚未发送到中转频道，可重试。')
+            elif row['status'] in ('pending', 'unknown'):
+                item.update(status=row['status'], error='正在等待中转结果。')
+
     def checkpoint(self, job_id, token, results):
         return self.conn.execute(
             'UPDATE telegram_intake_jobs SET results = %s '

@@ -228,6 +228,11 @@ class Receipt:
         return self.status not in ('pending', 'unknown')
 
     @property
+    def unstarted_forward(self) -> bool:
+        return (self.lane == 'forward' and self.status == 'unknown' and not self.attempt_started
+                and self.ticket is None and self.relay is None)
+
+    @property
     def needs_reconcile(self) -> bool:
         return self.status == 'unknown'
 

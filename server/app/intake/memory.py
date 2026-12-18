@@ -226,7 +226,13 @@ class MemoryIntakeStore:
     def claim(self, receipt_id: uuid.UUID) -> Receipt | None:
         with self._lock:
             current = self._receipts.get(receipt_id)
-            if current is None or current.status != 'absent':
+            if current is None or self._assets[current.asset_id].trashed:
+                return None
+            if current.unstarted_forward:
+                if any(r.id != current.id and (r.status == 'sent' or r.status in OPEN)
+                       for r in self.receipts(current.asset_id)):
+                    return None
+            elif current.status != 'absent':
                 return None
             return self._update(replace(current, status='pending', error=None, ticket=None, attempt_started=False))
 

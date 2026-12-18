@@ -19,7 +19,6 @@ import {SourcesPage} from './pages/sources';
 import {TelegramAccountsPage} from './pages/telegram-accounts';
 import {TasksPage} from './pages/collection-tasks';
 import {LibraryPage} from './pages/library';
-import {DraftsPage} from './pages/drafts';
 import {PublishQueuePage} from './pages/publish-queue';
 import {PublishHistoryPage} from './pages/publish-history';
 import {FieldRulesPage} from './pages/field-rules';
@@ -135,8 +134,8 @@ function App(){
   const [issue,setIssue]=useState('');
   const [resetOpen,setResetOpen]=useState(false);
   const [mode,setMode]=useState<Mode|null>(null);
-  // Server mode: slot -> saved version on the server, and the version each open draft was based on.
-  const [serverVersions,setServerVersions]=useState<Map<string,number>>(new Map());
+  // Saved summaries and the version each open draft was based on.
+  const [serverDrafts,setServerDrafts]=useState<Map<string,{version:number;title:string}>>(new Map());
   const [bases,setBases]=useState<Record<string,number|null>>({});
   const editorRequest=useRef(0);
   const opener=useRef<HTMLElement|null>(null);
@@ -216,7 +215,7 @@ function App(){
     if(!signedIn||target)return;
     let live=true;
     listServerDrafts().then(list=>{
-      if(live)setServerVersions(list);
+      if(live)setServerDrafts(list);
     }).catch(error=>{if(live)setIssue(error.message)});
     return ()=>{live=false};
   },[signedIn,page,target]);
@@ -310,14 +309,14 @@ function App(){
 
   useEffect(()=>{if(!target||!draft)return;const key=targetKey(target);setDrafts(m=>m[key]===draft?m:{...m,[key]:draft})},[draft,target]);
 
-  const pendingDrafts=new Map(serverVersions);
+  const pendingDrafts=new Map(serverDrafts);
   for(const [key,work] of Object.entries(drafts)){
-    if(dirtyKeys.current.has(key)||work.episodes.some(episode=>raw[episode.id]))pendingDrafts.set(key,0);
+    if(dirtyKeys.current.has(key)||work.episodes.some(episode=>raw[episode.id]))pendingDrafts.set(key,{version:0,title:work.title});
   }
   const localSaved=useMemo(()=>server?null:{ids:new Set(itemIds.filter(id=>!!restore(id))),collection:!!restore()},[server,savedTick]);
   const savedIds=localSaved?.ids??new Set([...pendingDrafts.keys()].filter(k=>k.startsWith('single:')).map(k=>k.slice(7)));
   const savedCollection=localSaved?.collection;
-  const hasCollection=server?pendingDrafts.has('collection'):savedCollection||!!drafts.collection;
+  const hasCollection=!server&&(savedCollection||!!drafts.collection);
   const draftCount=server?pendingDrafts.size:savedIds.size+(savedCollection?1:0);
 
   const menu=(kind:'channel'|'group')=>server?serverSources.filter(s=>s.kind===kind):(kind==='channel'?channels:groups);
@@ -368,7 +367,7 @@ function App(){
     const unsaved=dirtyKeys.current.has(key)||drafts[key]?.episodes.some(episode=>raw[episode.id]);
     const inMemory=fresh||server&&!unsaved?null:drafts[key]??null;
     let stored:Draft|null=null;
-    let base:number|null=serverVersions.get(slot)??null;
+    let base:number|null=serverDrafts.get(slot)?.version??null;
     if(!fresh&&server){
       if(inMemory)stored=null;
       else{
@@ -398,11 +397,11 @@ function App(){
     setTarget(next);
     if(server&&page==='library'){
       query.set('slot',slot);writeRoute('library',query);
-    }else if(server)writeRoute('drafts',new URLSearchParams({slot}));
+    }else if(server)writeRoute('library',new URLSearchParams({slot}));
   };
   useEffect(()=>{
     if(!signedIn)return;
-    const slot=page==='drafts'||page==='library'?query.get('slot'):null;
+    const slot=page==='library'?query.get('slot'):null;
     if(target&&targetKey(target)===slot)return;
     editorRequest.current++;setTarget(null);
     const next=targetForSlot(slot);
@@ -413,7 +412,7 @@ function App(){
     editorRequest.current++;
     if(!server)rememberEditor(null);
     else if(page==='library'){query.delete('slot');writeRoute('library',query)}
-    else writeRoute('drafts');
+    else writeRoute('library');
     setTarget(null);setNotice('');setIssue('');giveFocusBack();
   };
   const moveEpisode=(from:number,to:number)=>{if(draft&&!busy&&from!==to){if(ep)setActive(ep.id);edit({episodes:reorder(draft.episodes,from,to),fixedGalleryOrder:!!draft.frames.length||draft.fixedGalleryOrder},true)}};
@@ -432,7 +431,7 @@ function App(){
       try{
         const saved=await saveServerDraft(key,draft,bases[key]??null);
         setBases(b=>({...b,[key]:saved.version}));
-        setServerVersions(m=>new Map(m).set(key,saved.version));
+        setServerDrafts(m=>new Map(m).set(key,{version:saved.version,title:saved.draft.title}));
         setDraft(saved.draft);setDrafts(m=>({...m,[key]:saved.draft}));setSavedTick(n=>n+1);
         setDirty(false);setNotice(`已保存到服务器（第 ${saved.version} 版）`);
         return saved.version;
@@ -483,6 +482,15 @@ function App(){
         unavailable:mode.kind==='server'&&!mode.ok?mode.reason:'',assetStatus,assetError,hasMore:!!assetNext,loadMore,retryAssets:refreshAssets,intake}}
         fieldTools={signedIn&&picked.length>0&&<FieldRulesBatch assets={picked.map(id=>({id,title:cardOf(id).title}))}/>}
         intakeTools={server&&<div className="actions"><Search size={16}/><input type="search" aria-label="搜索视频" maxLength={128} placeholder="搜索标题、文件名或说明" value={query.get('q')??''} onChange={e=>changeFilter('q',e.target.value)}/>
+          {pendingDrafts.size>0&&<select aria-label="继续编辑草稿" value="" style={{maxWidth:'min(22rem, 100%)'}} onChange={event=>{
+            const next=targetForSlot(event.target.value);
+            if(next)void openTarget(next);
+          }}>
+            <option value="" disabled>继续编辑（{pendingDrafts.size}）</option>
+            {Array.from(pendingDrafts,([slot,work])=><option key={slot} value={slot}>
+              {slot.startsWith('collection')?'合集 · ':''}{work.title.trim()||'未命名作品'}{work.version?'':'（未保存）'}
+            </option>)}
+          </select>}
           {filter.batch&&<Button onClick={()=>changeFilter('batch','')}>本批 {filter.batch.slice(0,8)} <X size={14}/></Button>}</div>}/>:null;
   if(!signedIn&&mode?.kind!=='local')return <main role="status">{issue||(mode?.kind==='server'&&!mode.ok?mode.reason:'正在核对后台会话…')}</main>;
   return <>
@@ -490,7 +498,6 @@ function App(){
       overview:<OverviewPage sources={sourcesLoading||sourceError?undefined:serverSources.length}/>,
       'telegram/accounts':<TelegramAccountsPage onAccountsChanged={()=>{clearTelegramThumbnails();setSourceAttempt(n=>n+1)}}/>,sources:<SourcesPage {...intakeProps}/>,tasks:<TasksPage {...intakeProps}/>,
       library:<LibraryPage>{grid}</LibraryPage>,
-      drafts:<><Feedback issue={issue} notice={notice}/><DraftsPage versions={pendingDrafts} open={slot=>{const next=targetForSlot(slot);if(next)void openTarget(next)}}/></>,
       'publishing/queue':<PublishQueuePage/>,'publishing/history':<PublishHistoryPage/>,
       'settings/site':<ConnectionsPage key="site" service="site"/>,
       'settings/stream':<ConnectionsPage key="bunny" service="bunny"/>,
@@ -512,9 +519,9 @@ function App(){
 
     <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog" label={target?.kind==='single'?'编辑单片':'编辑合集'} description="填写分集时间点和作品资料，保存草稿或提交处理。">
       {draft&&target&&<Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
-        onQueued={version=>setServerVersions(current=>{
+        onQueued={version=>setServerDrafts(current=>{
           const key=targetKey(target);
-          if(current.get(key)!==version)return current;
+          if(current.get(key)?.version!==version)return current;
           const updated=new Map(current);
           updated.delete(key);
           return updated;

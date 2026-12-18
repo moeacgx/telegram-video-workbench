@@ -97,7 +97,7 @@ PENDING_DRAFTS = '''
 
 
 def list_drafts(conn: psycopg.Connection) -> list[dict]:
-    return conn.execute('SELECT d.slot, d.version, d.id, d.updated_at ' + PENDING_DRAFTS + ' ORDER BY d.updated_at DESC').fetchall()
+    return conn.execute('SELECT d.slot, d.version, d.id, d.title, d.updated_at ' + PENDING_DRAFTS + ' ORDER BY d.updated_at DESC').fetchall()
 
 
 def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draft] | None:

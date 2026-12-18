@@ -473,14 +473,14 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         <span>第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
         <p>{task.state==='failed'?'素材准备失败，本版尚未提交到站点。':'正在准备素材，完成后将进入上传流程。'}</p>
         {task.error&&<PreparationError message={task.error}/>}
-        <Button onClick={()=>writeRoute('drafts',new URLSearchParams({slot:task.slot}))}>{task.state==='failed'?'打开编辑台重试':'查看处理进度'}</Button>
+        <Button onClick={()=>writeRoute('library',new URLSearchParams({slot:task.slot}))}>{task.state==='failed'?'打开编辑台重试':'查看处理进度'}</Button>
       </li>)}</ul>}
       <ul className="route-list">{items.map(item=><li key={item.workId}>
         <strong>{item.title}</strong><span>第 {item.version} 版 · {getJobStatus(item)}</span>
           {history&&<VersionHistory workId={item.workId} latest={item.version} frozenSite={frozenSite} onSelect={version=>setCurrent({workId:item.workId,version})}/>}
           <div><Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
           aria-label={`查看 ${item.title} 第 ${item.version} 版任务`}>查看任务</Button>
-          {item.slot&&<Button className="small" onClick={()=>writeRoute('drafts',new URLSearchParams({slot:item.slot!}))}>打开编辑台</Button>}</div>
+          {item.slot&&<Button className="small" onClick={()=>writeRoute('library',new URLSearchParams({slot:item.slot!}))}>打开编辑台</Button>}</div>
       </li>)}</ul>
       {next&&<div><Button disabled={loading} onClick={()=>void load(next)}>载入更多任务</Button></div>}
     </>}

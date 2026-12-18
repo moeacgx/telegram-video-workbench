@@ -133,6 +133,8 @@ def _target(store, registry, relay, asset_id, verified, *, preview):
         states = {receipt.status for receipt in receipts}
         if 'content_protected' in states:
             raise CacheConflict('来源视频受内容保护，无法投递到中转频道。请选择可用素材。')
+        if receipts and all(r.unstarted_forward for r in receipts):
+            raise CacheConflict('视频尚未发送到中转频道，请到采集任务中重试未送达项。')
         if 'unknown' in states:
             raise CacheConflict('Telegram 中转结果待确认，请先核对中转频道，避免重复投递。')
         if 'pending' in states:

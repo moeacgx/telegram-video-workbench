@@ -69,7 +69,7 @@ test('采集提交仅含明确选中的消息，完成任务仍保留逐条失�
 
 test('收件仅在显式请求后安排中转核对或确认补投',async t=>{
   const relay={last_message_id:12,checked_at:null,next_check_at:'2026-12-12T00:00:00Z',error:null};
-  const recovery={relay:{...relay,pendingEvents:2},privateGaps:[{id:'gap-1',possible_from:null,through_at:relay.next_check_at,state:'needs_resubmit'}],
+  const recovery={relay:{...relay,pendingEvents:2},relayIssues:[],privateGaps:[{id:'gap-1',possible_from:null,through_at:relay.next_check_at,state:'needs_resubmit'}],
     privateEvents:[{chat_id:22,bot_id:10,message_id:8,state:'needs_resubmit',error:null}],
     legacyPrivateReceipts:[{dedupe_key:'bot:10:22:3',state:'needs_reconcile',error:null}]};
   const response=[recovery,relay,{state:'acknowledged'}];

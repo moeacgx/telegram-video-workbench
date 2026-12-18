@@ -435,6 +435,8 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
                 configured = [asdict(source) for source in registry.all() if user_id(source.account)]
                 jobs.fail_unrouted(configured, job_id=job_id)
                 job = jobs.get(job_id)
+            if job and job['state'] == 'failed':
+                jobs.refresh_failed_results(job)
         if job is None:
             raise HTTPException(404, 'Job not found')
         source = registry.get(job['source_id'])
