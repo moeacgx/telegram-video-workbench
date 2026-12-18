@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ..attachments import sniff
 from ..publish_jobs import DraftSubmission, FrozenImage, FrozenSnapshot, Receipt, SnapshotKey
-from ..site_metadata import NoRedirect
+from ..site_metadata import NoRedirect, SITE_USER_AGENT
 
 _DRAFT_PATH = '/api/script/videos/draft'
 MAX_DRAFT_REQUEST_BYTES = 16 * 1024 * 1024
@@ -370,7 +370,7 @@ class SiteDraftAdapter:
             body, content_type = b''.join(parts), f'multipart/form-data; boundary={boundary}'
         request = Request(self._endpoint, data=body, method='POST', headers={
             'Accept': 'application/json', 'Content-Type': content_type, 'Content-Length': str(len(body)),
-            'X-Script-Token': self._token,
+            'X-Script-Token': self._token, 'User-Agent': SITE_USER_AGENT,
         })
         if expected_site_work_id is not None:
             request.add_header('X-Workbench-Expected-Site-Video-Id', _identifier(expected_site_work_id))

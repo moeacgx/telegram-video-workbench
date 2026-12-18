@@ -11,6 +11,7 @@ from ..publish_jobs.service import (
     SITE_PREFLIGHT_CONTRACT, SITE_WRITE_PHASES, download_registration, publication_evidence, request_digest, site_request_digest,
 )
 from ..publish_media import MediaResult
+from ..site_metadata import SITE_USER_AGENT
 from .draft import (
     DraftImageProof, DraftOutcomeUnknown, SiteCapabilities, SiteImage, SitePublishInputError, SiteWriteRejected,
     _https, _identifier, _send, response_data, response_envelope, site_version, write_data,
@@ -63,7 +64,7 @@ class ScriptSiteActions:
         self.owner_key_id = capabilities.owner_key_id
 
     def _request(self, path, *, script=True, method='GET', payload=None):
-        headers = {'Accept': 'application/json', 'Cache-Control': 'no-cache'}
+        headers = {'Accept': 'application/json', 'Cache-Control': 'no-cache', 'User-Agent': SITE_USER_AGENT}
         if script:
             headers['X-Script-Token'] = self.token
         body = None
