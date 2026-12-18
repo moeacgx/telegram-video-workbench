@@ -26,6 +26,7 @@ from .telegram.protection import TIMED_MEDIA, inbox_rejection, media_rejection, 
 from .telegram.runtime import AccountBusy, AccountUnavailable, authorized_bot, enabled, forwarded_source, idle, relay_peer, stop_event, user_id
 from .telegram.transports import failure
 from .telegram.worker_api import media_for, report_worker_ready, wait_for_worker_auth, worker_token
+from .telegram.source_copies import media_identity
 from .topics import SourceRegistry, load_sources
 from .telegram_sources_api import SourceStore
 
@@ -48,7 +49,7 @@ def record_update(inbox, event, bot_id, senders, relay):
             reference = bytes(utils.get_input_media(event.message.media))
         except (TypeError, ValueError):
             reference = None
-        inbox.receive('dm', bot_id, event.chat_id, event.id, payload, document_id=event.message.document.id,
+        inbox.receive('dm', bot_id, event.chat_id, event.id, payload, document_id=media_identity(event.message),
                       media_ref=reference)
     elif event.is_channel and event.chat_id == relay:
         payload = relay_payload(event.message, media_for(event.message), forwarded_source(event.message),
@@ -67,7 +68,7 @@ async def deliver_dm(inbox, tg, row, senders, relay):
     try:
         with BinaryReader(bytes(row['media_ref'])) as reader:
             reference = reader.tgread_object()
-        if not isinstance(reference, types.InputMediaDocument) or reference.id.id != row['document_id']:
+        if not isinstance(reference, (types.InputMediaDocument, types.InputMediaPhoto)) or reference.id.id != row['document_id']:
             raise ValueError
     except (TypeError, AttributeError, ValueError, EOFError, errors.TypeNotFoundError):
         inbox.finish(row, 'needs_resubmit', '该收件缺少可用的媒体引用，请重发原消息。')

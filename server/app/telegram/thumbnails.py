@@ -1,4 +1,4 @@
-"""Admin-only native Telegram video thumbnails; no original-file or Bot transport."""
+"""Admin-only native Telegram media thumbnails; no original-file or Bot transport."""
 from __future__ import annotations
 
 import asyncio
@@ -84,7 +84,7 @@ def _media_key(store, target, relay, revision):
 
 
 async def _thumbnail(tg, document):
-    sizes = document.thumbs or ()
+    sizes = getattr(document, 'thumbs', None) or getattr(document, 'sizes', None) or ()
     candidates = []
     for size in sizes:
         if not isinstance(size, (types.PhotoSize, types.PhotoSizeProgressive, types.PhotoCachedSize)):
@@ -102,8 +102,9 @@ async def _thumbnail(tg, document):
     incomplete = False
     for size, length in sorted(candidates, key=lambda pair: pair[0].w * pair[0].h, reverse=True)[:2]:
         # Empty thumb_size would address the original. Never pass Document to a downloader.
-        location = types.InputDocumentFileLocation(id=document.id, access_hash=document.access_hash,
-                                                    file_reference=document.file_reference, thumb_size=size.type)
+        location_type = types.InputPhotoFileLocation if isinstance(document, types.Photo) else types.InputDocumentFileLocation
+        location = location_type(id=document.id, access_hash=document.access_hash,
+                                 file_reference=document.file_reference, thumb_size=size.type)
         stream = tg.iter_download(location, dc_id=document.dc_id, request_size=MAX_BYTES, limit=1)
         try:
             data = bytes(await anext(aiter(stream), b''))
@@ -173,10 +174,12 @@ class Thumbnails:
             return lambda message: None  # Operator-only history clients receive no image tickets.
 
         def issue(message):
-            if not message.document or media_rejection(message) or not getattr(message.document, 'thumbs', None):
+            media = getattr(message, 'document', None) or getattr(message, 'photo', None)
+            thumbs = getattr(media, 'thumbs', None) or getattr(media, 'sizes', None)
+            if not media or media_rejection(message) or not thumbs:
                 return None
             key = secrets.token_urlsafe(24)
-            item = _History(owner, source, message.id, source_topic(source, message), message.document.id)
+            item = _History(owner, source, message.id, source_topic(source, message), media.id)
             _put(self.tickets, key, item, 900, 4096)
             return key
         return issue
@@ -215,10 +218,16 @@ class Thumbnails:
                     raise SourceDenied
                 msg = await tg.get_messages(peer, ids=item.message)
                 if (not msg or msg.id != item.message or msg.chat_id != marked or media_rejection(msg, peer)
-                        or source_topic(source, msg) != item.topic or not msg.document
-                        or msg.document.id != item.document or not (msg.video or (msg.document.mime_type or '').startswith('video/'))):
+                        or source_topic(source, msg) != item.topic):
                     raise SourceDenied
-                return msg.document
+                media = getattr(msg, 'document', None) or getattr(msg, 'photo', None)
+                if not media or media.id != item.document:
+                    raise SourceDenied
+                if getattr(media, 'mime_type', '').startswith('video/') or getattr(msg, 'video', False):
+                    return media
+                if getattr(msg, 'photo', None):
+                    return media
+                raise SourceDenied
             return item, sessions, document
 
         return await self._serve(request, owner, resolve)
@@ -284,7 +293,7 @@ class Thumbnails:
                 media_key=excluded.media_key, session_key=excluded.session_key,
                 document_id=excluded.document_id, document_size=excluded.document_size,
                 digest=excluded.digest, jpeg=excluded.jpeg''',
-                (asset_id, identity[0], _key(session[0], session[1].timestamp()), doc.id, doc.size,
+                (asset_id, identity[0], _key(session[0], session[1].timestamp()), doc.id, getattr(doc, 'size', None),
                  sha256(data).hexdigest(), data))
 
     async def _load(self, sessions, document):

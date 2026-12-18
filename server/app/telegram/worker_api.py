@@ -83,6 +83,9 @@ def intake_worker_status(db, sources, *, managed=False):
 
 
 def media_for(message):
+    if message.photo:
+        size = getattr(getattr(message, 'file', None), 'size', None)
+        return Media('photo', None, size, caption=message.raw_text or None)
     if not message.document:
         return None
     name = getattr(message.file, 'name', None)
