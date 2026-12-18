@@ -123,9 +123,14 @@ class MemoryIntakeStore:
         if ref is not None and ref.topic_id is None and new.ref is not None and new.ref.topic_id is not None:
             ref = SourceRef(ref.chat_id, ref.message_id, new.ref.topic_id)
         album = asset.album if asset.album is not None else new.album
-        if ref is asset.ref and album is asset.album:
+        media = asset.media
+        if not media.caption and new.media.caption:
+            media = replace(media, caption=new.media.caption)
+        if not media.file_name and new.media.file_name:
+            media = replace(media, file_name=new.media.file_name)
+        if ref is asset.ref and album is asset.album and media is asset.media:
             return asset
-        asset = replace(asset, ref=ref, album=album)
+        asset = replace(asset, ref=ref, album=album, media=media)
         self._assets[asset.id] = asset
         return asset
 
