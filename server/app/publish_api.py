@@ -66,6 +66,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         uploaded = image.mode == 'site'
         return {'id': image.step_subject, 'imageId': str(image.image_id), 'position': image.position, 'mode': image.mode,
                 'bucket': image.bucket, 'objectKey': image.object_key, 'url': image.url,
+                'directory': image.upload_directory, 'quality': image.webp_quality,
                 'frameOrigin': image.origin.model_dump(mode='json') if image.origin else None,
                 'uploadField': ('coverFile' if image.role == 'cover' else 'screenshotFiles') if uploaded else None,
                 'mayBeVisibleBeforePublication': not uploaded}
@@ -104,7 +105,9 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             reasons.append('请选择本作品的 Bunny 路由网红。')
         elif config.bunny_library != 'mock-library':
             try:
-                route_collection(draft.bunnyPersonId, repo.bunny_collections(config.bunny_library))
+                collections = repo.bunny_collections(config.bunny_library)
+                route_collection(draft.bunnyPersonId, collections)
+                config = config.model_copy(update={'bunny_collections': collections})
             except ValueError as exc:
                 reasons.append(str(exc))
         for image, problem in resolve_images(draft, originals, config, origins):
@@ -278,16 +281,20 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 validate_image_route_template(route)
             routes = Routes(cover=body.cover, shots=body.shots)
             with db() as conn, conn.transaction():
-                from .r2_store import catalog, lock
-                service = lock(conn)
-                view = catalog(conn,service['revision'])
-                for role in ('cover', 'shots'):
-                    route = getattr(body, role)
-                    if route.mode == 'r2' and route.targetId:
-                        target = next((item for item in view['buckets'] if item['targetId'] == str(route.targetId)), None)
-                        if not target or role not in target['readyFor']:
-                            raise HTTPException(422, '请选择已核验的公开图片桶。')
-                return defaults_view(*repository(conn).save_image_defaults(body.defaultsRevision, routes))
+                repo = repository(conn)
+                if any(route.mode == 'r2' for route in (body.cover, body.shots)):
+                    from .r2_store import lock
+                    if lock(conn)['revision'] != settings.service_revision:
+                        raise HTTPException(409, '连接已更新，请重新加载图片设置。')
+                    for route, role in ((body.cover, 'cover'), (body.shots, 'shots')):
+                        if route.mode != 'r2':
+                            continue
+                        if route.targetId:
+                            from .r2_store import catalog
+                            r2_resolver.target_for(catalog(conn, settings.service_revision), route.targetId, role)
+                        else:
+                            r2_resolver.image_connection(settings)
+                return defaults_view(*repo.save_image_defaults(body.defaultsRevision, routes))
         except ImageDefaultsConflict:
             raise HTTPException(409, '共享图片默认值已变更，请读取最新配置后再保存。') from None
         except ValueError as exc:
@@ -356,7 +363,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
                         r2_resolver.require_delivery_mode(config,intent['make_public'] if intent else makePublic)
                     except ValueError as exc:
-                        return preview_result(current,[],has_episodes=bool(draft.episodes), use_originals=bool(config.download_bucket),
+                        return preview_result(current, [], has_episodes=bool(draft.episodes), use_originals=False,
                                               defaults_revision=revision,
                                               route_blockers=[str(exc)])
                     _, images, route_blockers, reasons = plan(repo, conn, draft, config, current)

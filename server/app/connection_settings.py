@@ -111,11 +111,9 @@ class ServiceStore:
     def save(self, revision, public, changes):
         with self.db() as conn, conn.transaction():
             prior = conn.execute('SELECT targets FROM service_config WHERE singleton FOR UPDATE').fetchone()['targets']
-            if (any(k == 'r2_download_bucket' for k in changes) or
-                    any(k == 'r2_download_bucket' and prior.get(k) != public.get(k)
-                        for k in set(prior) | set(public))):
+            if prior.get('r2_download_bucket') != public.get('r2_download_bucket'):
                 if conn.execute('SELECT 1 FROM r2_legacy').fetchone():
-                    raise HTTPException(409, '请从 R2 存储桶管理连接。')
+                    raise HTTPException(409, '已有历史下载任务的存储位置无法更改。')
             if not conn.execute("UPDATE service_config SET revision=revision+1,targets=%s,checks='{}' WHERE revision=%s",
                                 (Jsonb(public),revision)).rowcount:
                 raise conflict()
@@ -253,10 +251,12 @@ def prepare_changes(base,previous,sealed,values,clear,replace_both):
             raise ValueError
         elif value and (field in changes or not re.fullmatch('[!-~]+',value)):
             raise ValueError
-    # Validate only the edited service. The two R2 buckets must still be distinct.
+    # 仅校验编辑的连接，保护历史私有桶。
     edited={k:public[k] for k in PUBLIC if k in values}
     validate(edited)
     public.update(edited)
+    if public.get('r2_image_bucket') and 'r2_image_bucket' in edited and public['r2_image_bucket'] == public.get('r2_download_bucket', base.r2_download_bucket):
+        raise ValueError
     for service,(target,first,second) in PAIRS.items():
         old=target_value(target,previous.get(target,getattr(base,target)))
         new=public.get(target,old)
@@ -270,6 +270,8 @@ def prepare_changes(base,previous,sealed,values,clear,replace_both):
                                        and not previous.get(marker) and service not in replace_both):
                 raise ValueError
             public[marker]=True
+        elif service == 'bunny' and values.get(first) and values.get(first) == values.get(second):
+            public[marker] = True
         elif moved or explicit:
             public.pop(marker,None)
         if shared or any(values.get(k) for k in pair):

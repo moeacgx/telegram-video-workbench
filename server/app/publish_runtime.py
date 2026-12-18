@@ -15,7 +15,6 @@ from .frames import video_timeline_ms
 from .intake import PgIntakeStore
 from .media_preview.original import OriginalContent, PreviewFailed, merge_original_identity
 from .publish_jobs import FrozenEpisode, Original, Receipt, Settings as FreezeSettings
-from .publish_jobs.snapshot import r2_bucket
 from .site_publish.draft import SiteCapabilities, SiteDraftAdapter, SitePublishInputError, _send
 from .site_publish.script import ScriptSiteActions
 from .telegram.jobs import PgOriginalJobs
@@ -63,9 +62,7 @@ def site_adapters(settings: Settings, *, capabilities=SiteCapabilities(), transp
 
 
 def freeze_settings(settings: Settings, defaults: Routes, revision: int) -> FreezeSettings:
-    return FreezeSettings(image_account=settings.r2_account, bunny_library=settings.bunny_library,
-                          image_bucket=r2_bucket(settings.r2_image_bucket),
-                          image_domain=settings.r2_image_domain, image_defaults_revision=revision,
+    return FreezeSettings(bunny_library=settings.bunny_library, image_defaults_revision=revision,
                           **defaults.model_dump(exclude_none=True))
 
 

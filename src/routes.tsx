@@ -186,13 +186,16 @@ function ImageRouteFields({value,onChange,disabled=false,title='图片设置'}:{
   title?:string;
 }){
   const route=cleanRoute(value);
+  const prefix=route.directory==='work'?'c-91fa/w-6345':route.path;
+  const folder=prefix&&route.mode==='site'&&!prefix.startsWith('media/')?'media/'+prefix:prefix;
+  const exampleName=route.directory==='work'?'cover':'w-6345-cover';
   return <fieldset className="route-fields image-route-fields" disabled={disabled}>
     <legend>{title}</legend>
     <div className="route-choice-section">
       <span>图片上传位置</span>
       <div className="route-choice-row" role="group" aria-label="图片上传位置">
         <ChoiceButton selected={route.mode==='site'} onClick={()=>onChange({...route,mode:'site',targetId:undefined})}>憋佬仔</ChoiceButton>
-        <ChoiceButton selected={route.mode==='r2'} onClick={()=>onChange({...route,mode:'r2'})}>Cloudflare R2</ChoiceButton>
+        <ChoiceButton selected={route.mode==='r2'} onClick={()=>onChange({...route,mode:'r2',targetId:undefined})}>Cloudflare R2</ChoiceButton>
       </div>
       {route.mode==='r2'&&<small>使用全局 R2 图片桶。桶名和展示域名在“Cloudflare R2 图片连接”中保存。</small>}
     </div>
@@ -202,13 +205,14 @@ function ImageRouteFields({value,onChange,disabled=false,title='图片设置'}:{
         <ChoiceButton selected={route.directory==='work'} onClick={()=>onChange({...route,directory:'work',path:''})}>跟随视频</ChoiceButton>
         <ChoiceButton selected={route.directory==='custom'} onClick={()=>onChange({...route,directory:'custom'})}>固定目录</ChoiceButton>
       </div>
-      <small>{route.directory==='work'?'c-<合集ID>/w-<作品ID>，憋佬仔会自动加 media/。':'固定目录每段只允许 A-Z、a-z、0-9、点、下划线和短横线。'}</small>
+      <small>{route.directory==='work'?'按 Bunny 合集和作品编号归档。':'填写相对目录，例如 images/posts。'}</small>
     </div>
     {route.directory==='custom'&&<label>固定目录<input value={route.path} maxLength={300} placeholder="images/posts" onChange={event=>onChange({...route,path:event.target.value})}/></label>}
+    {folder&&<div className="image-directory-preview"><small>封面路径示例 · 编号已缩写</small><code>{folder}/{exampleName}-8ad2.webp</code></div>}
     <label>WebP 质量
-      <input type="number" min={1} max={100} step={1} value={route.quality??82}
-        onChange={event=>onChange({...route,quality:Number(event.target.value)})}/>
-      <small>范围 1–100，默认 82。封面和截图使用同一设置。</small>
+      <span className="image-quality"><input type="range" aria-label="WebP 压缩质量" min={1} max={100} step={1} value={quality(route)}
+        onChange={event=>onChange({...route,quality:Number(event.target.value)})}/><output>{quality(route)}</output></span>
+      <small>JPG、PNG 和视频截图在上传前转成 WebP，已有 WebP 直接使用。</small>
     </label>
   </fieldset>;
 }
@@ -260,7 +264,7 @@ export function SharedImageSettings({onRead}:{onRead:(value:SharedImageDefaults)
 
   async function save(event:FormEvent){
     event.preventDefault();
-    if(!value||loading||saving)return;
+    if(!value||loading||saving||write.current)return;
     const abort=new AbortController();
     write.current=abort;setSaving(true);setNotice('');setError('');
     try{
@@ -279,8 +283,9 @@ export function SharedImageSettings({onRead}:{onRead:(value:SharedImageDefaults)
   const route=value?sharedRoute(value):null;
   return <form className="route-form" onSubmit={event=>void save(event)}>
     {loading&&<p role="status">正在读取全局图片设置…</p>}
-    {route&&<fieldset disabled={loading||saving} className="route-form">
-      <legend>全局图片设置 · 封面和截图共享</legend>
+    {value&&route&&<fieldset disabled={loading||saving} className="route-form">
+      <legend>全局图片设置 · 封面和截图共用</legend>
+      <small>视频上传到 Bunny Stream</small>
       <ImageRouteFields value={route} onChange={next=>setValue({...value,cover:next,shots:{...next}})}/>
       <Button variant="primary">保存全局图片设置</Button>
     </fieldset>}

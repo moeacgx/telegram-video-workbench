@@ -12,7 +12,7 @@ export type PublishStep={
   recoveryAction:Recovery|null;progress:{offset?:number;uploaded_bytes?:number;size?:number;encode_progress?:number};
 };
 export type PublishEpisode={id:string;number:number;title:string;assetId:string;originalCacheUrl:string};
-type ImageIdentity={id:string;imageId:string;position:number|null;mode:'r2'|'site'};
+type ImageIdentity={directory?:string|null;quality?:number|null;id:string;imageId:string;position:number|null;mode:'r2'|'site'};
 export type PublishImage=ImageIdentity & (
   |{mode:'r2';bucket:string;objectKey:string;url:string;uploadField:null;mayBeVisibleBeforePublication:true}
   |{mode:'site';bucket:null;objectKey:null;url:null;uploadField:'coverFile'|'screenshotFiles';mayBeVisibleBeforePublication:false}

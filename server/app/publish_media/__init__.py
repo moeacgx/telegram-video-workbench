@@ -1,7 +1,7 @@
 """执行已领取的媒体步骤，返回供 JobService 写入的回执或状态。"""
 from __future__ import annotations
 
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from io import BytesIO, SEEK_END
 from typing import BinaryIO
 
@@ -87,16 +87,20 @@ class PublishMedia:
         if file is not None:
             file.seek(0)
             raw = file.read()
-            source_type = sniff(raw[:12])
-            if image.webp_quality and source_type != 'image/webp':
-                raw = encode_webp(raw, image.webp_quality)
-                file = BytesIO(raw)
+            source_type = sniff(raw)
+            if not source_type or (image.origin and image.origin.image_sha256 != sha256(raw).hexdigest()):
+                return self._mismatch(claim)
+            # 站点托管先校验源文件，构造表单时再编码。R2 在写对象之前编码。
+            if image.webp_quality and image.mode == 'site':
+                return MediaResult.success(attachment_id=str(image.attachment_id), checksum=sha256(raw).hexdigest())
+            if image.webp_quality:
+                try:
+                    raw = encode_webp(raw, image.webp_quality)
+                except ValueError as exc:
+                    return MediaResult('retry', reason=str(exc))
             elif source_type != content_type:
-                if claim.action == 'execute':
-                    return self._mismatch(claim)
-                file = None
-            else:
-                file = BytesIO(raw)
+                return self._mismatch(claim)
+            file = BytesIO(raw)
         checksum = image.origin.image_sha256 if image.origin and not image.webp_quality else None
         info = self._object_info(claim, file, content_type, checksum=checksum)
         if info is None and claim.action == 'reconcile' and file is not None:

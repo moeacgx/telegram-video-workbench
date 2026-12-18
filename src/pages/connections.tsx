@@ -17,7 +17,7 @@ const labels:Record<string,string>={
   pending:'已交给发布进程，稍后刷新连接状态查看结果。',disabled:'上次未完成读桶检查，请重新检查连接。',
   offline:'发布已启用但无有效心跳。请检查 publish 服务后重试。',stale:'发布进程尚未加载本次保存，稍后重试。',
   mismatch:'发布进程的 R2 目标与当前配置不一致，请核对账户和桶。',worker_keys:'发布进程缺少 R2 凭据，请核对部署配置。',
-  unused:'未使用图片桶，无需检查。',bucket:'请保存有效的桶名。',domain:'请保存图片的 HTTPS 展示域名。',same_bucket:'图片桶配置无效。',
+  unused:'未使用图片桶，无需检查。',bucket:'请保存有效的桶名。',domain:'请保存图片的 HTTPS 展示域名。',same_bucket:'请单独选择可公开访问的图片桶。',
   account:'请保存 32 位小写十六进制 R2 账户 ID。',r2_keys:'请补齐 R2 Access Key ID 和 Secret Access Key。',
   site_url:'请保存 HTTPS 站点源地址，不含路径。',library:'请保存数字视频库 ID。',directory_key:'操作密钥未登记，请填写憋佬仔站点操作令牌或 Bunny 视频库 API key。',
   key_unavailable:'工作台无法解密已保存的目录凭据，请核对配置密钥版本。',auth:'上游返回 HTTP 401，凭据未获接受，请核对当前服务的凭据是否有效。',
@@ -45,7 +45,7 @@ function imageHost(input:string){
     return ascii.length<=253&&ascii.includes('.')&&!/\.\d+$/.test(ascii)&&ascii.split('.').every(part=>dnsLabel.test(part))?ascii:'';
   }catch{return ''}
 }
-function r2State(saved:ServiceStatus['values'],original?:R2Draft,image?:R2Draft){
+function r2State(saved:ServiceStatus['values'],image?:R2Draft){
   const pictures=saved.r2_image_bucket.trim();
   const publicBucket=image?.bucket??pictures;
   const domain=image?.domain??saved.r2_image_domain.trim();
@@ -57,7 +57,6 @@ function r2State(saved:ServiceStatus['values'],original?:R2Draft,image?:R2Draft)
   ].filter(Boolean).join(' ');
   const missing=domain&&!publicBucket?'请填写图片桶。':publicBucket&&!domain?'请填写公开图片的 HTTPS 展示域名。':'';
   return {
-    original:{dirty:false,error:'',dependency:''},
     image:{dirty:publicBucket!==pictures||(imageHost(domain)||domain)!==(imageHost(saved.r2_image_domain)||saved.r2_image_domain.trim())
       ||(image?.account!==undefined&&image.account!==saved.r2_account.trim())||!!image?.credentials,error:imageErrors,
       dependency:missing}
@@ -86,20 +85,17 @@ function ConnectionForm({section,data,busy,dirty,mark,save,check,validation,depe
     try{await navigator.clipboard.writeText(summary);setCopyNotice('诊断摘要已复制。')}
     catch{setCopyNotice('复制失败，请手动选择诊断号和摘要。')}
   }
-  const result=status==='readable'?(pair?'目录读取成功，未验证写入或发布。':name==='original'?'已读取桶和对象信息，未验证写入。':'已读取桶和对象信息，未验证写入或展示域名。'):
+  const result=status==='readable'?(name==='image'?'图片桶读取成功。':'目录读取成功。'):
     status==='forbidden'?refusedRead(name):labels[status];
   return <form className="route-form" autoComplete="off" onChange={event=>{
     setProblem('');
-    if(pair){mark(true);return}
+    if(name!=='image'){mark(true);return}
     const inputs=new FormData(event.currentTarget),text=(key:string)=>String(inputs.get(key)??'').trim();
-    mark(true,name==='image'?{
+    mark(true,{
       bucket:text('r2_image_bucket'),
       domain:text('r2_image_domain'),
       account:text('r2_account'),
       credentials:['r2_key_id','r2_secret_key'].some(key=>!!inputs.get(key)||inputs.has('clear-'+key)),
-    }:{
-      bucket:text('r2_download_bucket'),account:text('r2_account'),
-      credentials:submitted||[first,second].some(key=>!!inputs.get(key)||inputs.has('clear-'+key))
     });
   }} onSubmit={event=>{
     event.preventDefault();
@@ -128,7 +124,7 @@ function ConnectionForm({section,data,busy,dirty,mark,save,check,validation,depe
           {Boolean(data.configured[first])!==Boolean(data.configured[second])&&<small>请重新填写并保存{sharedLabel}，补齐两项凭据。</small>}
           <small>填写一次即可分别加密保存。留空保留已有凭据。</small>
       </>}
-      {name==='bunny'&&<small>同一把 Bunny Stream API Key 用于读取目录和上传视频，保存时使用字段 bunny_access_key。</small>}
+      {name==='bunny'&&<small>同一把视频库 API Key 用于读取目录和上传视频。</small>}
       {name==='image'&&<small>只配置图片桶和图片展示域名。密钥留空会保留已保存的值。</small>}
       {Object.entries(fields).map(([key,label])=>key in data.configured?(pair?null:<div key={key}>
         <label>{label} · {data.configured[key]?'已配置':'未登记'}<input type="password" autoComplete="new-password" name={key} placeholder="留空保留"/></label>
@@ -169,7 +165,7 @@ export function ConnectionsPage({service}:{service:'site'|'bunny'|'r2'}){
   const [data,setData]=useState<ServiceStatus>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const [dirty,setDirty]=useState<Record<string,boolean>>({}),[versions,setVersions]=useState<Record<string,number>>({});
   const [drafts,setDrafts]=useState<Record<string,R2Draft|undefined>>({});
-  const r2=data&&r2State(data.values,drafts.original,drafts.image);
+  const r2=data&&r2State(data.values,drafts.image);
   function clearDiagnostic(name:string){
     setData(previous=>{
       if(!previous?.diagnostics?.[name])return previous;
@@ -199,8 +195,8 @@ export function ConnectionsPage({service}:{service:'site'|'bunny'|'r2'}){
   return <div className="route-form service-connections-page">
     {service==='r2'&&<p role="status">图片发布使用这里保存的 R2 图片桶连接。</p>}
     <div className="actions">
-      <Button disabled={busy||r2?.original.dirty||r2?.image.dirty||Object.values(dirty).some(Boolean)} onClick={()=>void run(readConnections)}>刷新连接状态</Button>
-      {service==='r2'?<a href="#/settings/media">图片设置</a>:<a href="#/settings/media">图片设置</a>}
+      <Button disabled={busy||r2?.image.dirty||Object.values(dirty).some(Boolean)} onClick={()=>void run(readConnections)}>刷新连接状态</Button>
+      <a href="#/settings/media">图片设置</a>
       {service==='site'&&<><a href="#/settings/stream">Bunny Stream</a><a href="#/settings/telegram">Telegram 与 Bot</a></>}
       <a href="#/settings/operations">运行状态</a>
     </div>

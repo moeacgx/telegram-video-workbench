@@ -109,7 +109,7 @@ class PostgresPublishStore:
         cover, shots = (Jsonb(route) for route in (routes.cover.model_dump(mode='json'), routes.shots.model_dump(mode='json')))
         row = self.conn.execute('''UPDATE publish_image_defaults
             SET revision = revision + CASE WHEN cover = %s AND shots = %s THEN 0 ELSE 1 END,
-                cover = %s, shots = %s
+                cover = %s, shots = %s, route_set_id = NULL
             WHERE singleton AND revision = %s RETURNING revision''', (cover, shots, cover, shots, revision)).fetchone()
         if row is None:
             raise ImageDefaultsConflict

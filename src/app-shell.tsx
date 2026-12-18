@@ -7,13 +7,12 @@ import {rememberPage,titles,writeRoute,type PageId} from './app-routes';
 const groups:[string,PageId[]][]=[
   ['',['overview']],['采集管理',['sources','tasks','intake']],['内容',['library','drafts']],
   ['发布',['publishing/queue','publishing/history']],
-  ['图片设置',['settings/media']],
   ['服务连接',['settings/site','settings/stream','settings/telegram']],
-  ['工作台设置',['telegram/accounts','settings/fields','settings/operations']]
+  ['工作台设置',['settings/media','telegram/accounts','settings/fields','settings/operations']]
 ];
 const icons={
   overview:LayoutDashboard,'telegram/accounts':Users,sources:Radio,tasks:ListChecks,intake:Inbox,library:FolderOpen,drafts:SquarePen,
-  'publishing/queue':Send,'publishing/history':History,'settings/media':Route,
+  'publishing/queue':Send,'publishing/history':History,'settings/media':Route,'settings/buckets':Route,'settings/r2':Route,
   'settings/site':Globe,'settings/stream':Film,'settings/telegram':Bot,'settings/fields':SlidersHorizontal,'settings/operations':Activity
 };
 export function AppShell({page,children,hash='',mediaDirty=false}:{page:PageId;children?:ReactNode;hash?:string;mediaDirty?:boolean}){

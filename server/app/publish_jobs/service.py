@@ -412,6 +412,14 @@ class JobService:
             return snapshot, {step: state.receipt for (key, step), state in states.items()
                               if key == claim.key and _done(state)}
 
+    def previous_site_draft(self, claim: Claim) -> dict | None:
+        # 只有本工作台保存过成功回执的来源才可更新，避免覆盖站点上的其他作品。
+        with self.snapshots.atomic(claim.key.site, claim.key.work_id):
+            _, states, _, _, _ = self._claimed(claim)
+            versions = [(key.version, state.receipt.data) for (key, step), state in states.items()
+                        if key.version < claim.key.version and step.kind == 'site_draft' and _done(state)]
+            return max(versions, key=lambda row: row[0])[1] if versions else None
+
     def site_fence_input(self, claim: Claim) -> dict[str, JsonValue] | None:
         with self.snapshots.atomic(claim.key.site, claim.key.work_id):
             snapshot, states, _, state, _ = self._claimed(claim)
@@ -712,10 +720,7 @@ class JobService:
             steps = [_s('site_draft')]
             if snapshot.download_bucket:
                 steps.extend(_s('download', e.episode_id) for e in snapshot.episodes)
-            evidence = publication_evidence(snapshot, {step: states[claim.key, step].receipt for step in steps})
-            evidence['downloadMode'] = 'r2' if snapshot.download_bucket else 'none'
-            evidence['downloads'] = evidence.get('downloads', [])
-            return evidence
+            return publication_evidence(snapshot, {step: states[claim.key, step].receipt for step in steps})
 
 
 def _done(state: StepState | None) -> bool:

@@ -3,7 +3,9 @@ from uuid import UUID
 from hashlib import sha256
 from urllib.parse import quote
 
-from .publish_jobs.snapshot import Settings, Storage
+import re
+
+from .publish_jobs.snapshot import Settings, Storage, image_domain, r2_bucket
 from .publish_runtime import freeze_settings
 from .r2_store import catalog, grants, permitted
 
@@ -16,25 +18,13 @@ def require_delivery_mode(config, make_public):
         raise ValueError(GATEWAY_DRAFT_BLOCKER)
 
 
-def has_original_writer(base):
-    from .db import connect
-    from .r2_vault import credentials
-    with connect(base.database_url) as conn:
-        rows = conn.execute('''SELECT t.access,t.domain,b.name,x.credential_ref,x.cleared
-            FROM r2_targets t JOIN r2_buckets b ON t.bucket_id=b.id JOIN r2_accounts a ON a.id=b.account_id
-            JOIN LATERAL (SELECT credential_ref,cleared FROM r2_credential_bindings WHERE bucket_id=b.id
-                AND purpose='original_write' ORDER BY revision DESC LIMIT 1) x ON true
-            WHERE a.provider_account=%s AND b.name=%s''',(base.r2_account,base.r2_download_bucket)).fetchall()
-    evidence = grants()
-    for row in rows:
-        grant = evidence.get(row['credential_ref'])
-        if not row['cleared'] and permitted(grant,base.r2_account,'original_write',row):
-            try:
-                credentials(grant,base)
-                return True
-            except Exception:
-                continue
-    return False
+def image_connection(base):
+    if not re.fullmatch(r'[a-f0-9]{32}', base.r2_account or ''):
+        raise ValueError('请在 R2 图片连接中填写账户 ID。')
+    bucket = r2_bucket(base.r2_image_bucket)
+    if not bucket or bucket == base.r2_download_bucket:
+        raise ValueError('请在 R2 图片连接中设置可公开访问的图片桶。')
+    return base.r2_account, bucket, image_domain(base.r2_image_domain)
 
 
 def client_factory(base):
@@ -48,10 +38,9 @@ def client_factory(base):
             if not valid_job(conn,snapshot,base):
                 raise ValueError('冻结的存储身份无法核验。')
             target = image.storage if image else snapshot.storage
-            if image is not None and target is None and snapshot.image_account and snapshot.image_bucket:
+            if image is not None and target is None and not snapshot.download_bucket:
                 import boto3
                 from botocore.config import Config
-                from .publish_media.r2 import R2Media, S3R2Client
                 if not base.r2_key_id or not base.r2_secret_key:
                     raise ValueError('R2 图片上传密钥尚未配置。')
                 s3 = boto3.client(
@@ -114,29 +103,22 @@ def resolve(conn, base, key, draft, defaults, revision, intent=None):
         config = Settings.model_validate(intent['storage_plan'])
         if config.publication_id != publication_id(key) or config.bunny_library != base.bunny_library:
             raise ValueError('准备阶段的发布身份已变化。')
-        for item in (config.storage,*config.image_targets.values()):
-            checked(conn,item)
+        if config.storage:
+            checked(conn, config.storage)
     else:
-        images = {}
-        needs_r2 = any(((draft.routes and getattr(draft.routes,role)) or getattr(defaults,role)).mode == 'r2'
-                       for role in ('cover','shots'))
-        view = catalog(conn,base.service_revision) if needs_r2 else None
-        if needs_r2 and (not view or view['defaultsRevision'] != revision):
-            raise ValueError('请先在全局图片设置中核对并保存 R2 图片桶。')
-        for role in ('cover','shots'):
-            pick = (draft.routes and getattr(draft.routes,role)) or getattr(defaults,role)
-            if pick.mode == 'r2':
-                tid = pick.targetId
-                if not tid:
-                    legacy = conn.execute('SELECT image_target FROM r2_legacy').fetchone()
-                    tid = legacy['image_target'] if legacy else None
-                if tid:
-                    images['shot' if role == 'shots' else role] = target_for(view,tid,role)
-                elif not base.r2_account or not base.r2_image_bucket or not base.r2_image_domain:
-                    raise ValueError('请先保存 R2 图片账户、图片桶和 HTTPS 展示域名。')
-        config = freeze_settings(base,defaults,revision).model_copy(update=dict(
-            storage=None, route_set_id=None, download_bucket=None, image_targets=images,
-            publication_id=publication_id(key)))
+        config = freeze_settings(base, defaults, revision).model_copy(update={'publication_id': publication_id(key)})
+        for role in ('cover', 'shots'):
+            pick = (draft.routes and getattr(draft.routes, role)) or getattr(defaults, role)
+            if pick.mode != 'r2' or (role == 'shots' and not draft.frames):
+                continue
+            if pick.targetId:
+                # 老作品显式指定的桶必须仍属于原授权；新选择直接使用图片连接。
+                view = catalog(conn, base.service_revision)
+                target = target_for(view, pick.targetId, role)
+                config.image_targets['shot' if role == 'shots' else role] = target
+            else:
+                account, bucket, domain = image_connection(base)
+                config = config.model_copy(update={'image_account': account, 'image_bucket': bucket, 'image_domain': domain})
     if config.download_bucket:
         if not config.storage or (config.storage.account,config.download_bucket) != (base.r2_account,base.r2_download_bucket):
             raise ValueError('站点未核验该原片账户端点及下载桶，不能按当前下载合同发布。')
@@ -218,13 +200,17 @@ def valid_job(conn,snapshot,base):
             if not image.object_key or any(part in ('','.','..') or any(ch in part for ch in '\\%?#') for part in image.object_key.split('/') ):
                 return False
             target = image.storage
-            if target is None:
-                if (snapshot.image_account, snapshot.image_bucket, snapshot.image_domain) != (
-                        base.r2_account, image.bucket, image.domain):
+            if target is None and not snapshot.download_bucket:
+                if image_connection(base) != (snapshot.image_account, image.bucket, image.domain):
                     return False
-                if image.url != 'https://' + image.domain + '/' + quote(image.object_key,safe='/'):
+                if (image.bucket, image.domain) != (snapshot.image_bucket, snapshot.image_domain):
+                    return False
+                if image.object_key != f'{image.upload_directory}/{image.upload_name}':
+                    return False
+                if image.url != 'https://' + image.domain + '/' + quote(image.object_key, safe='/'):
                     return False
                 continue
+            target = target or historical(conn, snapshot, image)
             if (target.bucket,target.domain,target.purpose) != (image.bucket,image.domain,'image_write'):
                 return False
             if target.access == 'public' and video is not None and (target.account,target.bucket) == (video.account,video.bucket):

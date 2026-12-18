@@ -102,7 +102,7 @@ export function EpisodeSteps({episode,steps,disabled,onRecover,onFence}:{episode
     {open&&needsCache&&(cacheId
       ?<OriginalCache {...{state,start,disabled}}/>
       :<p>服务端尚未提供此分集的原片缓存入口。</p>)}
-    <ul>{steps.filter(step=>step.kind!=='r2_original'&&step.kind!=='download').map(step=><StepLine key={step.kind} {...{step,disabled,onRecover,onFence}} originalReady={!!cacheId&&state.kind==='cached'}/>)}</ul>
+    <ul>{steps.map(step=><StepLine key={step.kind} {...{step,disabled,onRecover,onFence}} originalReady={!!cacheId&&state.kind==='cached'}/>)}</ul>
   </details>;
 }
 
@@ -114,7 +114,7 @@ function ImageTarget({image,verified=false}:{image:PlannedImage;verified?:boolea
       <p>对象键 <code>{image.objectKey}</code></p>
       <p>公开地址 <code>{image.url}</code></p>
       {verified&&isPublicImageUrl(image.url)&&<p><a href={image.url} target="_blank" rel="noreferrer">查看已核验图片</a></p>}
-    </>:<p>站点上传字段 <code>{image.uploadField}</code></p>}
+    </>:<p>站点图片目录 <code>{image.directory??'站点默认'}</code>{image.quality&&' · WebP '+image.quality}</p>}
   </>;
 }
 
@@ -332,7 +332,7 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
       {!!blockers?.length&&<ul className="publish-checklist" role="alert">
         {blockers.map((reason,i)=><li key={`${i}:${reason}`}>{reason}</li>)}
       </ul>}
-      {job.sourceDateUnsynced&&<p>源内容更新日已保留在工作台，等待站点同步。</p>}
+      {job.sourceDateUnsynced&&<p>源内容更新日已保存在工作台。</p>}
       {job.published&&job.workUrl&&<a href={job.workUrl} target="_blank" rel="noreferrer">打开站点作品</a>}
       {job.episodes.map(episode=><EpisodeSteps key={`${job.version}:${episode.id}`} episode={episode}
         steps={job.steps.filter(step=>step.subject===episode.id&&step.kind!=='image')} disabled={blocked} onRecover={recover} onFence={fence}/>)}
@@ -397,7 +397,7 @@ export function CapabilityNotice(){
   },[]);
   if(error)return <p role="alert">无法读取当前发布能力。{error}</p>;
   if(!capability)return <p role="status">正在读取发布能力…</p>;
-  if(capability.ready)return <p role="status">发布进程与站点合同已就绪。提交后视频会上传到 Bunny，后台会核验图片去向。</p>;
+  if(capability.ready)return <p role="status">发布进程已就绪。提交后会核对站点权限、Bunny 视频和图片去向。</p>;
   return <div role="status"><PublishBlockers capability={capability}/></div>;
 }
 

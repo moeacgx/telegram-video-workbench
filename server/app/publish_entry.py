@@ -108,10 +108,6 @@ def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteAc
     if stop.is_set():
         return
     missing = missing_config(settings)
-    from .r2_resolver import has_original_writer
-    bound_writer = services is not None and has_original_writer(settings)
-    if bound_writer:
-        missing = [name for name in missing if name not in ('R2 访问密钥 ID','R2 访问密钥')]
     target = PublishTarget.from_settings(settings)
     evidence_path = os.environ.get('WVB_SITE_PUBLICATION_EVIDENCE_FILE') or '/etc/wvb/publication-evidence/capabilities.json'
     production = site is None
@@ -127,9 +123,21 @@ def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteAc
 
     def capability():
         current = read_deployment_capabilities(evidence_path, target, settings) if production else verified
+        if production:
+            # 通用脚本接口在每次提交时读取来源并核对权限。历史接口只用于原有任务。
+            ready = not missing and site is not None
+            return PublishCapability(protocol=2, target=target, configured=ready,
+                                     r2_account=settings.r2_account,
+                                     r2_credentials=bool(settings.r2_key_id and settings.r2_secret_key),
+                                     revision=settings.service_revision, missing=tuple(missing),
+                                     draft=ready, publication=ready,
+                                     download=bool(ready and current.download_registration and current.draft
+                                                   and current.publication and verified == current),
+                                     write_fence=bool(current.write_fence and verified == current),
+                                     url_routes={('site', 'r2'), ('r2', 'site'), ('r2', 'r2')} if ready else ())
         return PublishCapability(target=target, configured=not missing,
                                  r2_account=settings.r2_account if 'R2 账户 ID' not in missing else None,
-                                 r2_credentials=bound_writer or bool(settings.r2_key_id and settings.r2_secret_key),
+                                 r2_credentials=bool(settings.r2_key_id and settings.r2_secret_key),
                                  revision=settings.service_revision, missing=tuple(missing),
                                  draft=(not production or current.draft) and getattr(site, 'draft_enabled', False) is True,
                                  download=(not production or current.download_registration) and getattr(site, 'download_enabled', False) is True,

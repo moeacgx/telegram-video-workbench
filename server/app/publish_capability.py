@@ -34,7 +34,7 @@ class PublishTarget(BaseModel):
         except ValueError:
             domain = None
         return cls(site=site_origin(settings.site_base_url), bunny_library=settings.bunny_library,
-                   download_bucket=None, image_bucket=r2_bucket(settings.r2_image_bucket),
+                   download_bucket=r2_bucket(settings.r2_download_bucket), image_bucket=r2_bucket(settings.r2_image_bucket),
                    image_domain=domain)
 
     @property
@@ -45,7 +45,7 @@ class PublishTarget(BaseModel):
 class PublishCapability(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
-    protocol: Literal[1] = 1
+    protocol: Literal[1, 2] = 1
     revision: int = Field(default=0,ge=0)
     missing: tuple[str,...] = ()
     r2_account: str | None = None
@@ -78,14 +78,9 @@ class SiteDeploymentEvidence(BaseModel):
 
     def capabilities(self, target: PublishTarget, settings: Settings) -> SiteCapabilities:
         fingerprint = sha256((settings.site_script_token or '').encode()).hexdigest()
-        same_target = (
-            self.target.site == target.site
-            and self.target.bunny_library == target.bunny_library
-            and (target.download_bucket is None or self.target.download_bucket == target.download_bucket)
-        )
-        if (not same_target or self.valid_until <= datetime.now(UTC) or not settings.site_script_token
+        if (self.target != target or self.valid_until <= datetime.now(UTC) or not settings.site_script_token
                 or not compare_digest(self.script_token_sha256, fingerprint)
-                or (settings.r2_account and self.original_endpoint != original_endpoint(settings))):
+                or self.original_endpoint != original_endpoint(settings)):
             return SiteCapabilities()
         return SiteCapabilities(draft=bool(self.draft), download_registration=bool(self.download),
                                 publication=bool(self.publication), write_fence=bool(self.write_fence and self.owner_key_id),
@@ -123,9 +118,7 @@ class PublishAccess:
         if self.revision!=self.worker.revision:
             return ['发布进程尚未确认当前服务配置修订。']
         if self.worker.target.base != self.target.base:
-            return ['API 与发布进程的站点、Bunny 库或私有原片桶配置不一致。']
-        if self.r2_account and self.worker.r2_account and self.r2_account!=self.worker.r2_account:
-            return ['API 与发布进程的 R2 账户不一致。']
+            return ['API 与发布进程的站点或 Bunny 库配置不一致。']
         if not self.worker.configured:
             if self.worker.missing:
                 return ['发布进程缺少：'+name for name in self.worker.missing]
@@ -138,8 +131,12 @@ class PublishAccess:
     def contract(self) -> list[str]:
         if self.worker is None or self.worker.target.base != self.target.base:
             return []
+        if self.worker.protocol == 2:
+            if self.worker.configured and not (self.worker.draft and self.worker.publication):
+                return ['发布进程尚未加载视频发布接口。']
+            return []
         return [reason for confirmed, reason in ((self.worker.draft, DRAFT_BLOCKER),
-                (self.worker.publication, PUBLICATION_BLOCKER)) if not confirmed]
+                (self.worker.download, DOWNLOAD_BLOCKER), (self.worker.publication, PUBLICATION_BLOCKER)) if not confirmed]
 
     @property
     def confirmed_url_routes(self) -> list[ImageRoutes]:
@@ -154,6 +151,11 @@ class PublishAccess:
         if 'r2' not in routes or self.worker is None or self.worker.target.base != self.target.base:
             return []
         problems = []
+        if any(i.mode == 'r2' and i.storage is None for i in images):
+            if not self.worker.r2_credentials:
+                problems.append('请在 R2 图片连接中保存 Access Key ID 和 Secret Access Key。')
+            if self.r2_account and self.worker.r2_account != self.r2_account:
+                problems.append('发布进程正在更新 R2 图片账户，请稍后重试。')
         if any(not all((image.bucket, image.domain, image.object_key, image.url))
                or (image.storage is None and (image.bucket == self.worker.target.download_bucket
                    or (image.bucket, image.domain) != (self.worker.target.image_bucket, self.worker.target.image_domain)))
@@ -164,15 +166,16 @@ class PublishAccess:
                        and image.bucket==self.worker.target.download_bucket)))
                for image in images if image.mode == 'r2'):
             problems.append('冻结图片的 R2 桶或展示域名与发布进程配置不一致。')
-        if routes not in self.worker.url_routes and any(
-                image.mode == 'r2' and image.storage is not None for image in images):
+        if routes not in self.worker.url_routes:
             problems.append('站点尚未核验当前封面与截图的图片组合。')
         return problems
 
     def snapshot_blockers(self, snapshot: FrozenSnapshot) -> list[str]:
         if (snapshot.key.site, snapshot.bunny_library) != self.target.base:
             return ['该版本冻结的发布站点或 Bunny 库与当前配置不一致。']
-        if snapshot.download_bucket and self.target.download_bucket not in (None, snapshot.download_bucket):
+        if self.worker and self.worker.protocol == 2 and snapshot.download_bucket and not self.worker.download:
+            return ['旧任务使用历史原片下载接口，请保存新版本后按 Bunny 流程提交。']
+        if snapshot.download_bucket and self.target.download_bucket != snapshot.download_bucket:
             return ['该版本冻结的私有原片桶与当前配置不一致。']
         if not snapshot.bunny_collection_id:
             return ['该历史版本没有冻结 Bunny 目录。请选择目录后保存并确认新版本。']
