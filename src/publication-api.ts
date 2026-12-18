@@ -37,7 +37,8 @@ export type Preflight={
 export type PublishCapability={site:string|null;enabled:boolean;serviceRevision:number;ready:boolean;configurationMissing:string[];contractBlockers:string[]};
 export type Preparation={version:number;state:'idle'|'active'|'failed'|'submitted';site?:string;makePublic?:boolean;stage?:string;error?:string};
 export type PendingPreparation=Preparation&{slot:string;title:string;waitingFor?:string|null;
-  originalState?:'queued'|'claimed'|'ready'|'failed'|null};
+  download?:{state:'queued'|'claimed'|'ready'|'failed';downloadedBytes:number;downloadSize:number|null;
+    downloadStartedAt:string|null;downloadUpdatedAt:string|null;downloadSpeedBps:number|null}|null};
 export const listPreparations=(site:string,signal:AbortSignal)=>
   request<{items:PendingPreparation[]}>(`${prefix}/local-preparations?${new URLSearchParams({frozenSite:site})}`,signal);
 export const readPreparation=(id:string,version:number,signal:AbortSignal)=>

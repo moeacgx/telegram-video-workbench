@@ -241,6 +241,8 @@ class PgOriginalJobs:
             self.conn.execute(
                 'INSERT INTO telegram_original_jobs (asset_id) SELECT id FROM intake_assets WHERE id=%s AND trashed_at IS NULL '
                 "ON CONFLICT (asset_id) DO UPDATE SET state = 'queued', attempts = 0, available_at = now(), error = NULL "
+                ', downloaded_bytes = 0, downloaded_size = NULL, download_started_at = NULL, '
+                'download_updated_at = NULL, download_speed_bps = NULL '
                 "WHERE telegram_original_jobs.state IN ('ready', 'failed', 'missing')", (asset_id,))
             return self.get(asset_id)
 
@@ -270,9 +272,25 @@ class PgOriginalJobs:
         return self._update(job, 'verified = %s, lease_until = clock_timestamp() + make_interval(secs => %s)',
                             (Jsonb(verified), LEASE_SECONDS))
 
+    def progress(self, job, downloaded_bytes, downloaded_size, speed_bps):
+        return self._update(
+            job,
+            'downloaded_bytes = %s, downloaded_size = %s, '
+            'download_started_at = COALESCE(download_started_at, clock_timestamp()), '
+            'download_updated_at = clock_timestamp(), download_speed_bps = %s',
+            (downloaded_bytes, downloaded_size, speed_bps),
+        )
+
     def finish(self, job, state, error=None, retry_after=RECHECK_SECONDS):
-        return self._update(job, 'state = %s, error = %s, lease_token = NULL, lease_until = NULL, '
-                            'available_at = clock_timestamp() + make_interval(secs => %s)', (state, error, retry_after))
+        return self._update(
+            job,
+            'state = %s, error = %s, lease_token = NULL, lease_until = NULL, '
+            'available_at = clock_timestamp() + make_interval(secs => %s), '
+            'download_updated_at = clock_timestamp(), download_speed_bps = NULL, '
+            'downloaded_bytes = CASE WHEN %s = \'ready\' THEN downloaded_bytes ELSE 0 END, '
+            'downloaded_size = CASE WHEN %s = \'ready\' THEN downloaded_size ELSE NULL END',
+            (state, error, retry_after, state, state),
+        )
 
     def lock_asset(self, asset_id):
         # 会话锁覆盖暂存文件与最终文件，连接关闭后自动释放。

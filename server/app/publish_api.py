@@ -227,7 +227,15 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         with db() as conn:
             rows = conn.execute('''SELECT d.slot,d.title,p.state,p.stage,p.version,p.error,p.make_public AS "makePublic",
                                           p.waiting_for::text AS "waitingFor",
-                                          (SELECT j.state FROM telegram_original_jobs j WHERE j.asset_id=p.waiting_for) AS "originalState"
+                                          (SELECT jsonb_build_object(
+                                              'state', j.state,
+                                              'downloadedBytes', j.downloaded_bytes,
+                                              'downloadSize', j.downloaded_size,
+                                              'downloadStartedAt', j.download_started_at,
+                                              'downloadUpdatedAt', j.download_updated_at,
+                                              'downloadSpeedBps', j.download_speed_bps
+                                           )
+                                             FROM telegram_original_jobs j WHERE j.asset_id=p.waiting_for) AS "download"
                                    ''' + store.CURRENT_PREPARATIONS +
                                 ' AND p.site=%s ORDER BY p.due DESC', (frozenSite,))
             return {'items': rows.fetchall()}

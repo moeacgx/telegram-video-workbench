@@ -329,7 +329,8 @@ async def work_original(jobs, job, relay, registry, access, choice, cache, *, st
         async def download(open_media):
             require_lease()
             await fill(cache, open_media, relay, target, verified, save, check_lease=require_lease,
-                       frozen=frozen, guard=guard)
+                       frozen=frozen, guard=guard,
+                       progress=lambda downloaded, size, speed: jobs.progress(job, downloaded, size, speed))
 
         await access.cache(access.candidates(choice, target), relay, target, verified, download)
 

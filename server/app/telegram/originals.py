@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import os
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -286,7 +287,8 @@ async def relay_document(tg, relay, target, *, bot=False):
 
 
 async def cache_original(cache: CacheDirLocator, open_media, relay, target, verified, save, *,
-                         probe=video_timeline_ms, check_lease=lambda: None, frozen=None, guard=lambda _: nullcontext()):
+                         probe=video_timeline_ms, check_lease=lambda: None, frozen=None, guard=lambda _: nullcontext(),
+                         progress=None):
     """调用方持有素材锁。先记录核验凭据，再原子公开文件，允许重启沿用暂存文件。"""
     asset = target.asset
     cache.root.mkdir(parents=True, exist_ok=True)
@@ -329,15 +331,19 @@ async def cache_original(cache: CacheDirLocator, open_media, relay, target, veri
             raise CacheBusy('其他原片正在写入缓存，请稍后重试。')
         with quota_lock:
             await _download_to_cache(cache, metadata, stream, relay, target, verified, expected, save,
-                                     staging, before, probe, check_lease, guard)
+                                     staging, before, probe, check_lease, guard, progress)
 
 
 async def _download_to_cache(cache, metadata, stream, relay, target, verified, expected, save,
-                             staging, before, probe, check_lease, guard):
+                             staging, before, probe, check_lease, guard, progress):
     asset = target.asset
     checksum, written, created, saved = sha256(), 0, False, False
     try:
         size = metadata.size
+        started = time.monotonic()
+        last_report = started - 1
+        if progress is not None:
+            progress(0, size, 0)
         if expected.get('size', size) != size or (verified and
                 verified.get('document_id', metadata.document_id) != metadata.document_id):
             raise CacheConflict('重取的中转文档与已固定原片的标识或大小不符。')
@@ -354,6 +360,11 @@ async def _download_to_cache(cache, metadata, stream, relay, target, verified, e
                     raise CacheRejected('下载的数据超过中转消息标明的字节数。')
                 checksum.update(chunk)
                 file.write(chunk)
+                now = time.monotonic()
+                if progress is not None and (now - last_report >= 1 or written == size):
+                    speed = int(written / max(now - started, 0.001))
+                    progress(written, size, speed)
+                    last_report = now
             if written != size:
                 raise CacheRejected('原片下载未达到中转消息标明的字节数。')
             file.flush()
