@@ -203,6 +203,10 @@ main{max-width:1560px;margin:0 auto;padding:20px max(18px,calc((100vw - 1560px)/
 .editor-group :where(section,div,label,details,aside){min-width:0}
 .editor-group .inspector-body{grid-template-columns:minmax(0,1fr);padding:0}
 .editor-group .inspector-body label{font-size:13px}
+.work-title{display:grid;gap:7px}
+.work-title>small{color:var(--ink-3);font-size:12px;line-height:1.6}
+.title-shortcuts{display:flex;flex-wrap:wrap;gap:6px}
+.title-shortcuts .button.small{max-width:100%;white-space:normal;overflow-wrap:anywhere;padding:4px 8px}
 .editor-group .section-title{min-height:30px;padding:0;margin-bottom:8px;border:0}
 .editor-group .section-title h2{padding:0;font-size:14px}
 .editor-group summary{font-size:13px;color:var(--ink-2);padding:6px 0;cursor:pointer;list-style:revert}

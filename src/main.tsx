@@ -32,6 +32,8 @@ import type {SharedImageDefaults} from './publication-api';
 import {PublishOptions,PushSettings,selectedSiteOptions,useBunnyDirectory,useSiteDirectory} from './push';
 import {PointInput,PointSource,useTimepoints,type PointInputs} from './timepoints';
 import {AssetTitleEditor,AssetTitleStatus} from './asset-title';
+import {WorkTitleInput} from './work-title-input';
+import {workTitleParts} from './work-title';
 import {AssetFieldsEditor} from './asset-fields-editor';
 import {FieldRulesBatch,FieldRulesSettings} from './field-rules';
 import {latestAssetTitle,startAssetTitleRequest,updateKnownAssetTitle} from './asset-title-state';
@@ -682,7 +684,15 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
   const routes=server?null:summarizeDestination(D,settings);
   const imageSettings=server?sharedSettings:settings;
   const siteDirectory=useSiteDirectory(server);
-  const bunny=useBunnyDirectory(server,D,siteDirectory);
+  const original=single?current?.sourceText?.trim().split(/\r?\n/,1)[0]??'':'';
+  const assetTitle=single?current?.title??'':'';
+  const initialTitle=single?ep?.title??'':'';
+  const openedTitle=useRef(D.title);
+  const parts=workTitleParts([original,assetTitle,initialTitle,openedTitle.current]);
+  const sourceTitle=parts.author?'#'+parts.author:original||initialTitle||assetTitle;
+  const bunny=useBunnyDirectory(server,D,siteDirectory,sourceTitle);
+  const fields=selectedSiteOptions(D.metadata,siteDirectory);
+  const selectedNames=(key:string)=>fields.find(field=>field.key===key)?.activeNames??[];
   const [readingImages,setReadingImages]=useState(false);
   const [dropZone,setDropZone]=useState('');
   const imageOperation=useRef(false),alive=useRef(true),latest=useRef(D);
@@ -692,7 +702,7 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
   const shotsInput=useRef<HTMLInputElement>(null),posterInput=useRef<HTMLInputElement>(null);
   const pickerEpisode=useRef('');
   const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,save,savedVersion,dirty,publicMode,choosePublicMode,
-    review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields:selectedSiteOptions(D.metadata,siteDirectory)},
+    review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields},
     busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive,onQueued,onSubmitted});
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
@@ -825,7 +835,10 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
         <section inert={busy}>
           <div className="section-title"><SlidersHorizontal size={15}/><h2>作品资料</h2></div>
           <div className="inspector-body">
-            <label>{single?'作品标题':'合集标题'}<input value={D.title} disabled={busy} onChange={e=>edit({title:e.target.value})}/></label>
+            {single?<WorkTitleInput key={D.id} title={D.title} busy={busy} original={original} parts={parts}
+              duration={current?.duration} onChange={title=>edit({title})}
+              people={selectedNames('person')} outfits={selectedNames('outfit')}/>:
+              <label>合集标题<input value={D.title} disabled={busy} onChange={e=>edit({title:e.target.value})}/></label>}
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
             <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片</small></span></Button>

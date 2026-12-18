@@ -4,6 +4,7 @@ import fixture from '../server/app/mock_metadata.json?raw';
 import bunnyFixture from '../server/app/mock_bunny_collections.json';
 import type {Draft} from './model';
 import {matchBunnyTitle,searchText,type BunnyDirectory,type BunnyRow} from './bunny';
+import {isVideoFilename} from './work-title';
 import type {BunnyRoute} from './routes';
 import {Button,Modal} from './ui';
 
@@ -77,8 +78,12 @@ export function selectedSiteOptions(ids:SiteIds={},site:SiteDirectory){
   return dimensionRows(ids,dimensions,true).flatMap(d=>{
     const selected=chosen(d,ids);
     if(!selected.length)return [];
-    const names=new Map(d.options.map(option=>[option.id,option.name]));
-    return [{name:d.name,values:selected.map(id=>names.get(id)??`ID ${id}`)}];
+    const options=new Map(d.options.map(option=>[option.id,option]));
+    const activeNames=selected.flatMap(id=>{
+      const option=options.get(id);
+      return d.isActive&&option?.isActive?[option.name]:[];
+    });
+    return [{key:d.key,name:d.name,activeNames,values:selected.map(id=>options.get(id)?.name??`ID ${id}`)}];
   });
 }
 
@@ -149,7 +154,7 @@ async function pullBunny(server:boolean,person?:Option):Promise<BunnyDirectory>{
   return {...base,mappings:localMappings(),state:'matched',collectionId:exact[0].id};
 }
 
-export function useBunnyDirectory(server:boolean,draft:Draft,{directory}:SiteDirectory){
+export function useBunnyDirectory(server:boolean,draft:Draft,{directory}:SiteDirectory,sourceTitle:string){
   const [attempt,setAttempt]=useState(0);
   const [response,setResponse]=useState<{person?:Option;attempt:number;result:Load<BunnyDirectory>}>();
   const people=useMemo(()=>directory.value?.dimensions.find(d=>d.key==='person'&&d.isActive)
@@ -181,9 +186,14 @@ export function useBunnyDirectory(server:boolean,draft:Draft,{directory}:SiteDir
     if(!collection)return '请在「发布选项」选择 Bunny 合集。';
     return '';
   }
-  const match=useMemo(()=>data&&directory.kind!=='loading'?matchBunnyTitle(draft.title,data,people):undefined,
-    [draft.title,data,people,directory.kind]);
-  return {server,people,person,data,result,collection,match,issue:issue(),refresh:()=>setAttempt(n=>n+1)};
+  const match=useMemo(()=>{
+    if(directory.kind==='loading')return;
+    const title=isVideoFilename(draft.title)?'':draft.title;
+    const current=matchBunnyTitle(title,data,people);
+    if(!sourceTitle||current.ambiguous||current.person||current.rows.length)return current;
+    return matchBunnyTitle(sourceTitle,data,people);
+  },[draft.title,sourceTitle,data,people,directory.kind]);
+  return {server,people,person,data,result,collection,match,siteReady:directory.kind==='ready',issue:issue(),refresh:()=>setAttempt(n=>n+1)};
 }
 type BunnyState=ReturnType<typeof useBunnyDirectory>;
 
@@ -200,6 +210,21 @@ function BunnyChoices({draft,edit,busy,bunny}:Pick<OptionsProps,'draft'|'edit'|'
   const term=searchText(query);
   const needsBinding=!!person&&!!data&&!collection;
   const target=match?.target;
+  const autoPerson=useRef<string | undefined>(undefined);
+  const selected=draft.metadata?.personIds;
+  const matchedId=match?.person?.id;
+
+  // 主演独立于视频去向。保留已有选择和编辑明确清空的空数组。
+  useEffect(()=>{
+    if(locked||!match||!bunny.siteReady)return;
+    if(selected && (selected.length!==1||selected[0]!==autoPerson.current)){
+      autoPerson.current=undefined;
+      return;
+    }
+    if(matchedId===selected?.[0])return;
+    autoPerson.current=matchedId;
+    edit({metadata:{...draft.metadata,personIds:matchedId?[matchedId]:undefined}});
+  },[locked,match,matchedId,selected,draft.metadata,edit,bunny.siteReady]);
 
   function changeRoute(route?:BunnyRoute,personId?:string){
     edit({routes:{...draft.routes,bunny:route},bunnyPersonId:personId});

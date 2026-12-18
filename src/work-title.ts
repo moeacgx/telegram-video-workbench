@@ -1,0 +1,48 @@
+const updateDate = /(?<!\d)((?:19|20)\d{2})\s*年\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*日?)?/u;
+const membership = /^(?:s?vip\d*|会员|付费群|付费资源|群内资源)$/iu;
+
+export function titleTags(text: string) {
+  const tags = Array.from(text.matchAll(/#\s*([\p{L}\p{M}\p{N}_-]+)/gu), match => match[1]);
+  return [...new Set(tags.filter(tag => !membership.test(tag) && !/^\d+$/.test(tag)))];
+}
+
+function readSource(text: string) {
+  const line = text.normalize('NFKC').trim().split(/\r?\n/, 1)[0];
+  const formatted = line.match(/^(.{1,48}?)\s+(\d{2}年(?:[1-9]|1[0-2])月作品)/u);
+  if (formatted) return {author: formatted[1], month: formatted[2]};
+  const date = updateDate.exec(line);
+  const head = date ? line.slice(0, date.index) : line;
+  const names = titleTags(head);
+  const plain = head.split(/[【[(#]/u, 1)[0].trim();
+  let author = names.length === 1 ? names[0] : '';
+  if (!names.length && date && /^[\p{L}\p{M}\p{N}_-]{1,48}$/u.test(plain) && !membership.test(plain)) {
+    author = plain;
+  }
+  let month = '';
+  if (date) {
+    const [, year, value, day] = date;
+    const lastDay = new Date(Date.UTC(Number(year), Number(value), 0)).getUTCDate();
+    if (Number(value) >= 1 && Number(value) <= 12 && (!day || Number(day) >= 1 && Number(day) <= lastDay)) {
+      month = year.slice(-2) + '年' + Number(value) + '月作品';
+    }
+  }
+  return {author, month};
+}
+
+// 旧草稿可能只存了文件名，优先从同一条素材的原文恢复博主与年月。
+export function workTitleParts(sources: string[]) {
+  const parts = sources.filter(Boolean).map(readSource);
+  const author = parts.find(part => part.author)?.author || '';
+  const month = parts.find(part => part.month && (!part.author || part.author === author))?.month || '';
+  return {author, month, suggested: author && month ? author + ' ' + month : ''};
+}
+
+export function isUpdateTitle(title: string) {
+  const line = title.normalize('NFKC').trim();
+  const date = updateDate.exec(line);
+  return !!date && line.startsWith('#') && /^\s*更新/u.test(line.slice(date.index + date[0].length));
+}
+
+export function isVideoFilename(title: string) {
+  return /\.(?:mp4|m4v|mov|mkv|webm|avi|ts)$/i.test(title.trim());
+}
