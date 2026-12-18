@@ -519,6 +519,16 @@ function App(){
 
     <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog" label={target?.kind==='single'?'编辑单片':'编辑合集'} description="填写分集时间点和作品资料，保存草稿或提交处理。">
       {draft&&target&&<Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
+        onSubmitted={()=>{
+          editorRequest.current++;
+          const ids=draft.episodes.map(episode=>episode.asset);
+          setPicked(current=>current.filter(id=>!ids.includes(id)));
+          setAssetIds(current=>current.filter(id=>!ids.includes(id)));
+          setTarget(null);setNotice('');setIssue('');setDirty(false);
+          dirtyKeys.current.delete(targetKey(target));
+          refreshAssets();
+          writeRoute('publishing/queue');
+        }}
         onQueued={version=>setServerDrafts(current=>{
           const key=targetKey(target);
           if(current.get(key)?.version!==version)return current;
@@ -650,6 +660,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
 type EditorProps={
   server:boolean;formal:boolean;savedVersion:number|null;
   onQueued:(version:number)=>void;
+  onSubmitted:()=>void;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
   updateAssetTitle:(id:string,title:AssetTitleSnapshot,sourceText:string|null)=>void;
   draft:Draft;target:Target;cardOf:(id:string)=>Card;ep:Draft['episodes'][number]|undefined;number:(id:string)=>number;
@@ -661,7 +672,7 @@ type EditorProps={
   setNotice:(s:string)=>void;setIssue:(s:string)=>void;
   save:(draft:Draft)=>Promise<number|undefined>;
 };
-function Editor({draft:D,target,server,formal,savedVersion,onQueued,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
+function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
   const single=target.kind==='single';
   const current=ep?cardOf(ep.asset):undefined;
   const routes=server?null:summarizeDestination(D,settings);
@@ -678,7 +689,7 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,publicMode,c
   const pickerEpisode=useRef('');
   const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,save,savedVersion,dirty,publicMode,choosePublicMode,
     review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields:selectedSiteOptions(D.metadata,siteDirectory)},
-    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive,onQueued});
+    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,slot:targetKey(target),receive,onQueued,onSubmitted});
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
     if(busy)return;

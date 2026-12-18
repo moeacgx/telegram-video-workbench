@@ -30,7 +30,7 @@ def console_router(db,authorize):
             except (psycopg.Error,HTTPException):
                 sections[key]={'status':'error','message':'此板块暂时无法读取，请重试。'}
         run('videos',lambda c:dict(c.execute("SELECT count(*) AS total,count(*) FILTER(WHERE created_at >= %s AND created_at < %s) AS today "
-                                           "FROM intake_assets WHERE media_kind='video' AND trashed_at IS NULL",(start,end)).fetchone()))
+                                           "FROM intake_assets WHERE media_kind='video' AND trashed_at IS NULL AND submitted_at IS NULL",(start,end)).fetchone()))
         run('drafts',lambda c:dict(c.execute('SELECT count(*) AS pending ' + PENDING_DRAFTS).fetchone()))
         def intake(c):
             counts=dict(c.execute("SELECT count(*) FILTER(WHERE state IN ('queued','claimed')) AS pending,"

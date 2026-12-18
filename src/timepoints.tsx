@@ -17,6 +17,7 @@ type Options={draft:Draft;raw:PointInputs;setRaw:(v:PointInputs)=>void;
   savedVersion:number|null;dirty:boolean;busy:boolean;formal:boolean;defaults?:number;slot:Slot;review:ReviewDetails;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
   onQueued:(version:number)=>void;
+  onSubmitted:()=>void;
   receive:(draft:Draft)=>void};
 
 function PreparationReview({workId,version,makePublic,defaults,serviceRevision,disabled,confirm}:{
@@ -196,6 +197,7 @@ export function useTimepoints(options:Options){
       if(result.state!=='idle')options.onQueued(version);
       setInfo({...result,site:target.site,makePublic:mode});
       setNotice(result.state==='active'?`第 ${version} 版已加入发布队列，正在准备素材。`:`已找到第 ${version} 版原任务，请查看处理状态。`);
+      if(result.state==='active'||result.state==='submitted')options.onSubmitted();
     }catch(e){setIssue((e as Error).message)}
     finally{lock.current=false;setSending(false);setAttempt(n=>n+1)}
   }

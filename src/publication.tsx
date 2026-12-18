@@ -432,6 +432,21 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
     return ()=>request.current?.abort();
   },[frozenSite,stateFilter,history]);
 
+  useEffect(()=>{
+    if(history||!frozenSite||!(preparing.some(task=>task.state==='active')||
+      items.some(job=>!job.published&&job.steps.some(step=>['pending','running','retry'].includes(step.status)))))return;
+    const abort=new AbortController();
+    const timer=window.setInterval(()=>{
+      void Promise.all([listPreparations(frozenSite,abort.signal),listPublishJobs(null,abort.signal,frozenSite,stateFilter)]).then(([result,page])=>{
+        if(abort.signal.aborted)return;
+        setPreparing(result.items.filter(task=>!stateFilter||stateFilter===(task.state==='failed'?'failed':'pending')));
+        setItems(current=>[...page.items,...(next?current.filter(job=>!page.items.some(updated=>updated.workId===job.workId)):[])]);
+        if(!next)setNext(page.next);
+      }).catch(()=>{});
+    },3000);
+    return ()=>{window.clearInterval(timer);abort.abort()};
+  },[frozenSite,history,preparing,items,next,stateFilter]);
+
   async function load(after:string|null){
     request.current?.abort();
     const abort=new AbortController();
@@ -468,13 +483,22 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
       {error&&<div role="alert"><p>本地记录未读到。{error}</p>
         <p>请重读并核对数据库和管理员会话。未读到不代表历史为空，当前发布配置不影响此处的历史读取。</p></div>}
       {!loading&&!error&&!items.length&&!preparing.length&&<p>还没有已确认的发布任务。</p>}
-      {!!preparing.length&&<ul className="route-list">{preparing.map(task=><li key={task.slot}>
-        <strong>{task.title}</strong>
-        <span>第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
-        <p>{task.state==='failed'?'素材准备失败，本版尚未提交到站点。':'正在准备素材，完成后将进入上传流程。'}</p>
-        {task.error&&<PreparationError message={task.error}/>}
-        <Button onClick={()=>writeRoute('library',new URLSearchParams({slot:task.slot}))}>{task.state==='failed'?'打开编辑台重试':'查看处理进度'}</Button>
-      </li>)}</ul>}
+      {!!preparing.length&&<ul className="route-list">{preparing.map(task=>{
+        const progress=task.state==='failed'?'素材准备失败，本版尚未提交到站点。'
+          :task.originalState==='claimed'?'正在下载原片，完成后自动核验。'
+          :task.originalState==='queued'?'原片已加入下载队列，正在等待下载。'
+          :task.originalState==='ready'?'原片已下载，后台正在核验并继续处理。'
+          :task.originalState==='failed'?'原片下载失败，正在更新任务状态。'
+          :task.waitingFor?'正在请求原片，随后会开始下载。'
+          :'后台正在准备素材。';
+        return <li key={task.slot}>
+          <strong>{task.title}</strong>
+          <span>第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
+          <p role={task.state==='failed'?'alert':'status'}>{progress}</p>
+          {task.error&&<PreparationError message={task.error}/>}
+          <Button onClick={()=>writeRoute('library',new URLSearchParams({slot:task.slot}))}>{task.state==='failed'?'打开编辑台重试':'查看处理进度'}</Button>
+        </li>;
+      })}</ul>}
       <ul className="route-list">{items.map(item=><li key={item.workId}>
         <strong>{item.title}</strong><span>第 {item.version} 版 · {getJobStatus(item)}</span>
           {history&&<VersionHistory workId={item.workId} latest={item.version} frozenSite={frozenSite} onSelect={version=>setCurrent({workId:item.workId,version})}/>}
