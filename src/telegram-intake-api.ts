@@ -4,9 +4,8 @@ export const intakeLimit=100;
 export function batchUrl(job:IntakeJob){return '#/library?'+new URLSearchParams({batch:job.id,source:job.source})}
 export function retryIds(job:IntakeJob){
   if(!['failed','finished'].includes(job.state))return [];
-  // Retain the original selection so the Agent can verify whole album receipt
-  // sets. Sending only absent members would silently split an original group.
-  return job.results.some(r=>r.status==='absent')?job.ids:[];
+  const missing=new Set(job.results.filter(r=>r.status==='absent').map(r=>r.messageId));
+  return job.ids.filter(id=>missing.has(id)&&!job.paused?.includes(id));
 }
 export type ManagedSource={id:string;account:string;name:string;peer:string;revision:number;topic?:string|null;topicName?:string|null;kind?:string;forum?:boolean};
 export type DialogChoice={peer:string;name:string;kind:string;forum:boolean;username?:string;canPost?:boolean;applicationRevision?:number;topics?:{id:string;name:string}[]};
@@ -44,8 +43,9 @@ type HistoryPage={source:string;topic?:string;items:HistoryItem[];next:number|nu
 export type IntakeJob={id:string;source:string;ids:number[];state:'queued'|'claimed'|'needs_reconcile'|'failed'|'finished';error:string|null;
   results:{messageId:number;status:string;receipt:string|null;error:string|null}[];receipts:string[];scope?:IntakeScope|null;paused?:number[]};
 export type RelayCheck={last_message_id:number;checked_at:string|null;next_check_at:string;error:string|null};
+export type RelayIssue={chat_id:number;message_id:number;state:string;error:string};
 type PrivateGap={id:string;possible_from:string|null;through_at:string;state:'needs_resubmit'};
-export type RecoveryStatus={relay:RelayCheck&{pendingEvents:number};privateGaps:PrivateGap[];
+export type RecoveryStatus={relay:RelayCheck&{pendingEvents:number};relayIssues:RelayIssue[];privateGaps:PrivateGap[];
   privateEvents:{bot_id:number;chat_id:number;message_id:number;state:string;error:string|null}[];
   legacyPrivateReceipts:{dedupe_key:string;state:string;error:string|null}[]};
 
@@ -206,7 +206,7 @@ export async function readRecovery(signal?:AbortSignal){
   if(!data.relay||!Array.isArray(data.privateGaps)||!Array.isArray(data.privateEvents)||!Array.isArray(data.legacyPrivateReceipts)){
     throw Error('服务器未返回完整的收件补录状态。');
   }
-  return data;
+  return {...data,relayIssues:data.relayIssues??[]};
 }
 
 export function requestRelayCheck(signal?:AbortSignal){

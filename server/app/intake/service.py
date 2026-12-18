@@ -114,11 +114,15 @@ class IntakeService:
         """返回 (回执, 是否归我投递)。未知先核对；核对为未送达后要先占到回执才能重发。"""
         if fresh:
             return receipt, True
-        if receipt.status == 'unknown' or (self.recover_pending and receipt.status == 'pending' and receipt.attempt_started):
+        if receipt.unstarted_forward:
+            # Older workers marked unsent album members unknown. There is no message to look up.
+            if not self.recover_pending:
+                return receipt, False
+        elif receipt.status == 'unknown' or (self.recover_pending and receipt.status == 'pending' and receipt.attempt_started):
             receipt = await self._check(receipt, lookup)
         if self.recover_pending and receipt.status == 'pending' and not receipt.attempt_started:
             return receipt, True
-        if receipt.status == 'absent':
+        if receipt.status == 'absent' or receipt.unstarted_forward:
             claimed = self.store.claim(receipt.id)
             if claimed is not None:
                 return claimed, True
@@ -211,14 +215,15 @@ class IntakeService:
                     to_send.append((m, receipt))
                 else:
                     done[(m.ref.chat_id, m.ref.message_id)] = Result(reg.asset, receipt, duplicate=True)
-            if to_send and len(batch) > 1 and len(to_send) != len(batch):
-                # A partial receipt set is not evidence that the rest can be sent
-                # as a new album. Keep it for reconciliation without duplicating
-                # delivered members or splitting this selected group.
+            # Previously delivered members are already complete. Keep the remaining
+            # selection together, and wait if any sibling still has an uncertain outcome.
+            if to_send and any(item.receipt.status != 'sent' for item in done.values()):
+                blocked = any(item.receipt.done and item.receipt.status != 'sent' for item in done.values())
                 for m, receipt in to_send:
                     key = (m.ref.chat_id, m.ref.message_id)
-                    held = self.store.settle(receipt.id, 'unknown', error='原相册部分成员已有回执，暂停拆组重发，需核对整组。')
-                    done[key] = Result(regs[key].asset, held, duplicate=True)
+                    if blocked:
+                        receipt = self.store.settle(receipt.id, 'unknown', error='同组有视频无法投递，请重新选择可用视频。')
+                    done[key] = Result(regs[key].asset, receipt, duplicate=True)
                 to_send = []
             if to_send:
                 tickets = None
@@ -336,7 +341,7 @@ class IntakeService:
         receipt = self.store.receipt(key)
         if receipt is None:
             raise LookupError(f'回执 {key} 不存在')
-        if receipt.status not in ('unknown', 'pending'):
+        if receipt.status not in ('unknown', 'pending') or receipt.unstarted_forward:
             return receipt
         if receipt.lane == 'dm':
             if self.bot is None:

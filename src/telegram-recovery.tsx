@@ -82,6 +82,11 @@ export function RecoveryPanel({onAssetsChanged}:{onAssetsChanged:()=>void}){
         {status.relay.error&&<p role="alert">{status.relay.error}</p>}
         {check&&<p role="status">{observed?'已读到请求后的扫描进度。':'已安排核对，刷新可查看扫描和登记进度。'}</p>}
         <Button disabled={pending} onClick={()=>void run('relay')}>请求核对中转频道</Button>
+        {status.relayIssues.length>0&&<ul className="route-list" aria-label="中转频道异常消息">{status.relayIssues.map(item=><li key={`${item.chat_id}:${item.message_id}`}>
+          <strong>中转频道消息 #{item.message_id}</strong>
+          <span>{item.state==='done'?'扫描时已跳过':item.state==='queued'?'待核对':'异常'}</span>
+          <p>{item.error}</p>
+        </li>)}</ul>}
       </section>
       <section aria-labelledby="private-recovery" className="intake-recovery-section">
         <h3 id="private-recovery">Bot 私聊补录</h3>

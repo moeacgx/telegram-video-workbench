@@ -10,7 +10,7 @@ import pytest
 from telethon import errors
 
 from app.intake import (
-    Album, BotMessage, BotRef, IntakeService, IntakeUnavailable, NotAuthorized, RelayEvent, SourceMessage, SourceRef,
+    Album, BotMessage, BotRef, IntakeService, IntakeUnavailable, NewAsset, NotAuthorized, RelayEvent, SourceMessage, SourceRef,
     dm_key, forward_key, resend_key,
 )
 from tests.test_intake_support import (  # noqa: F401 — store/rig 是夹具
@@ -120,6 +120,39 @@ def test_a_partly_collected_album_only_forwards_the_missing_member(rig):
     assert rig.source.forward_calls[-1] == (ACCOUNT, [SourceRef(SOURCE, 23)])
     assert [r.duplicate for r in results] == [True, True, False]
     assert [a.album.index for a in rig.store.album(SOURCE, 77)] == [1, 2, 3]
+
+
+def test_retry_unstarted_album_members_preserves_delivered_sibling_and_receipt_ids(rig):
+    members = [msg(i, album=album(i - 20)) for i in (21, 22, 23)]
+    sent, = run(rig.service.collect(policy(), members[-1:]))
+    held = []
+    for member in members[:2]:
+        new = NewAsset('source', member.media, ref=member.ref, album=member.album)
+        receipt = rig.store.register(new, 'forward', forward_key(member.ref)).receipt
+        held.append(rig.store.settle(receipt.id, 'unknown', error='未开始投递'))
+    rig.source.lookup_error = LookupError('未开始投递，不能认领其他中转消息。')
+    worker = IntakeService(rig.store, relay_chat_id=RELAY, source=rig.source, recover_pending=True)
+    first = run(worker.collect(policy(), members))
+    again = run(worker.collect(policy(), members))
+    assert rig.source.lookup_calls == []
+    assert rig.source.forward_calls == [(ACCOUNT, [members[2].ref]), (ACCOUNT, [m.ref for m in members[:2]])]
+    assert [r.receipt.id for r in first] == [held[0].id, held[1].id, sent.receipt.id]
+    assert all(r.receipt.status == 'sent' and r.duplicate for r in again)
+
+
+def test_unverified_started_sibling_blocks_partial_album_until_it_is_confirmed(rig):
+    members = [msg(i, album=album(i - 20)) for i in (21, 22, 23)]
+    rig.source.forward_plan[(SOURCE, 21)] = ['unknown_delivered']
+    worker = IntakeService(rig.store, relay_chat_id=RELAY, source=rig.source, recover_pending=True)
+    run(worker.collect(policy(), members[:1]))
+    rig.source.lookup_error = TimeoutError()
+    waiting = run(worker.collect(policy(), members))
+    assert waiting[0].receipt.attempt_started and waiting[0].receipt.status == 'unknown'
+    assert len(rig.source.forward_calls) == 1
+    rig.source.lookup_error = None
+    finished = run(worker.collect(policy(), members))
+    assert [refs for _, refs in rig.source.forward_calls] == [[members[0].ref], [m.ref for m in members[1:]]]
+    assert all(result.receipt.status == 'sent' for result in finished)
 
 
 def test_albums_and_singles_are_processed_in_history_order(rig):

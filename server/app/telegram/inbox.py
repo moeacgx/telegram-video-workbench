@@ -113,8 +113,12 @@ class PgInbox:
         pending = self.conn.execute(
             "SELECT count(*) AS n FROM telegram_intake_events WHERE kind = 'relay' AND chat_id = %s AND state = 'queued'",
             (relay,)).fetchone()['n']
-        return {'relay': {**progress, 'pendingEvents': pending}, 'privateGaps': gaps, 'privateEvents': events,
-                'legacyPrivateReceipts': legacy}
+        relay_events = self.conn.execute(
+            "SELECT chat_id, message_id, state, error FROM telegram_intake_events "
+            "WHERE kind = 'relay' AND chat_id = %s AND error IS NOT NULL "
+            'ORDER BY message_id DESC LIMIT 100', (relay,)).fetchall()
+        return {'relay': {**progress, 'pendingEvents': pending}, 'relayIssues': relay_events,
+                'privateGaps': gaps, 'privateEvents': events, 'legacyPrivateReceipts': legacy}
 
     def acknowledge_gap(self, gap_id):
         return self.conn.execute(

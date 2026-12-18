@@ -108,7 +108,7 @@ async def collect_job(store, tg, relay, task, *, checkpoint=None):
     def record_receipt(message_id, receipt):
         results[message_id] = {'messageId': message_id, 'status': receipt.status, 'receipt': str(receipt.id),
                                'error': receipt.error}
-        if copies and receipt.status == 'unknown' and not receipt.attempt_started:
+        if receipt.unstarted_forward:
             # Preparation failed or a partial album was held before any network send.
             # Keep the receipt as evidence, but don't schedule a pointless readback.
             results[message_id]['status'] = 'skipped'
@@ -123,7 +123,7 @@ async def collect_job(store, tg, relay, task, *, checkpoint=None):
         if receipt and (receipt.status == 'unknown' or (receipt.status == 'pending' and receipt.attempt_started)):
             receipt = await service.reconcile(receipt.key, policy=policy)
         # 保留已送达和在途回执，避免把新的保护标志当作未送达证据。
-        if receipt and receipt.status in ('sent', 'unknown', 'content_protected', 'permission_denied'):
+        if receipt and receipt.status in ('sent', 'unknown', 'content_protected', 'permission_denied') and not receipt.unstarted_forward:
             record_receipt(message_id, receipt)
         elif message_id in rejected:
             results[message_id] = {'messageId': message_id, 'status': 'content_protected', 'error': rejected[message_id]}

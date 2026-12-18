@@ -79,7 +79,7 @@ class IntakeStore(Protocol):
         """给回执结案。已送达的回执不会被之后的失败或未知结果改写。"""
 
     def claim(self, receipt_id: uuid.UUID) -> Receipt | None:
-        """把核对为未送达（absent）的回执重新占为 pending；只有占到的人可以重发。"""
+        """原子领取确认未送达或从未开始的来源投递。"""
 
     def start_delivery(self, receipt_ids: list[uuid.UUID], *, ticket: str | None = None,
                        atomic: bool = False, tickets: dict[uuid.UUID, str] | None = None) -> set[uuid.UUID]:
@@ -472,7 +472,11 @@ class PgIntakeStore:
                 return None
             row = self.conn.execute(
                 "UPDATE intake_receipts SET status = 'pending', attempt_started = false, error = NULL, ticket = NULL, updated_at = now() "
-                f"WHERE id = %s AND status = 'absent' RETURNING {_RECEIPT_COLUMNS}", (receipt_id,)).fetchone()
+                "WHERE id = %s AND (status = 'absent' OR (lane = 'forward' AND status = 'unknown' "
+                "AND NOT attempt_started AND ticket IS NULL AND relay_message_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM intake_receipts other WHERE other.asset_id = intake_receipts.asset_id "
+                "AND other.id <> intake_receipts.id AND other.status IN ('sent', 'pending', 'unknown')))) "
+                f"RETURNING {_RECEIPT_COLUMNS}", (receipt_id,)).fetchone()
         return None if row is None else receipt_from_row(row)
 
     def start_delivery(self, receipt_ids: list[uuid.UUID], *, ticket: str | None = None,

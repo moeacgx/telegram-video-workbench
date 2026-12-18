@@ -16,7 +16,7 @@ export function OverviewPage({sources}:{sources?:number}){
   },[revision]);
   const value=(name:string,field:keyof Section)=>data?.sections[name]?.status==='ok'?String(data.sections[name][field]??0):'—';
   const metrics=[['今日入库视频','videos','today','条',Film,'library?received=today'],['视频总数','videos','total','条',Film,'library'],
-    ['待处理草稿','drafts','pending','部',FolderPen,'drafts'],['采集待办','collection','pending','批',ClipboardList,'tasks?state=pending'],
+    ['待处理草稿','drafts','pending','部',FolderPen,'library'],['采集待办','collection','pending','批',ClipboardList,'tasks?state=pending'],
     ['采集失败','collection','failed','批',AlertCircle,'tasks?state=failed'],['采集待核对','collection','reconcile','批',AlertCircle,'tasks?state=needs_reconcile'],
     ['发布待办','publication','pending','部',Send,'publishing/queue?state=pending'],['发布失败','publication','failed','部',AlertCircle,'publishing/queue?state=failed'],
     ['发布待核对','publication','reconcile','部',AlertCircle,'publishing/queue?state=unknown']] as const;
