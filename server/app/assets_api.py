@@ -836,7 +836,8 @@ def create_assets_router(w: AssetsWiring) -> APIRouter:
                     'copyAllowed': allowed and (asset.ref is None or bool(source and source.allow_copy_media))}
 
     @router.post('/api/assets/{asset_id}/frame', response_class=Response)
-    def extract_asset_frame(asset_id: uuid.UUID, request: Request, ms: int = Query(ge=0, le=MAX_FRAME_MS)):
+    def extract_asset_frame(asset_id: uuid.UUID, request: Request, ms: int = Query(ge=0, le=MAX_FRAME_MS),
+                            preview: bool = False):
         w.auth.require(request)
         with w.stores() as (intake, _):
             asset = find(intake, asset_id)
@@ -874,7 +875,7 @@ def create_assets_router(w: AssetsWiring) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         headers = {'Cache-Control': 'private, no-store'}
-        if checksum is not None:
+        if checksum is not None and not preview:
             origin_id, url = w.record_frame(asset_id, checksum, original.size, ms, image)
             headers.update({'X-WVB-Frame-Origin': origin_id, 'Content-Location': url})
         return Response(image, media_type='image/jpeg', headers=headers)

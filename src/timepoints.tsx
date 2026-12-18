@@ -7,14 +7,16 @@ import {TelegramThumbnail} from './telegram-thumbnail';
 import {readPreflight,readPreparation,readPublishCapability,submitPreparation} from './publication-api';
 import type {Preflight,Preparation,PublishCapability} from './publication-api';
 import {JobPanel,PublishBlockers} from './publication';
+import {PreparationError,SubmissionPreview,type ReviewDetails} from './submission-preview';
 import {loadServerDraft,type Slot} from './persist';
 
 export type PointInputs=Record<string,{text:string;frameId?:string}>;
 type Options={draft:Draft;raw:PointInputs;setRaw:(v:PointInputs)=>void;
   switchTo:(id:string)=>void;setIssue:(s:string)=>void;setNotice:(s:string)=>void;
   edit:(patch:Partial<Draft>)=>void;save:(draft:Draft)=>Promise<number|undefined>;
-  savedVersion:number|null;dirty:boolean;busy:boolean;formal:boolean;defaults?:number;slot:Slot;
+  savedVersion:number|null;dirty:boolean;busy:boolean;formal:boolean;defaults?:number;slot:Slot;review:ReviewDetails;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
+  onQueued:(version:number)=>void;
   receive:(draft:Draft)=>void};
 
 function PreparationReview({workId,version,makePublic,defaults,serviceRevision,disabled,confirm}:{
@@ -33,11 +35,9 @@ function PreparationReview({workId,version,makePublic,defaults,serviceRevision,d
   if(!result)return <p role="status">正在预检第 {version} 版{makePublic?'公开发布':'站点草稿'}…</p>;
   if(result.alreadyQueued)return <p role="alert">该版本已入队，请查看原任务。</p>;
   if(result.serviceRevision!==serviceRevision||result.defaultsRevision!==defaults)return <p role="alert">配置已更新，请重新打开作品核对去向。</p>;
-  return <>
-    {!!result.blockers.length&&<ul className="publish-checklist" role="alert">{result.blockers.map(reason=><li key={reason}>{reason}</li>)}</ul>}
-    {!result.canQueue&&result.images.length>0&&<p>后台准备可以补齐原片和截帧，完成后仍需重新通过入队检查。</p>}
-    <Button variant="primary" disabled={disabled||!result.images.length} onClick={confirm}>{makePublic?'确认提交并公开':'确认提交站点草稿'}</Button>
-  </>;
+  const blockers=result.preparationBlockers??result.blockers;
+  if(blockers.length)return <ul className="publish-checklist" role="alert">{blockers.map(reason=><li key={reason}>{reason}</li>)}</ul>;
+  return <Button variant="primary" disabled={disabled||!result.images.length} onClick={confirm}>{makePublic?'确认提交并公开':'确认提交站点草稿'}</Button>;
 }
 
 export function useTimepoints(options:Options){
@@ -68,6 +68,7 @@ export function useTimepoints(options:Options){
         const [cap,task]=await Promise.all([readPublishCapability(signal),savedVersion===null?undefined:readPreparation(draft.id,savedVersion,signal)]);
         if(signal.aborted)return;
         setProblem('');setTarget(cap);setInfo(task);
+        if(task&&task.state!=='idle')options.onQueued(task.version);
         if(task?.state==='active')timer=window.setTimeout(read,3000);
         if(task?.state==='submitted'||task?.state==='failed'){
           const saved=await loadServerDraft(slot);
@@ -158,14 +159,33 @@ export function useTimepoints(options:Options){
     return next;
   }
 
+  function readyToSubmit(next:Draft){
+    if(!next.title.trim()||!slot.startsWith('single:')&&next.episodes.some(e=>!e.title.trim()))return '请填写作品和分集标题。';
+    if(!next.frames.length)return '请添加截图时间点或手传图片。';
+    if(!next.cover)return '请从截图时间点选择封面，或上传海报。';
+    if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))return '请填写有效的站点价格。';
+    return options.review.bunnyIssue;
+  }
+
+  function openReview(open:boolean){
+    if(!open){setConfirming(false);return}
+    const next=collect();
+    if(!next)return;
+    const problem=readyToSubmit(next);
+    if(problem){
+      setIssue(problem);
+      if(problem===options.review.bunnyIssue)requestAnimationFrame(()=>document.getElementById('bunny-search')?.focus());
+      return;
+    }
+    setConfirming(true);
+  }
+
   async function commit(queue:boolean){
     if(lock.current||busy||active)return;
     const next=collect();if(!next)return;
     if(queue){
-      if(!next.title.trim()||!slot.startsWith('single:')&&next.episodes.some(e=>!e.title.trim())){setIssue('请填写作品和分集标题。');return}
-      if(!next.frames.length){setIssue('请添加截图时间点或手传图片。');return}
-      if(!next.cover){setIssue('请从截图时间点选择封面，或上传海报。');return}
-      if(!next.bunnyPersonId){setIssue('请在「推送设置」中选择 Bunny 路由网红。');return}
+      const problem=readyToSubmit(next);
+      if(problem){setIssue(problem);return}
     }
     lock.current=true;setSending(true);
     try{
@@ -173,8 +193,9 @@ export function useTimepoints(options:Options){
       if(!queue||!version)return;
       if(!target?.site||defaults===undefined)throw Error('请先核对发布目标与图片默认值。');
       const result=await submitPreparation(next.id,version,target,defaults,mode,retry);
+      if(result.state!=='idle')options.onQueued(version);
       setInfo({...result,site:target.site,makePublic:mode});
-      setNotice(result.state==='active'?`第 ${version} 版已提交，可关闭弹窗，后台会继续处理。`:`已找到第 ${version} 版原任务，请查看处理状态。`);
+      setNotice(result.state==='active'?`第 ${version} 版已加入发布队列，正在准备素材。`:`已找到第 ${version} 版原任务，请查看处理状态。`);
     }catch(e){setIssue((e as Error).message)}
     finally{lock.current=false;setSending(false);setAttempt(n=>n+1)}
   }
@@ -187,16 +208,16 @@ export function useTimepoints(options:Options){
     <select aria-label="站点发布方式" disabled={busy||sending||active||retry||submitted} value={mode?'public':'draft'} onChange={e=>{setConfirming(false);choosePublicMode(e.target.value==='public')}}>
       <option value="public">公开发布</option><option value="draft">站点草稿</option>
     </select>
-    {!submitted&&<Modal open={confirming} onOpenChange={setConfirming} label={retry?'重试处理':action}
-      description={`提交到 ${target?.site}，后台获取原片、截帧并上传，成功后${mode?'公开发布':'仅保存站点草稿'}。公开图片桶中的图片可能提前可见。`}
+    {!submitted&&<Modal open={confirming} onOpenChange={openReview} label={retry?'重试前预览':'提交前预览'} className="submission-review"
+      description={`${mode?'公开发布':'保存为站点草稿'} · ${target?.site} · ${sameVersion&&savedVersion?`第 ${savedVersion} 版`:'确认时保存新版本'}`}
       trigger={<Button variant="primary" disabled={cannotSubmit}>
         {active?'后台处理中':retry?'重试处理':action}</Button>}>
-      {!mode&&<p>站点草稿不能使用私有桶代理图。请将对应封面或截图改为站点托管；存工作台草稿不受影响。</p>}
-      {confirming&&sameVersion&&savedVersion!==null&&target&&defaults!==undefined?
-        <PreparationReview key={`${draft.id}:${savedVersion}:${mode}:${target.serviceRevision}:${defaults}`} workId={draft.id} version={savedVersion}
-          makePublic={mode} defaults={defaults} serviceRevision={target.serviceRevision} disabled={cannotSubmit} confirm={confirm}/>:
-        <><p>将先保存当前编辑内容，再由服务器核对新版本的发布方式和图片去向。</p>
-          <Button variant="primary" disabled={cannotSubmit} onClick={confirm}>确认{action}</Button></>}
+      {confirming&&<SubmissionPreview draft={draft} {...options.review} close={()=>setConfirming(false)}>
+        {checking=>sameVersion&&savedVersion!==null&&target&&defaults!==undefined?
+          <PreparationReview key={`${draft.id}:${savedVersion}:${mode}:${target.serviceRevision}:${defaults}`} workId={draft.id} version={savedVersion}
+            makePublic={mode} defaults={defaults} serviceRevision={target.serviceRevision} disabled={cannotSubmit||checking} confirm={confirm}/>:
+          <Button variant="primary" disabled={cannotSubmit||checking} onClick={confirm}>确认{action}</Button>}
+      </SubmissionPreview>}
     </Modal>}
   </>;
   const progress=formal&&<>
@@ -207,8 +228,9 @@ export function useTimepoints(options:Options){
       <Button className="small" disabled={sending} onClick={()=>setAttempt(n=>n+1)}>重查发布配置与任务</Button>
     </div>}
     {!blocked&&target?.site&&<small>发布到 {target.site}</small>}
-    {status&&status.state!=='idle'&&<div role="status">第 {status.version} 版 · {status.makePublic?'公开发布':'站点草稿'} · {status.stage}
-      {status.error&&<p role="alert">{status.error} 字段和时间点已保留。</p>}
+    {status&&status.state!=='idle'&&<div role="status">第 {status.version} 版 · {status.makePublic?'计划公开发布':'计划保存站点草稿'} · {status.stage}
+      {status.state==='failed'&&<p>准备失败，本版尚未提交到站点。</p>}
+      {status.error&&<PreparationError message={status.error}/>}
       {status.state==='submitted'&&<JobPanel key={status.version} workId={draft.id} fixedVersion={status.version}
         frozenSite={target?.site!==status.site?status.site:undefined}/>}
     </div>}

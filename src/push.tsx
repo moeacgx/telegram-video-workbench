@@ -1,9 +1,10 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {Check,Search,Tag,X} from 'lucide-react';
+import {Check,RefreshCw,Search,Tag,X} from 'lucide-react';
 import fixture from '../server/app/mock_metadata.json?raw';
 import bunnyFixture from '../server/app/mock_bunny_collections.json';
 import type {Draft} from './model';
-import {loadServerDraft,slotOf} from './persist';
+import {matchBunnyTitle,searchText,type BunnyDirectory,type BunnyRow} from './bunny';
+import type {BunnyRoute} from './routes';
 import {Button,Modal} from './ui';
 
 const fields={category:'categoryIds',tag:'tagIds',person:'personIds',playstyle:'playstyleIds',outfit:'outfitIds'} as const;
@@ -12,9 +13,6 @@ export type SiteIds=Partial<Record<Field,string[]>>&{auxiliary?:Record<string,st
 type Option={id:string;name:string;slug?:string;isActive:boolean};
 type Dimension={key:string;name:string;source:'builtin'|'custom';isActive:boolean;options:Option[]};
 type DirectoryMap=Record<string,string>;
-type BunnyRow={id:string;name:string};
-type MatchState='bound'|'matched'|'missing'|'ambiguous'|'occupied'|'reconcile';
-type BunnyDirectory={collections:BunnyRow[];state:MatchState|null;collectionId:string|null;candidateIds?:string[]};
 type Catalog={dimensions:Dimension[]};
 type Load<T>={kind:'loading'}|{kind:'error';message:string}|{kind:'ready';value:T};
 type Upload={collectionId:string;payload:SiteIds&{episodes:{sourceEpisodeKey:string;episodeNumber:number;title:string;bunnyVideoId:string}[]}};
@@ -74,13 +72,24 @@ export function useSiteDirectory(server:boolean){
 type SiteDirectory=ReturnType<typeof useSiteDirectory>;
 type OptionsProps={draft:Draft;edit:(patch:Partial<Draft>)=>void;busy:boolean;siteDirectory:SiteDirectory};
 
-export function PublishOptions({draft,edit,busy,siteDirectory:{directory,refreshCatalog}}:OptionsProps){
+export function selectedSiteOptions(ids:SiteIds={},site:SiteDirectory){
+  const dimensions=site.directory.value?.dimensions??[];
+  return dimensionRows(ids,dimensions,true).flatMap(d=>{
+    const selected=chosen(d,ids);
+    if(!selected.length)return [];
+    const names=new Map(d.options.map(option=>[option.id,option.name]));
+    return [{name:d.name,values:selected.map(id=>names.get(id)??`ID ${id}`)}];
+  });
+}
+
+export function PublishOptions({draft,edit,busy,siteDirectory:{directory,refreshCatalog},bunny}:OptionsProps&{bunny:BunnyState}){
   const ids=draft.metadata??{};
   const dimensions=directory.value?.dimensions??[];
   return <section className="site-options" aria-label="发布选项">
     <div className="section-title"><Tag size={15} aria-hidden="true"/><h2>发布选项</h2>
       <Button variant="ghost" className="small" disabled={busy||directory.kind==='loading'} onClick={refreshCatalog}>
         {directory.kind==='error'?'重试加载':'刷新站点选项'}</Button></div>
+    <BunnyChoices {...{draft,edit,busy,bunny}}/>
     {directory.kind==='loading'&&<p role="status">正在加载站点选项…</p>}
     {directory.kind==='error'&&<p role="alert">站点选项加载失败：{directory.message}</p>}
     <SiteChoices ready={directory.kind==='ready'} {...{ids,dimensions,busy}} choose={(d,values)=>edit({metadata:updateDimension(ids,d,values)})}/>
@@ -112,8 +121,13 @@ function localBind(person:string,collection:string){
   localStorage.setItem(mapKey,JSON.stringify({...mappings,[person]:collection}));
 }
 async function pullBunny(server:boolean,person?:Option):Promise<BunnyDirectory>{
-  if(server&&person)return api(`/bunny/collections/match/${encodeURIComponent(person.id)}`,'POST');
-  if(server)return {...await api<{collections:BunnyRow[]}>('/bunny/collections'),state:null,collectionId:null};
+  if(server){
+    const directory=person
+      ?await api<BunnyDirectory>(`/bunny/collections/match/${encodeURIComponent(person.id)}?editor=true`,'POST')
+      :await api<BunnyDirectory>('/bunny/collections?editor=true');
+    if(!directory.library||!directory.mappings||!Array.isArray(directory.collections))throw Error('Bunny 合集数据不完整，请刷新。');
+    return directory;
+  }
   let seed=bunnyFixture;
   if(import.meta.env.DEV&&location.hostname==='127.0.0.1'){
     const response=await fetch('/api/demo-push/bunny/collections',{cache:'no-store'});
@@ -122,20 +136,221 @@ async function pullBunny(server:boolean,person?:Option):Promise<BunnyDirectory>{
   }
   if(!Array.isArray(seed))throw Error('Bunny 目录格式不正确。');
   const collections=[...seed,...localCreated()];
-  const base={collections,state:null,collectionId:null};
+  const mappings=localMappings();
+  const base={collections,library:'mock-library',mappings,state:null,collectionId:null};
   if(!person)return base;
-  const mappings=localMappings(),saved=mappings[person.id];
+  const saved=mappings[person.id];
   if(collections.some(row=>row.id===saved))return {...base,state:'bound',collectionId:saved};
   const exact=collections.filter(row=>row.name.trim().normalize('NFC')===person.name.trim().normalize('NFC'));
   if(!exact.length)return {...base,state:'missing'};
   if(exact.length>1)return {...base,state:'ambiguous'};
   if(Object.values(mappings).includes(exact[0].id))return {...base,state:'occupied'};
   localBind(person.id,exact[0].id);
-  return {...base,state:'matched',collectionId:exact[0].id};
+  return {...base,mappings:localMappings(),state:'matched',collectionId:exact[0].id};
 }
 
-function searchText(name:string){
-  return name.trim().replace(/\s+/g,' ').toLowerCase();
+export function useBunnyDirectory(server:boolean,draft:Draft,{directory}:SiteDirectory){
+  const [attempt,setAttempt]=useState(0);
+  const [response,setResponse]=useState<{person?:Option;attempt:number;result:Load<BunnyDirectory>}>();
+  const people=useMemo(()=>directory.value?.dimensions.find(d=>d.key==='person'&&d.isActive)
+    ?.options.filter(o=>o.isActive)??[],[directory.value]);
+  const person=people.find(p=>p.id===draft.bunnyPersonId);
+  const waiting=!!draft.bunnyPersonId&&directory.kind==='loading';
+  useEffect(()=>{
+    if(waiting)return;
+    let live=true;
+    pullBunny(server,person).then(value=>{
+      if(live)setResponse({person,attempt,result:{kind:'ready',value}});
+    },error=>{
+      if(live)setResponse({person,attempt,result:{kind:'error',message:error.message}});
+    });
+    return ()=>{live=false};
+  },[server,person,attempt,waiting]);
+  const result:Load<BunnyDirectory>=!waiting&&response?.attempt===attempt&&response.person===person
+    ?response.result:{kind:'loading'};
+  const data=result.kind==='ready'?result.value:undefined;
+  const direct=draft.routes?.bunny;
+  const collectionId=direct?.id??data?.collectionId;
+  const collection=data&&(!direct||direct.library===data.library)
+    ?data.collections.find(row=>row.id===collectionId):undefined;
+  function issue(){
+    if(result.kind==='loading')return '正在读取 Bunny 合集，请稍候。';
+    if(result.kind==='error')return result.message;
+    if(direct&&!collection)return '原来的 Bunny 合集已失效或视频库已切换，请重新选择。';
+    if(draft.bunnyPersonId&&!person)return '原来绑定的人物不可用，请重新选择。';
+    if(!collection)return '请在「发布选项」选择 Bunny 合集。';
+    return '';
+  }
+  const match=useMemo(()=>data&&directory.kind!=='loading'?matchBunnyTitle(draft.title,data,people):undefined,
+    [draft.title,data,people,directory.kind]);
+  return {server,people,person,data,result,collection,match,issue:issue(),refresh:()=>setAttempt(n=>n+1)};
+}
+type BunnyState=ReturnType<typeof useBunnyDirectory>;
+
+function BunnyChoices({draft,edit,busy,bunny}:Pick<OptionsProps,'draft'|'edit'|'busy'>&{bunny:BunnyState}){
+  const {server,people,person,data,result,collection,match,refresh}=bunny;
+  const [query,setQuery]=useState('');
+  const [showPeople,setShowPeople]=useState(false);
+  const [pending,setPending]=useState(false);
+  const [problem,setProblem]=useState('');
+  const [manual,setManual]=useState('');
+  const direct=draft.routes?.bunny;
+  const [automatic,setAutomatic]=useState(!direct&&!draft.bunnyPersonId);
+  const locked=busy||pending;
+  const term=searchText(query);
+  const needsBinding=!!person&&!!data&&!collection;
+  const target=match?.target;
+
+  function changeRoute(route?:BunnyRoute,personId?:string){
+    edit({routes:{...draft.routes,bunny:route},bunnyPersonId:personId});
+  }
+  // 只让本次自动选中的合集跟随标题。打开已保存的去向或手动改选后，需主动恢复匹配。
+  useEffect(()=>{
+    if(!automatic||locked||!data||!match||draft.bunnyPersonId)return;
+    if(direct&&direct.library!==data.library)return;
+    if(target?.id!==direct?.id)changeRoute(target?{id:target.id,library:data.library}:undefined);
+  },[automatic,locked,data,match,direct,draft.bunnyPersonId]);
+
+  function choose(route?:BunnyRoute,personId?:string){
+    setAutomatic(false);
+    setManual('');
+    setProblem('');
+    setShowPeople(false);
+    setQuery('');
+    changeRoute(route,personId);
+  }
+
+  async function bind(owner:Option,create:boolean){
+    if(!data||locked||collection)return;
+    setPending(true);
+    setProblem('');
+    try{
+      if(server){
+        await api(`/bunny/collections/${encodeURIComponent(owner.id)}`,create?'POST':'PUT',
+          create?undefined:{collectionId:manual});
+      }else{
+        const latest=await pullBunny(false,owner);
+        if(!latest.collectionId){
+          if(create){
+            if(latest.state==='ambiguous')throw Error('已有多个同名合集，请手动指定。');
+            const row={id:crypto.randomUUID(),name:owner.name};
+            localStorage.setItem(createdKey,JSON.stringify([...localCreated(),row]));
+            localBind(owner.id,row.id);
+          }else{
+            if(!latest.collections.some(row=>row.id===manual))throw Error('合集已变化，请刷新后重试。');
+            localBind(owner.id,manual);
+          }
+        }
+      }
+      setQuery('');
+    }catch(error){
+      setProblem((error as Error).message);
+    }finally{
+      setManual('');
+      setPending(false);
+      refresh();
+    }
+  }
+
+  const matchingPeople=useMemo(()=>{
+    if(term)return people.filter(p=>matchesOption(p,term));
+    if(showPeople)return people;
+    if(!collection&&!person)return match?.persons??[];
+    return [];
+  },[term,people,showPeople,collection,person,match]);
+  const {ordered,duplicates}=useMemo(()=>{
+    const candidates=data?.state==='reconcile'?new Set(data.candidateIds):null;
+    const suggested=new Set(match?.rows.map(row=>row.id));
+    const names=new Set<string>(),duplicates=new Set<string>();
+    const first:BunnyRow[]=[],others:BunnyRow[]=[];
+    for(const row of data?.collections??[]){
+      const name=searchText(row.name);
+      if(names.has(name))duplicates.add(name);
+      names.add(name);
+      if(candidates&&!candidates.has(row.id))continue;
+      if(term&&!name.includes(term)&&!row.id.toLowerCase().includes(term))continue;
+      if(row.id===collection?.id)first.unshift(row);
+      else if(suggested.has(row.id))first.push(row);
+      else others.push(row);
+    }
+    return {ordered:first.concat(others),duplicates};
+  },[data,match,collection,term]);
+  const suggestedPerson=automatic&&!collection&&!term&&!match?.ambiguous&&match?.persons.length===1
+    ?people.find(p=>p.id===match.persons[0].id):undefined;
+  return <section className="site-row bunny-row" aria-label="Bunny 合集">
+    <div className="site-heading">
+      <h3>Bunny 合集 {data&&<small>{data.collections.length}</small>}</h3>
+      <Button variant="ghost" className="small" disabled={locked||result.kind==='loading'}
+        onClick={()=>{setManual('');setProblem('');refresh()}}>
+        <RefreshCw size={12} aria-hidden="true"/>{result.kind==='error'?'重试':'刷新合集'}
+      </Button>
+    </div>
+    <div className="bunny-fields">
+      <div className="bunny-tools">
+        <label><Search size={15} aria-hidden="true"/><input id="bunny-search" type="search" aria-label="搜索 Bunny 合集或人物"
+          placeholder="搜索 Bunny 合集、人物或 ID" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+        {people.length>0&&<Button className="small" aria-pressed={showPeople} disabled={locked}
+          onClick={()=>setShowPeople(!showPeople)}>按人物绑定</Button>}
+      </div>
+      {result.kind==='loading'&&<p role="status">正在读取 Bunny 合集…</p>}
+      {result.kind==='error'&&<div className="push-line">
+        <p role="alert">Bunny 合集读取失败，{result.message}</p>
+        {draft.bunnyPersonId&&<Button className="small" disabled={locked} onClick={()=>choose()}>清除人物并重选合集</Button>}
+      </div>}
+      {data&&<div className="push-line bunny-current">
+        {collection?<span role="status"><Check size={14} aria-hidden="true"/>
+          {person?`${person.name} 已绑定`:automatic?'标题已匹配':'已选择'} <strong>{collection.name}</strong>
+          <code data-testid="bunny-binding">{collection.id}</code></span>:
+          direct||draft.bunnyPersonId&&!person?<p role="alert">{bunny.issue}</p>:
+          person?<p role="status"><strong>{person.name}</strong> · {bindingHint(data)}</p>:
+          <p role="status">{match?.ambiguous?'标题匹配到多个候选，请选择一个合集。':
+            suggestedPerson?`标题匹配到「${suggestedPerson.name}」，暂无可自动使用的合集。`:
+            !data.collections.length?'Bunny 暂无合集，请按人物创建。':'请选择一个合集，用于本作品的全部分集。'}</p>}
+        {suggestedPerson&&<Button className="small" disabled={locked} onClick={()=>{
+          choose(undefined,suggestedPerson.id);
+          void bind(suggestedPerson,true);
+        }}>创建「{suggestedPerson.name}」并绑定</Button>}
+        {(direct||draft.bunnyPersonId)&&<Button variant="ghost" className="small" disabled={locked}
+          onClick={()=>choose()}>清除选择</Button>}
+        {!automatic&&<Button variant="ghost" className="small" disabled={locked}
+          onClick={()=>{choose();setAutomatic(true)}}>按标题匹配</Button>}
+      </div>}
+      {matchingPeople.length>0&&<div className="site-choices bunny-choices" aria-label="选择绑定人物">
+        {matchingPeople.map(p=><Button key={p.id} className="site-choice" aria-pressed={p.id===person?.id}
+          disabled={locked} onClick={()=>choose(undefined,p.id)} title={p.id}>人物 · {p.name} <small>{p.id}</small></Button>)}
+      </div>}
+      {data&&ordered.length>0&&<div className="site-choices bunny-choices" aria-label="可选 Bunny 合集">
+        {ordered.map(row=>{
+          const checked=row.id===(needsBinding?manual:collection?.id);
+          return <Button key={row.id} className="site-choice" aria-pressed={checked} disabled={locked}
+            title={`${row.name} · ${row.id}`} onClick={()=>{
+              if(needsBinding)setManual(checked?'':row.id);
+              else choose({library:data.library,id:row.id});
+            }}>
+            {checked&&<Check size={13} aria-hidden="true"/>}
+            <span>{row.name}{duplicates.has(searchText(row.name))&&<small> · {row.id}</small>}</span>
+          </Button>;
+        })}
+      </div>}
+      {data&&term&&!ordered.length&&!matchingPeople.length&&<p role="status">没有匹配的合集或人物。</p>}
+      {needsBinding&&<div className="push-line">
+        {data.state!=='ambiguous'&&data.state!=='reconcile'&&<Button className="small" disabled={locked}
+          onClick={()=>void bind(person,true)}>创建「{person.name}」并绑定</Button>}
+        <Button className="small" variant="primary" disabled={locked||!manual||!ordered.some(row=>row.id===manual)}
+          onClick={()=>void bind(person,false)}>绑定所选合集</Button>
+      </div>}
+      {problem&&!collection&&<p role="alert">{problem}</p>}
+    </div>
+  </section>;
+}
+
+function bindingHint(data:BunnyDirectory){
+  switch(data.state){
+    case 'reconcile':return '创建结果待核对，请刷新或按 ID 绑定候选合集。';
+    case 'ambiguous':return '存在多个同名合集，请按 ID 选择后绑定。';
+    case 'occupied':return '同名合集已绑定其他人物，可创建或指定其他合集。';
+    default:return '暂无同名合集，可按人物名创建或选择已有合集绑定。';
+  }
 }
 
 function matchesOption(option:Option,query:string){
@@ -229,107 +444,41 @@ function Checklist({dimension,value,onChange,busy}:ChecklistProps){
   </fieldset>;
 }
 
-type PushProps=OptionsProps&{server:boolean;single:string|null;dirty:boolean};
+type PushProps=OptionsProps&{bunny:BunnyState};
 export function PushSettings({busy,...props}:PushProps){
-  return <Modal label="推送设置" description="勾选要提交的站点选项，并指定本作品全部分集的 Bunny 目录。" trigger={<Button disabled={busy}>推送设置</Button>}>
+  return <Modal label="推送设置" description="勾选站点选项并查看发布载荷。" trigger={<Button disabled={busy}>推送设置</Button>}>
     <PushForm {...props}/>
   </Modal>;
 }
 
-function PushForm({draft,edit,server,single,dirty,siteDirectory:{directory,refreshCatalog}}:Omit<PushProps,'busy'>){
-  const [bunny,setBunny]=useState<Load<BunnyDirectory>|{kind:'idle'}>({kind:'idle'});
-  const [manual,setManual]=useState(''),[result,setResult]=useState<Upload|null>(null);
-  const [pending,setPending]=useState(false),[message,setMessage]=useState(''),[problem,setProblem]=useState('');
-  const person=draft.bunnyPersonId??'';
+function PushForm({draft,edit,bunny,siteDirectory:{directory,refreshCatalog}}:Omit<PushProps,'busy'>){
+  const [result,setResult]=useState<Upload|null>(null);
+  const [pending,setPending]=useState(false);
+  const [problem,setProblem]=useState('');
   const ids=draft.metadata??{};
   const dimensions=directory.kind==='ready'?directory.value.dimensions:[];
-  const people=dimensions.find(d=>d.key==='person'&&d.isActive)?.options.filter(o=>o.isActive)??[];
-  const selected=people.find(o=>o.id===person);
-  const pulled=bunny.kind==='ready'?bunny.value:null;
-  const mapping=pulled?.collectionId;
-  const manualRows=pulled?.state==='reconcile'?pulled.collections.filter(row=>pulled.candidateIds?.includes(row.id)):pulled?.collections??[];
-
-  // Resolve automatically when a route person is selected or a saved work is reopened.
-  useEffect(()=>{
-    if(!selected)return;
-    let live=true;
-    setBunny({kind:'loading'});
-    pullBunny(server,selected).then(value=>{if(live)setBunny({kind:'ready',value})},e=>{if(live)setBunny({kind:'error',message:e.message})});
-    return ()=>{live=false};
-  },[server,selected]);
-
   function choose(d:Dimension,values:string[]){
     edit({metadata:updateDimension(ids,d,values)});
     setResult(null);
   }
-  async function action(run:()=>Promise<void>){
-    setPending(true);setProblem('');setMessage('');setResult(null);
-    try{await run()}catch(e){setProblem((e as Error).message)}finally{setPending(false)}
-  }
-  async function refresh(){
-    setBunny({kind:'loading'});setManual('');
+  async function simulate(){
+    const target=bunny.collection?.id;
+    if(!target||bunny.issue){setProblem(bunny.issue);return}
+    setPending(true);
+    setProblem('');
+    setResult(null);
     try{
-      const value=await pullBunny(server,selected);
-      setBunny({kind:'ready',value});
-      return value;
-    }catch(e){setBunny({kind:'error',message:(e as Error).message});return null}
+      const episodes=await Promise.all(draft.episodes.map(async(e,i)=>{
+        const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`${target}:${e.id}:${e.asset}`));
+        const h=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+        const title=e.title.trim()||draft.mode!=='single'?e.title:draft.title;
+        const bunnyVideoId=`${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-8${h.slice(17,20)}-${h.slice(20,32)}`;
+        return {sourceEpisodeKey:e.id,episodeNumber:i+1,title,bunnyVideoId};
+      }));
+      setResult({collectionId:target,payload:{...ids,episodes}});
+    }catch(error){setProblem((error as Error).message)}
+    finally{setPending(false)}
   }
-  function changeMapping(method:'POST'|'PUT'){
-    void action(async()=>{
-      if(!selected||!pulled||pulled.collectionId)return;
-      if(method==='PUT'&&!pulled.collections.some(row=>row.id===manual))throw Error('请从已拉取的目录选择。');
-      let created=false;
-      if(server){
-        try{
-          const response=await api<{created?:boolean}>(`/bunny/collections/${encodeURIComponent(person)}`,method,method==='PUT'?{collectionId:manual}:undefined);
-          created=!!response.created;
-        }catch(error){
-          if(method==='POST'&&(await refresh())?.collectionId){setMessage('已从 Bunny 读回并绑定目录。');return}
-          throw error;
-        }
-      }else{
-        const latest=await pullBunny(false,selected);
-        if(!latest.collectionId){
-          if(method==='PUT'){
-            if(!latest.collections.some(row=>row.id===manual))throw Error('目录已变化，请重新拉取。');
-            localBind(person,manual);
-          }else{
-            if(latest.state==='ambiguous')throw Error('已有多个同名目录，请手动指定。');
-            const row={id:crypto.randomUUID(),name:selected.name};
-            localStorage.setItem(createdKey,JSON.stringify([...localCreated(),row]));
-            localBind(person,row.id);
-            created=true;
-          }
-        }
-      }
-      const updated=await refresh();
-      if(updated?.collectionId)setMessage(created?`「${selected.name}」的目录已创建并绑定。`:'目录已绑定。');
-    });
-  }
-  function simulate(){
-    void action(async()=>{
-      if(!selected)throw Error('请选择本作品的 Bunny 路由网红。');
-      const refreshed=await refresh();
-      if(!refreshed)return;
-      const target=refreshed.collectionId;
-      if(!target)throw Error('所选网红未配置 Bunny 目录，无法上传。');
-      if(server){
-        if(dirty)throw Error('请保存草稿后再试跑。');
-        const slot=slotOf(single),saved=await loadServerDraft(slot);
-        if(!saved||saved.draft.id!==draft.id||saved.draft.revision!==draft.revision)throw Error('草稿版本已变化，请重新打开后重试。');
-        setResult(await api<Upload>(`/bunny/simulate/${encodeURIComponent(slot)}`,'POST',{version:saved.version}));
-      }else{
-        const episodes=await Promise.all(draft.episodes.map(async(e,i)=>{
-          const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`${target}:${e.id}:${e.asset}`));
-          const h=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
-          return {sourceEpisodeKey:e.id,episodeNumber:i+1,title:(e.title.trim()||draft.mode!=='single')?e.title:draft.title,bunnyVideoId:`${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-8${h.slice(17,20)}-${h.slice(20,32)}`};
-        }));
-        setResult({collectionId:target,payload:{...ids,episodes}});
-      }
-      setMessage('模拟上传成功，分集已路由到所选网红目录。');
-    });
-  }
-
   return <div className="push-form">
     <section aria-label="站点元数据">
       <div className="push-line"><h3>站点元数据</h3><Button disabled={pending||directory.kind==='loading'} onClick={refreshCatalog}>刷新目录</Button></div>
@@ -338,28 +487,11 @@ function PushForm({draft,edit,server,single,dirty,siteDirectory:{directory,refre
        <MetadataFields {...{ids,dimensions,choose}} busy={pending}/>}
       <small>选项按 ID 提交；保存草稿后刷新可恢复勾选。已取消的维度传空数组。</small>
     </section>
-    <section aria-label="Bunny 分集目录">
-      <h3>Bunny 分集目录</h3>
-      <label>路由网红<select value={person} onChange={e=>{edit({bunnyPersonId:e.target.value||undefined});setBunny({kind:'idle'});setManual('');setProblem('');setMessage('');setResult(null)}} disabled={pending||bunny.kind==='loading'||(!people.length&&!person)}>
-        <option value="">请选择网红</option>{person&&!selected&&<option value={person}>不可用 · {person}</option>}
-        {people.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
-      </select></label>
-      <div className="push-line"><Button disabled={pending||bunny.kind==='loading'} onClick={()=>void action(async()=>{await refresh()})}>{bunny.kind==='error'?'重试拉取 Bunny 目录':pulled?'重新拉取 Bunny 目录':'拉取 Bunny 目录'}</Button></div>
-      <small>忽略名称首尾空白，唯一完全同名才自动绑定；多个同名时按目录 ID 手动指定。仍有效的绑定会保留。</small>
-      {bunny.kind==='loading'&&<p role="status">正在加载 Bunny 目录…</p>}
-      {bunny.kind==='error'&&<p role="alert">Bunny 目录拉取失败：{bunny.message}</p>}
-      {pulled&&(pulled.collections.length?<details><summary>已拉取 {pulled.collections.length} 个 Bunny 目录</summary><ul className="push-collections" aria-label="已拉取的 Bunny 目录">{pulled.collections.map(row=><li key={row.id}>{row.name} · <code>{row.id}</code></li>)}</ul></details>:<p role="status">Bunny 目录为空</p>)}
-      {selected&&pulled&&<>
-        {mapping?<p role="status">{pulled.state==='matched'?'已自动匹配':'已绑定目录'}：{pulled.collections.find(row=>row.id===mapping)?.name} · <code data-testid="bunny-binding">{mapping}</code></p>:
-          <><p>{pulled.state==='reconcile'?'创建回执待核对。请重新拉取目录，若出现多条候选，请核对 Bunny 中的目录 ID 后手动绑定。':pulled.state==='ambiguous'?'有多个同名 Bunny 目录，请按 ID 手动指定。':pulled.state==='occupied'?'同名目录已绑定到其他网红；请创建独立目录或手动指定。':'没有同名 Bunny 目录；可按网红名新建，或手动指定。'}</p>
-          {manualRows.length>0&&<label>从 Bunny 目录手动指定<select value={manual} onChange={e=>setManual(e.target.value)} disabled={pending}><option value="">请选择目录</option>{manualRows.map(row=><option key={row.id} value={row.id}>{row.name} · {row.id}</option>)}</select></label>}
-          <div className="push-line">{pulled.state!=='ambiguous'&&pulled.state!=='reconcile'&&<Button disabled={pending} onClick={()=>changeMapping('POST')}>按网红名创建目录</Button>}
-          {manualRows.length>0&&<Button disabled={pending||!manual} onClick={()=>changeMapping('PUT')}>绑定所选目录</Button>}</div></>}
-      </>}
-      {!server&&<Button variant="primary" disabled={pending||bunny.kind==='loading'||directory.kind!=='ready'} onClick={simulate}>模拟上传分集</Button>}
-      {problem&&<p role="alert">{problem}</p>}{message&&<p role="status">{message}</p>}
-      {result&&<p>目标目录 <code data-testid="push-collection">{result.collectionId}</code> · {result.payload.episodes.length} 集</p>}
-    </section>
+    {!bunny.server&&<section aria-label="模拟上传">
+      <Button variant="primary" disabled={pending||bunny.result.kind==='loading'||directory.kind!=='ready'} onClick={()=>void simulate()}>模拟上传分集</Button>
+      {problem&&<p role="alert">{problem}</p>}
+      {result&&<p role="status">目标合集 <code data-testid="push-collection">{result.collectionId}</code> · {result.payload.episodes.length} 集</p>}
+    </section>}
     <section aria-label="发布载荷"><h3>{result?'模拟发布载荷':'元数据载荷'}</h3><pre data-testid="push-payload">{JSON.stringify(result?.payload??ids,null,2)}</pre></section>
   </div>;
 }

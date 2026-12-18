@@ -6,6 +6,8 @@ import os
 import psycopg
 from fastapi import APIRouter,Request,HTTPException
 
+from .store import PENDING_DRAFTS
+
 
 def console_router(db,authorize):
     router=APIRouter(prefix='/api/console')
@@ -29,8 +31,7 @@ def console_router(db,authorize):
                 sections[key]={'status':'error','message':'此板块暂时无法读取，请重试。'}
         run('videos',lambda c:dict(c.execute("SELECT count(*) AS total,count(*) FILTER(WHERE created_at >= %s AND created_at < %s) AS today "
                                            "FROM intake_assets WHERE media_kind='video' AND trashed_at IS NULL",(start,end)).fetchone()))
-        run('drafts',lambda c:dict(c.execute("SELECT count(*) AS pending FROM drafts d WHERE NOT EXISTS (SELECT 1 FROM publish_jobs j "
-                                           "WHERE j.work_id=d.id AND j.version=d.version)").fetchone()))
+        run('drafts',lambda c:dict(c.execute('SELECT count(*) AS pending ' + PENDING_DRAFTS).fetchone()))
         def intake(c):
             counts=dict(c.execute("SELECT count(*) FILTER(WHERE state IN ('queued','claimed')) AS pending,"
                                   "count(*) FILTER(WHERE state='needs_reconcile') AS reconcile,"
@@ -50,8 +51,16 @@ def console_router(db,authorize):
                     bool_or(s.kind='publish' AND s.status='succeeded') AS published
                     FROM latest j JOIN publish_steps s USING(site,work_id,version)
                     GROUP BY j.site,j.work_id,j.version,j.snapshot,j.confirmed_at) """
-            counts=dict(c.execute(base+"SELECT count(*) FILTER(WHERE pending AND NOT published) AS pending,"
-                                  "count(*) FILTER(WHERE failed) AS failed,count(*) FILTER(WHERE reconcile) AS reconcile FROM states").fetchone())
+            counts=dict(c.execute(base+""", current_versions AS (
+                SELECT s.site,s.work_id,s.version,s.pending AND NOT s.published AS pending,s.failed,s.reconcile FROM states s
+                UNION ALL
+                SELECT p.site,p.work_id,p.version,p.state='active',p.state='failed',false
+                FROM publish_preparations p JOIN drafts d ON d.id=p.work_id AND d.version=p.version
+                WHERE p.state IN ('active','failed')
+            ), counted AS (
+                SELECT DISTINCT ON (site,work_id) * FROM current_versions ORDER BY site,work_id,version DESC
+            ) SELECT count(*) FILTER(WHERE pending) AS pending,count(*) FILTER(WHERE failed) AS failed,
+                     count(*) FILTER(WHERE reconcile) AS reconcile FROM counted""").fetchone())
             rows=c.execute(base+"SELECT site,work_id,version,snapshot->>'title' AS title,confirmed_at,failed,reconcile,pending,published "
                            "FROM states ORDER BY confirmed_at DESC,site,work_id LIMIT 5")
             from urllib.parse import urlencode

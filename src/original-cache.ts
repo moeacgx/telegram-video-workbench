@@ -1,17 +1,24 @@
-/** Explicit recovery for a failed, already frozen media step. Never opens video. */
+/** 提交前检查和队列中的原片恢复共用同一个状态接口。 */
 export const originalCachePath=(id:string)=>`/api/assets/${encodeURIComponent(id)}/original-cache`;
-export type CacheState={kind:'checking'|'requesting'|'missing'|'queued'|'claimed'|'failed'|'corrupt'|'unverified'|'blocked'|'cached'|'error';message?:string};
+const states=['missing','queued','claimed','failed','ready','corrupt','unverified','blocked'] as const;
+type OriginalState=typeof states[number];
+export type CacheState={kind:'checking'|'requesting'|Exclude<OriginalState,'ready'>|'cached'|'error';message?:string};
+
+export async function readOriginalCache(assetId:string,signal:AbortSignal,method='GET'){
+  const response=await fetch(originalCachePath(assetId),{method,cache:'no-store',signal:AbortSignal.any([signal,AbortSignal.timeout(55000)])});
+  const body=await response.json();
+  if(!response.ok)throw Error(typeof body.detail==='string'?body.detail:'原片缓存暂时无法读取。');
+  if(!states.includes(body.state))throw Error('无法识别缓存状态。');
+  return body as {state:OriginalState;error?:string;verifiedChannel?:string};
+}
 
 export async function observeOriginalCache(assetId:string,action:'read'|'recover',signal:AbortSignal,update:(state:CacheState)=>void){
   let method=action==='recover'?'POST':'GET';
   try{
     while(!signal.aborted){
-      const response=await fetch(originalCachePath(assetId),{method,cache:'no-store',signal:AbortSignal.any([signal,AbortSignal.timeout(55000)])});
-      const body=await response.json();
+      const body=await readOriginalCache(assetId,signal,method);
       if(signal.aborted)return;
-      if(!response.ok)throw Error(typeof body.detail==='string'?body.detail:'原片缓存暂时无法读取。');
       const {state,error,verifiedChannel}=body;
-      if(!['missing','queued','claimed','failed','ready','corrupt','unverified','blocked'].includes(state))throw Error('无法识别缓存状态。');
       const channel=verifiedChannel==='bot'?'Bot':typeof verifiedChannel==='string'&&/^user:[1-9]\d*$/.test(verifiedChannel)
         ?`Telegram 用户 ${verifiedChannel.slice(5)}`:undefined;
       update({kind:state==='ready'?'cached':state,message:typeof error==='string'?error:channel?`缓存来自 ${channel}。`:undefined});

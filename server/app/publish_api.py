@@ -17,7 +17,7 @@ from .publish_jobs import SnapshotKey, StepKey
 from .publish_jobs.service import Kind
 from .publish_jobs.snapshot import price_blocker, resolve_images, validate_image_route_template
 from .publish_pg.repository import ImageDefaultsConflict, PostgresPublishStore, PublicationUnsettled
-from .publish_runtime import originals_for
+from .publish_runtime import OriginalPending, originals_for
 from .site_publish.draft import MAX_SITE_VERSION
 
 
@@ -72,22 +72,26 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 'mayBeVisibleBeforePublication': not uploaded}
 
     def preview_result(current, images, *, defaults_revision, has_episodes, use_originals,
-                       route_blockers, draft_blockers=(), frozen=False):
-        reasons = list(dict.fromkeys((*current.configuration, *current.contract, *route_blockers, *draft_blockers)))
+                       route_blockers, draft_blockers=(), pending=(), frozen=False):
+        blockers = list(dict.fromkeys((*current.configuration, *current.contract, *route_blockers, *draft_blockers)))
+        reasons = list(dict.fromkeys((*blockers, *pending)))
         groups = {mode: list(dict.fromkeys('cover' if image['id'] == 'cover' else 'gallery'
                                           for image in images if image['mode'] == mode)) for mode in ('site', 'r2')}
         return {'canQueue': not (frozen or reasons), 'alreadyQueued': frozen, 'blockers': reasons, 'images': images,
+                'preparationBlockers': blockers,
                 'defaultsRevision': defaults_revision, 'serviceRevision': current.revision,
                  'mediaEffects': {'privateR2Originals': use_originals, 'bunnyUpload': has_episodes,
                                  'publicR2Images': groups['r2'], 'siteUploadedImages': groups['site'],
                                   'siteDraft': True, 'siteDownloads': use_originals, 'publicRequiresApproval': True}}
 
     def plan(repo, conn, draft, config, current):
-        images, targets, reasons = [], [], []
+        images, targets, reasons, pending = [], [], [], []
         originals = {}
         try:
             originals = load_originals(conn, draft)
             repo.check_original_cache(draft, originals, settings.media_cache_dir)
+        except OriginalPending as exc:
+            pending.append(str(exc))
         except ValueError as exc:
             reasons.append(str(exc))
         try:
@@ -101,26 +105,31 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             reasons.append(problem)
         if draft.mode != 'single' and any(not episode.title.strip() for episode in draft.episodes):
             reasons.append('请为每一集保存标题。')
-        if not draft.bunnyPersonId:
-            reasons.append('请选择本作品的 Bunny 路由网红。')
-        elif config.bunny_library != 'mock-library':
-            try:
+        try:
+            if draft.bunny_route:
+                draft.direct_collection(config.bunny_library)
+            elif not draft.bunnyPersonId:
+                reasons.append('请在「发布选项」选择 Bunny 合集。')
+            elif config.bunny_library != 'mock-library':
                 collections = repo.bunny_collections(config.bunny_library)
                 route_collection(draft.bunnyPersonId, collections)
                 config = config.model_copy(update={'bunny_collections': collections})
-            except ValueError as exc:
-                reasons.append(str(exc))
-        for image, problem in resolve_images(draft, originals, config, origins):
+        except ValueError as exc:
+            reasons.append(str(exc))
+        for image, problem in resolve_images(draft, originals, config, origins, awaiting_originals=bool(pending)):
             if problem is not None:
                 images.append(problem)
-                reasons.append(problem['blocker'])
+                if problem.get('pendingFrame'):
+                    pending.append(problem['blocker'])
+                else:
+                    reasons.append(problem['blocker'])
             else:
                 targets.append(image)
                 images.append(image_view(image))
         cover = next((image['mode'] for image in images if image['id'] == 'cover'), 'site')
         gallery = next((image['mode'] for image in images if image['id'] != 'cover'), 'site')
         route_blockers = current.image_blockers(tuple(targets), (cover, gallery))
-        return originals, images, route_blockers, reasons
+        return originals, images, route_blockers, reasons, pending
 
     def defaults_view(revision, routes):
         return {'defaultsRevision': revision, **routes.model_dump(mode='json', exclude_none=True)}
@@ -229,6 +238,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             repo=repository(conn)
             keys=repo.list_latest_local(frozenSite,after=after,limit=limit+1,state=state)
             items=[view(repo,key,readonly=True) for key in keys[:limit]]
+            if items:
+                slots = {(str(row['id']),row['version']):row['slot'] for row in conn.execute(
+                    'SELECT id,version,slot FROM drafts WHERE id = ANY(%s)', ([key.work_id for key in keys[:limit]],))}
+                for item in items:
+                    item['slot'] = slots.get((item['workId'],item['version']))
         return {'items':items,'next':str(keys[limit-1].work_id) if len(keys)>limit else None}
 
     @router.get('/local-records/{work_id}/{version}')
@@ -366,10 +380,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         return preview_result(current, [], has_episodes=bool(draft.episodes), use_originals=False,
                                               defaults_revision=revision,
                                               route_blockers=[str(exc)])
-                    _, images, route_blockers, reasons = plan(repo, conn, draft, config, current)
+                    _, images, route_blockers, reasons, pending = plan(repo, conn, draft, config, current)
                     return preview_result(current, images, has_episodes=bool(draft.episodes),
                                           use_originals=bool(config.download_bucket),
-                                          defaults_revision=revision, route_blockers=route_blockers, draft_blockers=reasons)
+                                          defaults_revision=revision, route_blockers=route_blockers, draft_blockers=reasons,
+                                          pending=pending)
             except store.Conflict:
                 raise HTTPException(409, '草稿版本已变化，请重新加载。') from None
 
@@ -418,11 +433,12 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                     raise HTTPException(409, '发布配置已变更，请核对后保存新版本。')
                 if not draft.frames or not draft.cover or (draft.mode != 'single' and any(not ep.title.strip() for ep in draft.episodes)):
                     raise HTTPException(422, '请填写合集分集标题、添加截图或手传图片并选择封面。')
-                if not draft.bunnyPersonId:
-                    raise HTTPException(422, '请选择本作品的 Bunny 路由网红。')
+                if not draft.bunny_route and not draft.bunnyPersonId:
+                    raise HTTPException(422, '请在「发布选项」选择 Bunny 合集。')
                 if problem := price_blocker(draft.permission, draft.metadata.price if draft.metadata else None):
                     raise HTTPException(422, problem)
                 try:
+                    draft.direct_collection(settings.bunny_library)
                     config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,prior)
                     r2_resolver.require_delivery_mode(config,body.makePublic)
                 except ValueError as exc:
@@ -461,11 +477,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         r2_resolver.require_delivery_mode(config,bool(intent and intent['make_public']))
                         if any(not frame.image or (prepared is not None and frame.source != 'upload' and not frame.originId) for frame in draft.frames):
                             raise ValueError('仍有待截帧时间点，请提交后台处理。')
-                        originals, _, blockers, reasons = plan(repo, conn, draft, config, current)
+                        originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
                         if blockers:
                             raise HTTPException(503, ' '.join(blockers))
-                        if reasons:
-                            raise ValueError(' '.join(dict.fromkeys(reasons)))
+                        if reasons or pending:
+                            raise ValueError(' '.join(dict.fromkeys([*reasons, *pending])))
                         repo.confirm_saved(key.site, work_id, version, originals, config,
                                            reload_originals=lambda saved: load_originals(conn, saved),
                                            media_cache_dir=settings.media_cache_dir,

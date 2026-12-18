@@ -70,6 +70,10 @@ class OriginalUnavailable(FileNotFoundError):
     pass
 
 
+class OriginalPending(ValueError):
+    """可在准备任务中补齐的原片缓存，正式入队时仍须通过核验。"""
+
+
 def originals_for(conn, draft: Draft, *, sources=None) -> dict[str, Original]:
     intake = PgIntakeStore(conn)
     jobs = PgOriginalJobs(conn)
@@ -98,7 +102,7 @@ def originals_for(conn, draft: Draft, *, sources=None) -> dict[str, Original]:
         if not identity.get('checksum') or not identity.get('size'):
             state = {'failed': '原片缓存恢复失败', 'queued': '原片等待缓存', 'claimed': '原片正在缓存'}.get(
                 job['state'] if job else None, '原片缓存尚未核验或已失效')
-            raise ValueError(f'第 {numbers} 集{state}。请在素材页查看原片缓存，恢复并核验完成后重新确认发布。')
+            raise OriginalPending(f'第 {numbers} 集{state}，提交后将获取并核验原片。')
         originals[asset_id] = Original(ref=asset_id, version=f'intake:{asset_id}',
                                       size=identity['size'], checksum=identity['checksum'])
     return originals
@@ -119,7 +123,7 @@ def require_cached_originals(draft: Draft, originals: dict[str, Original], media
         except OSError:
             problems.append(f'第 {number} 集的已核验原片缓存当前不可读。')
     if problems:
-        raise ValueError(' '.join((*problems, '请恢复缓存后重新确认发布。')))
+        raise OriginalPending(' '.join((*problems, '提交后将重新获取并核验原片。')))
 
 
 def source_receipt_identity(episode: FrozenEpisode, receipt: Receipt | None) -> dict:

@@ -19,7 +19,7 @@ export type PublishImage=ImageIdentity & (
 );
 export type PlannedImage=PublishImage|(ImageIdentity&{blocker:string});
 export type PublishJob={
-  site?:string;readonly?:boolean;
+  site?:string;readonly?:boolean;slot?:string;
   workId:string;title:string;version:number;superseded:boolean;published:boolean;canPublish:boolean;
   defaultsRevision:number|null;
   publicApproved:boolean;workUrl:string|null;sourceDateUnsynced:boolean;configurationMissing:string[];contractBlockers:string[];routeBlockers:string[];
@@ -29,6 +29,7 @@ type ImageGroup='cover'|'gallery';
 export type Preflight={
   serviceRevision:number;
   canQueue:boolean;alreadyQueued:boolean;blockers:string[];images:PlannedImage[];
+  preparationBlockers?:string[];
   defaultsRevision:number|null;
   mediaEffects:{privateR2Originals:boolean;bunnyUpload:boolean;publicR2Images:ImageGroup[];siteUploadedImages:ImageGroup[];
     siteDraft:boolean;siteDownloads:boolean;publicRequiresApproval:boolean};
@@ -134,6 +135,7 @@ export async function readPreflight(workId:string,version:number,signal?:AbortSi
   if(typeof result.canQueue!=='boolean'||typeof result.alreadyQueued!=='boolean'
     ||!validRevision(result.serviceRevision)||(!(result.alreadyQueued&&result.defaultsRevision===null)&&!validRevision(result.defaultsRevision))
     ||!Array.isArray(result.blockers)||!result.blockers.every(reason=>typeof reason==='string')
+    ||(result.preparationBlockers!==undefined&&(!Array.isArray(result.preparationBlockers)||!result.preparationBlockers.every(reason=>typeof reason==='string')))
     ||!Array.isArray(result.images)||!result.images.every(validImagePlan)
     ||(result.canQueue&&(!result.images.some(image=>image.id==='cover')||result.images.some(image=>'blocker' in image)))
     ||!effects||typeof effects.privateR2Originals!=='boolean'||typeof effects.bunnyUpload!=='boolean'
