@@ -18,7 +18,6 @@ import {OverviewPage} from './pages/overview';
 import {SourcesPage} from './pages/sources';
 import {TelegramAccountsPage} from './pages/telegram-accounts';
 import {TasksPage} from './pages/collection-tasks';
-import {IntakePage} from './pages/intake';
 import {LibraryPage} from './pages/library';
 import {DraftsPage} from './pages/drafts';
 import {PublishQueuePage} from './pages/publish-queue';
@@ -490,7 +489,7 @@ function App(){
     {signedIn?<AppShell page={page} hash={hash}>{({
       overview:<OverviewPage sources={sourcesLoading||sourceError?undefined:serverSources.length}/>,
       'telegram/accounts':<TelegramAccountsPage onAccountsChanged={()=>{clearTelegramThumbnails();setSourceAttempt(n=>n+1)}}/>,sources:<SourcesPage {...intakeProps}/>,tasks:<TasksPage {...intakeProps}/>,
-      intake:<IntakePage onAssetsChanged={refreshAssets}/>,library:<LibraryPage>{grid}</LibraryPage>,
+      library:<LibraryPage>{grid}</LibraryPage>,
       drafts:<><Feedback issue={issue} notice={notice}/><DraftsPage versions={pendingDrafts} open={slot=>{const next=targetForSlot(slot);if(next)void openTarget(next)}}/></>,
       'publishing/queue':<PublishQueuePage/>,'publishing/history':<PublishHistoryPage/>,
       'settings/site':<ConnectionsPage key="site" service="site"/>,

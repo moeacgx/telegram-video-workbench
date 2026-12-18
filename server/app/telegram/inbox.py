@@ -221,9 +221,9 @@ class PgInbox:
                 if receipt.relay == (relay, message_id):
                     return receipt
                 if receipt.status in ('pending', 'unknown') and receipt.attempt_started:
-                    # Only the user transport can correlate MTProto random IDs.
-                    # Keep this event queued until its send/readback settles.
-                    raise IntakeConflict('独立副本等待用户会话逐成员核对。')
+                    # The persisted per-attempt ticket and matching document ID bind
+                    # this exact channel message to the source asset.
+                    return self.store.settle(receipt.id, 'sent', relay=(relay, message_id))
                 raise IntakeConflict('独立副本标记对应另一条消息或未开始的投递。')
             elif receipt and receipt.lane == 'dm':
                 _, bot, chat, message = receipt.key.split(':')

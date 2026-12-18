@@ -8,7 +8,7 @@ import pytest
 from telethon import errors, types
 
 from app import agent_entry, bot_entry
-from app.intake import BotRef, Media, MemoryIntakeStore, SourceRef, dm_key, resend_key
+from app.intake import BotRef, IntakeConflict, Media, MemoryIntakeStore, NewAsset, SourceRef, dm_key, forward_key, resend_key
 from app.telegram.inbox import PgInbox
 from app.topics import Source
 
@@ -44,6 +44,42 @@ def memory_inbox(conn=None):
     inbox.store = MemoryIntakeStore()
     inbox.finish = Mock()
     return inbox
+
+
+def test_bot_channel_observation_confirms_a_copy_with_its_persisted_ticket():
+    inbox = memory_inbox()
+    ref = SourceRef(24, 6)
+    registered = inbox.store.register(NewAsset('source', Media('video', size_bytes=123), ref=ref),
+                                      'forward', forward_key(ref))
+    ticket = f'wvbsource24m6c{"1" * 16}d42b{"a" * 24}n1p1'
+    inbox.store.start_delivery([registered.receipt.id], tickets={registered.receipt.id: ticket})
+    inbox.store.settle(registered.receipt.id, 'unknown', error='模拟发送后回执中断')
+    payload = {
+        'media': {'caption': f'原始说明\n{ticket}'},
+        'document_id': 42,
+        'sender_id': 7,
+        'own_bot_id': None,
+        'post': False,
+        'reply_to': False,
+        'forwarded': False,
+    }
+
+    receipt = inbox.observe(RELAY, 81, payload)
+
+    assert receipt.status == 'sent'
+    assert receipt.relay == (22, 81)
+    assert receipt.asset_id == registered.asset.id
+
+    other_ref = SourceRef(24, 7)
+    other = inbox.store.register(NewAsset('source', Media('video', size_bytes=123), ref=other_ref),
+                                 'forward', forward_key(other_ref))
+    other_ticket = f'wvbsource24m7c{"2" * 16}d42b{"b" * 24}n1p1'
+    inbox.store.start_delivery([other.receipt.id], tickets={other.receipt.id: other_ticket})
+    payload['media']['caption'] = other_ticket
+    payload['document_id'] = 43
+    with pytest.raises(IntakeConflict):
+        inbox.observe(RELAY, 82, payload)
+    assert inbox.store.receipt(other.receipt.key).status == 'pending'
 
 
 @pytest.mark.asyncio

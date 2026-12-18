@@ -118,12 +118,16 @@ async def test_range_uses_explicit_account_and_automatic_fallback(channels):
         assert c.readers == ['user:8', 'user:8'] and c.bot.calls == []
         c.readers.clear()
         c.choice.get.return_value = ChannelChoice()
-        c.user.fail_read = c.user.read_count + 1
+        automatic = await http.get(url(c.asset), headers=headers)
+        assert automatic.status_code == 206 and automatic.content == picked.content
+        assert not c.readers
+        assert c.bot.calls == [(65536, 65536, 1)]
+        assert 'x-wvb-document' not in automatic.headers and 'x-wvb-size' not in automatic.headers
+
+        c.bot.fail_read = c.bot.read_count + 1
         fallback = await http.get(url(c.asset), headers=headers)
         assert fallback.status_code == 206 and fallback.content == picked.content
-        assert c.readers == ['user:7', 'user:8', 'user:8']
-        assert c.bot.calls == [(65536, 65536, 1)]
-        assert 'x-wvb-document' not in fallback.headers and 'x-wvb-size' not in fallback.headers
+        assert c.readers == ['user:7', 'user:8']
 
 
 @pytest.mark.parametrize(('failure', 'status', 'reason'), [
@@ -171,7 +175,7 @@ async def test_bot_worker_reads_confirmed_original_and_never_accepts_external_me
     verified_path = c.cache.path(c.asset.id)
     assert verified_path.read_bytes() == DATA
     assert set(c.cache.root.iterdir()) == {verified_path, c.cache.root / '.download-quota.lock'}
-    assert c.readers == ([] if mode == 'bot' else ['user:7', 'user:8'])
+    assert not c.readers
     assert jobs.verify.call_args.args[1]['channel'] == 'bot'
     assert jobs.finish.call_args.args[:2] == (job, 'ready')
     async with in_process(c.bot_app) as internal, in_process(c.app) as public:
