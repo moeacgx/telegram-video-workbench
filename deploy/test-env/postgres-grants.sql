@@ -28,7 +28,7 @@ GRANT INSERT ON account_sessions, attachments, drafts, episodes, frames,
   telegram_intake_jobs, telegram_original_jobs, telegram_relay_progress,
   publish_jobs, publish_steps, publish_attachment_pins, publish_original_pins TO wvb_api;
 GRANT UPDATE ON drafts, asset_field_sets, asset_fields TO wvb_api;
-GRANT UPDATE (trashed_at, cleanup_revision) ON intake_assets TO wvb_api;
+GRANT UPDATE (trashed_at, cleanup_revision, submitted_at) ON intake_assets TO wvb_api;
 GRANT UPDATE (account_key, key_version, nonce, ciphertext, updated_at) ON account_sessions TO wvb_api;
 GRANT UPDATE (sha256) ON attachments TO wvb_api;
 GRANT UPDATE (collection_id) ON bunny_person_collections TO wvb_api;
