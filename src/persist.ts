@@ -175,6 +175,22 @@ export type AssetPage={status:'ok';items:ServerAsset[];next:string|null;counts?:
 
 const authState=(res:Response)=>res.headers.get('x-wvb-auth')==='not_configured'?'auth_not_configured' as const:'auth_required' as const;
 
+// 旧草稿可能引用其他分页里的素材。分批补读，读不到的分集保留未知时长。
+export async function loadDraftAssets(ids:string[],signal:AbortSignal){
+  const items:ServerAsset[]=[];
+  const batchSize=6;
+  for(let start=0;start<ids.length&&!signal.aborted;start+=batchSize){
+    const batch=ids.slice(start,start+batchSize);
+    await Promise.allSettled(batch.map(async id=>{
+      const res=await fetch('/api/assets/'+encodeURIComponent(id),{cache:'no-store',signal});
+      if(!res.ok)return;
+      const item:ServerAsset=await res.json();
+      if(item?.id===id&&item.media)items.push(item);
+    }));
+  }
+  return items;
+}
+
 export async function listAssets(filter:AssetFilter,cursor:string|null=null,signal?:AbortSignal):Promise<AssetPage>{
   const q=new URLSearchParams({dimension:filter.dimension,limit:'60'});
   if(filter.source)q.set('source',filter.source);

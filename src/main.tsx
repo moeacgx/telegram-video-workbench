@@ -9,7 +9,7 @@ import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
 import type {LibraryCounts} from './persist';
-import {detectMode,listAssets,listServerDrafts,listSources,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
+import {detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
 import {readSession} from './admin-auth';
 import {useSyncExternalStore} from 'react';
 import {resolveRoute,subscribeRoute,writeRoute} from './app-routes';
@@ -268,10 +268,11 @@ function App(){
   const assetStatus=currentAssets?.status??'idle';
   const assetNext=currentAssets?.next??null;
   const assetError=currentAssets?.error??'';
-  const remember=(items:ServerAsset[],request:number)=>setKnown(previous=>{
+  const remember=(items:ServerAsset[],request:number,onlyMissing=false)=>setKnown(previous=>{
     const next=new Map(previous);
     for(const asset of items){
       const current=next.get(asset.id);
+      if(onlyMissing&&current?.asset)continue;
       const title=asset.titleSync?latestAssetTitle(current?.title,{value:asset.titleSync,request}):current?.title;
       next.set(asset.id,{asset,title,sourceText:asset.media.caption});
     }
@@ -280,6 +281,18 @@ function App(){
   const updateAssetTitle=useCallback((id:string,incoming:AssetTitleSnapshot,sourceText:string|null)=>{
     setKnown(previous=>updateKnownAssetTitle(previous,id,incoming,sourceText));
   },[]);
+  useEffect(()=>{
+    if(!signedIn||!target||!draft)return;
+    const ids=new Set(draft.episodes.map(episode=>episode.asset));
+    const missing=[...ids].filter(id=>!known.get(id)?.asset);
+    if(!missing.length)return;
+    const controller=new AbortController();
+    const request=startAssetTitleRequest();
+    void loadDraftAssets(missing,controller.signal).then(items=>{
+      if(!controller.signal.aborted&&items.length)remember(items,request,true);
+    });
+    return ()=>controller.abort();
+  },[signedIn,target,draft?.id]);
   useEffect(()=>{
     if(!signedIn||page!=='library')return;
     const controller=Object.assign(new AbortController(),{paging:false});
@@ -835,10 +848,9 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
         <section inert={busy}>
           <div className="section-title"><SlidersHorizontal size={15}/><h2>作品资料</h2></div>
           <div className="inspector-body">
-            {single?<WorkTitleInput key={D.id} title={D.title} busy={busy} original={original} parts={parts}
-              duration={current?.duration} onChange={title=>edit({title})}
-              people={selectedNames('person')} outfits={selectedNames('outfit')}/>:
-              <label>合集标题<input value={D.title} disabled={busy} onChange={e=>edit({title:e.target.value})}/></label>}
+            <WorkTitleInput key={D.id} title={D.title} busy={busy} original={original} parts={parts}
+              single={single} durations={D.episodes.map(episode=>cardOf(episode.asset).duration)}
+              onChange={title=>edit({title})} people={selectedNames('person')} outfits={selectedNames('outfit')}/>
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
             <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片</small></span></Button>

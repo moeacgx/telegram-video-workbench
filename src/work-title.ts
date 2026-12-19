@@ -1,6 +1,16 @@
 const updateDate = /(?<!\d)((?:19|20)\d{2})\s*年\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*日?)?/u;
 const membership = /^(?:s?vip\d*|会员|付费群|付费资源|群内资源)$/iu;
 
+export function workTitleDuration(durations: number[]) {
+  let totalMs = 0;
+  for (const seconds of durations) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return '';
+    // 先累计各集的原始毫秒数，避免逐集取整丢掉凑满一分钟的零头。
+    totalMs += Math.round(seconds * 1000);
+  }
+  return totalMs > 0 ? Math.max(1, Math.floor(totalMs / 60_000)) + '分钟' : '';
+}
+
 export function titleTags(text: string) {
   const tags = Array.from(text.matchAll(/#\s*([\p{L}\p{M}\p{N}_-]+)/gu), match => match[1]);
   return [...new Set(tags.filter(tag => !membership.test(tag) && !/^\d+$/.test(tag)))];
