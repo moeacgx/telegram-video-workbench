@@ -345,6 +345,54 @@ def test_history_pages_apply_ranges_and_open_only_the_configured_user(monkeypatc
     assert requests and requests[0][0] == '来源'
 
 
+def test_history_pages_ascending_order_and_cursor_validation(monkeypatch):
+    from app.telegram import history
+
+    monkeypatch.setenv('WVB_TELEGRAM_ENABLED', '1')
+    monkeypatch.setenv('WVB_TELEGRAM_OPERATOR_TOKEN', 'operator-fixture')
+    monkeypatch.setattr(history, 'HISTORY_SCAN_LIMIT', 10)
+    messages = [video(i) for i in range(1, 8)]
+
+    def iterate(peer, **kwargs):
+        ordered = messages if kwargs.get('reverse') else list(reversed(messages))
+        min_id = kwargs.get('min_id', 0)
+        max_id = kwargs.get('max_id', 2**31)
+        return AsyncItems(m for m in ordered if min_id < m.id < max_id)
+
+    @asynccontextmanager
+    async def open_user(db, account):
+        yield SimpleNamespace(get_entity=AsyncMock(return_value='来源'), iter_messages=iterate)
+
+    class BindConn:
+        def execute(self, sql, params=None):
+            return SimpleNamespace(fetchone=lambda: {'revision': 0})
+
+    class BindDB:
+        def __enter__(self):
+            return BindConn()
+
+        def __exit__(self, *args):
+            return False
+
+    app = FastAPI()
+    app.include_router(worker_router(lambda: BindDB(), SourceRegistry([Source('s', 'channel', '来源', 24, 'user:8')]),
+                                     open_user=open_user))
+    http = TestClient(app)
+    headers = {'Authorization': 'Bearer operator-fixture'}
+    path = '/api/telegram/sources/s/history'
+    assert http.get(path, params={'order': 'asc', 'before': 5}, headers=headers).status_code == 422
+    assert http.get(path, params={'order': 'desc', 'after': 2}, headers=headers).status_code == 422
+    p1 = http.get(path, params={'order': 'asc', 'first': 2, 'last': 6, 'limit': 2}, headers=headers).json()
+    assert [i['messageId'] for i in p1['items']] == [2, 3]
+    assert p1['next'] == 3
+    p2 = http.get(path, params={'order': 'asc', 'first': 2, 'last': 6, 'limit': 2, 'after': p1['next']}, headers=headers).json()
+    assert [i['messageId'] for i in p2['items']] == [4, 5]
+    assert p2['next'] == 5
+    p3 = http.get(path, params={'order': 'asc', 'first': 2, 'last': 6, 'limit': 2, 'after': p2['next']}, headers=headers).json()
+    assert [i['messageId'] for i in p3['items']] == [6]
+    assert p3['next'] is None
+
+
 @pytest.mark.asyncio
 async def test_relay_scan_records_non_media_progress_and_uses_only_configured_account(monkeypatch):
     from app import agent_entry
@@ -597,3 +645,135 @@ async def test_bot_reopens_saved_encrypted_session_instead_of_creating_another(m
     assert fake_client == ['bot:7', '', 'bot:7', 'session-fixture']
     assert written == [('db', 'cipher-fixture', 'bot', 7, 'session-fixture')]
     assert tg.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_bot_clears_relay_markers_instead_of_user_account(monkeypatch):
+    from telethon import errors, types
+    from app import bot_entry
+    from app.telegram.inbox import PgInbox
+
+    assert not hasattr(TelethonSourceTransport, 'clear_copy_marker')
+
+    marker1 = 'wvbsource24m1c0123456789abcdefd9b0123456789abcdef01234567n1p1'
+    marker2 = 'wvbbot0123456789abcdef0123456789abcdef'
+    bold = types.MessageEntityBold(offset=0, length=2)
+    trailing = types.MessageEntityCode(offset=3, length=len(marker1))
+    assert bot_entry.strip_relay_marker(f'标题\n{marker1}', [bold, trailing], marker1) == ('标题', [bold])
+    assert bot_entry.strip_relay_marker(marker2, [], marker2) == ('', [])
+    assert bot_entry.strip_relay_marker('用户已手动改标题', [], marker1) is None
+
+    receipt_sent = SimpleNamespace(status='sent', ticket=marker1, lane='forward')
+    assert PgInbox._relay_cleanup_marker({'media': {'caption': f'标题\n{marker1}'}}, receipt_sent) == marker1
+    assert PgInbox._relay_cleanup_marker({'media': {'caption': '普通说明'}}, receipt_sent) is None
+    assert PgInbox._relay_cleanup_marker({'media': {'caption': f'标题\n{marker1}'}},
+                                         SimpleNamespace(status='sent', ticket=None, lane='relay')) is None
+    assert PgInbox._relay_cleanup_marker({'media': {'caption': f'标题\n{marker1}'}},
+                                         SimpleNamespace(status='sent', ticket=marker1, lane='relay')) is None
+
+    edited, cleared = [], []
+    msg1 = SimpleNamespace(id=10, raw_text=f'标题\n{marker1}', entities=[bold, trailing])
+    msg2 = SimpleNamespace(id=11, raw_text='已人工改标题', entities=[])
+    msg3 = SimpleNamespace(id=12, raw_text=marker2, entities=[])
+
+    async def fake_edit(peer, message_id, text, *, formatting_entities=None, parse_mode=None):
+        if message_id == 12:
+            exc = errors.FloodWaitError(request=None, capture=17)
+            exc.seconds = 17
+            raise exc
+        edited.append((peer, message_id, text, formatting_entities, parse_mode))
+
+    monkeypatch.setattr(bot_entry, 'relay_peer', AsyncMock(return_value='relay-peer'))
+    bot_client = SimpleNamespace(
+        get_messages=AsyncMock(side_effect=lambda peer, *, ids: {10: msg1, 11: msg2, 12: msg3}[ids]),
+        edit_message=AsyncMock(side_effect=fake_edit),
+    )
+    inbox = SimpleNamespace(clear_marker_cleanup=lambda chat, mid: cleared.append((chat, mid)))
+    cooldown = await bot_entry.clear_relay_markers(
+        bot_client, inbox, -10022,
+        [{'message_id': 10, 'marker': marker1}, {'message_id': 11, 'marker': marker1}, {'message_id': 12, 'marker': marker2}],
+    )
+    assert cooldown == 17
+    assert edited == [('relay-peer', 10, '标题', [bold], None)]
+    # msg1 cleaned, msg2 skipped (already edited by user), msg3 stays pending after FloodWait
+    assert cleared == [(-10022, 10), (-10022, 11)]
+    assert [call.kwargs['ids'] for call in bot_client.get_messages.await_args_list] == [10, 11, 12]
+
+
+@pytest.mark.asyncio
+async def test_bot_marker_cleanup_defers_temporary_errors_and_skips_permanent_ones(monkeypatch):
+    from telethon import errors, types
+    from app import bot_entry
+
+    marker = 'wvbbot0123456789abcdef0123456789abcdef'
+    bold = types.MessageEntityBold(offset=0, length=2)
+    edited, cleared, deferred = [], [], []
+    messages = {
+        10: TimeoutError('临时读取失败'),
+        11: SimpleNamespace(id=11, raw_text=f'标题\n{marker}', entities=[bold]),
+        12: SimpleNamespace(id=12, raw_text=f'另一标题\n{marker}', entities=[]),
+        13: SimpleNamespace(id=13, raw_text=f'权限标题\n{marker}', entities=[]),
+    }
+
+    async def fake_get(peer, *, ids):
+        value = messages[ids]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    async def fake_edit(peer, message_id, text, *, formatting_entities=None, parse_mode=None):
+        if message_id == 12:
+            raise OSError('临时编辑失败')
+        if message_id == 13:
+            raise errors.MessageAuthorRequiredError(request=None)
+        edited.append((peer, message_id, text, formatting_entities))
+
+    monkeypatch.setattr(bot_entry, 'relay_peer', AsyncMock(return_value='relay-peer'))
+    bot_client = SimpleNamespace(get_messages=AsyncMock(side_effect=fake_get),
+                                 edit_message=AsyncMock(side_effect=fake_edit))
+    inbox = SimpleNamespace(clear_marker_cleanup=lambda chat, mid: cleared.append((chat, mid)),
+                            defer_marker_cleanup=lambda chat, mid, seconds: deferred.append((chat, mid, seconds)))
+    cooldown = await bot_entry.clear_relay_markers(
+        bot_client, inbox, -10022,
+        [{'message_id': mid, 'marker': marker} for mid in (10, 11, 12, 13)])
+    assert cooldown == 0
+    assert edited == [('relay-peer', 11, '标题', [bold])]
+    assert deferred == [(-10022, 10, 60), (-10022, 12, 60)]
+    assert cleared == [(-10022, 11), (-10022, 13)]
+
+
+@pytest.mark.asyncio
+async def test_bot_marker_cleanup_cools_down_when_relay_peer_is_forbidden(monkeypatch):
+    from telethon import errors
+    from app import bot_entry
+
+    monkeypatch.setattr(bot_entry, 'relay_peer', AsyncMock(side_effect=errors.ChatForbiddenError(request=None)))
+    bot_client = SimpleNamespace(get_messages=AsyncMock(), edit_message=AsyncMock())
+    inbox = SimpleNamespace(clear_marker_cleanup=AsyncMock(), defer_marker_cleanup=AsyncMock())
+    assert await bot_entry.clear_relay_markers(bot_client, inbox, -10022,
+                                               [{'message_id': 10, 'marker': 'marker'}]) == 60
+    bot_client.get_messages.assert_not_awaited()
+    inbox.clear_marker_cleanup.assert_not_called()
+    inbox.defer_marker_cleanup.assert_not_called()
+    monkeypatch.setattr(bot_entry, 'relay_peer', AsyncMock(side_effect=TimeoutError('peer timeout')))
+    assert await bot_entry.clear_relay_markers(bot_client, inbox, -10022,
+                                               [{'message_id': 10, 'marker': 'marker'}]) == 60
+
+
+def test_pending_marker_cleanups_only_returns_due_rows_and_defer_keeps_marker():
+    from app.telegram.inbox import PgInbox
+
+    calls = []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            calls.append((sql, params))
+            return SimpleNamespace(fetchall=lambda: [])
+
+    inbox = PgInbox(Conn())
+    assert inbox.pending_marker_cleanups(-10022) == []
+    inbox.defer_marker_cleanup(-10022, 10, 60)
+    assert 'next_attempt_at <= clock_timestamp()' in calls[0][0]
+    assert 'ORDER BY next_attempt_at, message_id' in calls[0][0]
+    assert 'make_interval' in calls[1][0] and "payload - 'marker_cleanup'" not in calls[1][0]
+    assert calls[1][1] == (60, -10022, 10)

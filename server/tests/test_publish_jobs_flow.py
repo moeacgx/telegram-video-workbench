@@ -11,6 +11,7 @@ from app.publish_jobs import (
     Claim, FrozenSnapshot, JobService, Original, Receipt, Settings, SnapshotKey,
     StepState, StepKey,
 )
+from app.publish_jobs.snapshot import freeze, validate_image_route_template
 
 
 class JsonStore:
@@ -119,6 +120,95 @@ def test_upload_cover_rejects_invalid_custom_path(sample, path):
     settings = settings.model_copy(update={'cover': Route(mode='r2', path=path)})
     with pytest.raises(ValueError):
         confirmed((draft, originals, settings))
+
+
+def test_cover_and_screenshots_share_one_webp_folder(sample):
+    draft, originals, _ = sample
+    draft.bunnyPersonId = 'person'
+    settings = Settings(download_bucket=None, bunny_library='24', bunny_collections={'person': '91fa'},
+                        image_bucket='pictures', image_domain='img.example.test',
+                        cover=Route(mode='r2', directory='work', path='unused'),
+                        shots=Route(mode='r2', directory='work', path='unused'))
+    key = SnapshotKey(site='test-site', work_id=draft.id, version=7)
+    frozen = freeze(key, draft, originals, settings, None)
+    folder = f'c-91fa/w-{draft.id}'
+    assert frozen.cover.object_key == f'{folder}/cover.webp'
+    shot = frozen.gallery[0]
+    assert shot.object_key.startswith(f'{folder}/shot-{shot.image_id}-') and shot.object_key.endswith('.webp')
+
+    custom = settings.model_copy(update={
+        'cover': Route(mode='r2', directory='custom', path='images/posts', quality=82),
+        'shots': Route(mode='r2', directory='custom', path='images/posts', quality=82)})
+    prefixed = freeze(key, draft, originals, custom, None)
+    assert prefixed.cover.object_key == f'images/posts/w-{draft.id}/cover.webp'
+    assert prefixed.gallery[0].object_key.rsplit('/', 1)[0] == f'images/posts/w-{draft.id}'
+
+    explicit_route = Route(mode='r2', directory='custom', path='images/{workId}', quality=82)
+    validate_image_route_template(explicit_route)
+    explicit = settings.model_copy(update={'cover': explicit_route, 'shots': explicit_route})
+    resolved = freeze(key, draft, originals, explicit, None)
+    assert resolved.cover.object_key == f'images/{draft.id}/cover.webp'
+    assert resolved.gallery[0].object_key.rsplit('/', 1)[0] == f'images/{draft.id}'
+    with pytest.raises(ValueError, match='episodeId'):
+        validate_image_route_template(Route(mode='r2', directory='custom', path='images/{episodeId}', quality=82))
+    legacy_shots = Route(mode='r2', directory='custom', path='覆盖/{episodeId}')
+    validate_image_route_template(legacy_shots)
+    legacy = settings.model_copy(update={'shots': legacy_shots})
+    legacy_frozen = freeze(key, draft, originals, legacy, None)
+    assert legacy_frozen.gallery[0].object_key.startswith(f'覆盖/{uid(3)}/w-{draft.id}/shot-')
+    legacy_fixed_route = Route(mode='r2', directory='custom', path='images/posts')
+    validate_image_route_template(legacy_fixed_route)
+    legacy_fixed = settings.model_copy(update={'cover': legacy_fixed_route, 'shots': legacy_fixed_route})
+    legacy_fixed_frozen = freeze(key, draft, originals, legacy_fixed, None)
+    assert legacy_fixed_frozen.cover.object_key == f'images/posts/w-{draft.id}/cover.webp'
+
+
+def test_global_image_defaults_save_accepts_work_id_prefix_with_quality(sample, monkeypatch):
+    from contextlib import nullcontext
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    from app.publish_api import publish_router
+
+    draft, originals, _ = sample
+    saved = []
+
+    class Conn:
+        def transaction(self):
+            return nullcontext()
+
+    class Repo:
+        def image_defaults(self):
+            empty = Route(mode='site', directory='work', path='')
+            return 0, Routes(cover=empty, shots=empty)
+
+        def save_image_defaults(self, revision, routes):
+            assert revision == 0
+            saved.append(routes)
+            return 1, routes
+
+    repo = Repo()
+    settings = SimpleNamespace(service_revision=0, r2_account='a' * 32, r2_download_bucket=None,
+                               r2_image_bucket='pictures', r2_image_domain='img.example.test')
+    from app import r2_store
+    monkeypatch.setattr(r2_store, 'lock', lambda conn: {'revision': 0})
+    def authorize(request: Request):
+        return None
+    app = FastAPI()
+    app.include_router(publish_router(settings, lambda: nullcontext(Conn()), authorize,
+                                      repository=lambda conn: repo, load_originals=lambda conn, draft: originals))
+    client = TestClient(app)
+    route = Route(mode='r2', directory='custom', path='images/{workId}', quality=82)
+    response = client.put('/api/publish/image-defaults', json={'defaultsRevision': 0,
+                                                               'cover': route.model_dump(mode='json', exclude_none=True),
+                                                               'shots': route.model_dump(mode='json', exclude_none=True)})
+    assert response.status_code == 200, response.json()
+    assert saved and saved[0].cover == route and saved[0].shots == route
+    frozen_settings = Settings(download_bucket=None, bunny_library='24', image_bucket='pictures',
+                               image_domain='img.example.test', cover=saved[0].cover, shots=saved[0].shots)
+    frozen = freeze(SnapshotKey(site='test-site', work_id=draft.id, version=7), draft, originals, frozen_settings, None)
+    assert frozen.cover.object_key == f'images/{draft.id}/cover.webp'
+    assert frozen.gallery[0].object_key.rsplit('/', 1)[0] == f'images/{draft.id}'
 
 
 def use(service, key, kind, subject='', **data):

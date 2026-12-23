@@ -1,5 +1,5 @@
 import {useState,useEffect,useRef,type ComponentProps} from 'react';
-import {Plus,Search,Check,ArrowRight,Users,Radio} from 'lucide-react';
+import {Plus,Search,Check,ArrowRight,ArrowLeft,Users,Radio} from 'lucide-react';
 import {TelegramIntake} from '../telegram-intake';
 import {Button,Modal} from '../ui';
 import {sourceApi,accountLabel,listenChangedEvent,type DialogChoice,type ManagedSource,type ListenProgress,type ListenMode} from '../telegram-intake-api';
@@ -120,10 +120,13 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
       const result=await sourceApi.save({account,peer:chosen.peer,name:chosen.name,revision:editing?.revision??0,topic:chosen.forum?topic:undefined,
         relay:target.peer,applicationRevision:chosen.applicationRevision!});
       setOpened(false);reload(n=>n+1);props.reloadSources();
-      const q=new URLSearchParams({source:result.id,account});
-      if(topic&&topic!=='all')q.set('topic',topic);
-      if(collect){if(first)q.set('first',first);if(last)q.set('last',last)}
-      writeRoute('sources',q);
+      if(collect){
+        const q=new URLSearchParams({source:result.id,account});
+        if(topic&&topic!=='all')q.set('topic',topic);
+        if(first)q.set('first',first);
+        if(last)q.set('last',last);
+        writeRoute('sources',q);
+      }else writeRoute('sources',new URLSearchParams({account}));
     }catch(e){setProblem((e as Error).message)}finally{setBusy(false);setSaving(false)}
   }
   const entries=new Map<string,DirectoryEntry>();
@@ -143,15 +146,19 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
   function openHistory(binding:AccountSource){writeRoute('sources',new URLSearchParams({account:browseAccount,source:binding.id,...(binding.topic&&binding.topic!=='all'?{topic:binding.topic}:{})}))}
   const topicValid=!!chosen&&(!chosen.forum||(topic==='all'||chosen.topics?.some(t=>t.id===topic)));
   return <div className="route-form source-page">
-    <div className="source-heading source-account-heading"><h2>频道与群组</h2><label className="source-account-switch">当前浏览账号<select aria-label="切换 Telegram 账号" value={validAccount?browseAccount:''} disabled={loading||!!error||saving} onChange={event=>switchAccount(event.target.value)}>
+    {canShowHistory?<div className="source-intake-bar">
+      <Button variant="ghost" className="small source-back-btn" onClick={()=>writeRoute('sources',new URLSearchParams({account:browseAccount}))}><ArrowLeft size={16} aria-hidden="true"/>返回频道与群组列表</Button>
+      <span className="source-intake-account">{accountLabel(browseAccount,accounts)}</span>
+      <Button className="small" disabled={loading||!!error||!validAccount} onClick={()=>begin()}><Plus size={15} aria-hidden="true"/>添加来源</Button>
+    </div>:<div className="source-heading source-account-heading"><h2>频道与群组</h2><label className="source-account-switch">当前浏览账号<select aria-label="切换 Telegram 账号" value={validAccount?browseAccount:''} disabled={loading||!!error||saving} onChange={event=>switchAccount(event.target.value)}>
       {!validAccount&&<option value="">{loading?'正在读取账号…':browseAccount?'所选账号不可用':'暂无已登录账号'}</option>}
       {settings?.accounts.map(value=><option key={value} value={value}>{accountLabel(value,accounts)}</option>)}
-    </select></label><Button variant="primary" disabled={loading||!!error||!validAccount} onClick={()=>begin()}><Plus size={16} aria-hidden="true"/>添加来源</Button></div>
+    </select></label><Button variant="primary" disabled={loading||!!error||!validAccount} onClick={()=>begin()}><Plus size={16} aria-hidden="true"/>添加来源</Button></div>}
     {error&&<p role="alert">账号或来源设置读取失败。{error} <Button onClick={()=>reload(n=>n+1)}>重读设置</Button> <a href="#/telegram/accounts">管理账号</a></p>}
     {settings&&!settings.accounts.length&&<p>先 <a href="#/telegram/accounts">登录个人 Telegram 账号</a>，再选择读取来源。</p>}
     {!loading&&!error&&browseAccount&&!validAccount&&<p role="status">所选账号已不可用，请切换到已登录账号，或到<a href="#/telegram/accounts">账号管理</a>重新登录。</p>}
-    {listenProblem&&<p role="alert" className="source-listen-error">{listenProblem} {listenState==='error'&&<Button className="small" onClick={()=>void loadListen()}>重试读取监听</Button>}</p>}
-    <section className="source-directory" aria-label="固定采集来源" aria-busy={loading}>
+    {!canShowHistory&&listenProblem&&<p role="alert" className="source-listen-error">{listenProblem} {listenState==='error'&&<Button className="small" onClick={()=>void loadListen()}>重试读取监听</Button>}</p>}
+    {!canShowHistory&&<section className="source-directory" aria-label="固定采集来源" aria-busy={loading}>
       <div className="source-toolbar"><div className="segments" aria-label="来源类型">{[['all','全部'],['channel','频道'],['group','群组']].map(([id,name])=><Button key={id} variant="ghost" aria-pressed={filter===id} onClick={()=>setFilter(id)}>{name}</Button>)}</div>
         <label className="source-search"><Search size={16} aria-hidden="true"/><input type="search" aria-label="搜索来源与话题" placeholder="搜索名称、话题或用户名" value={search} onChange={e=>setSearch(e.target.value)}/></label>
       </div>
@@ -210,7 +217,7 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
         {!list.length&&<p className="source-empty">{search.trim()||filter!=='all'?'没有符合条件的固定采集来源。':'还没有固定采集来源。点击“添加来源”后，才会读取此账号的频道与群组。'}</p>}
         <p className="source-directory-status" role="status">{accountLabel(browseAccount,accounts)} · 固定采集来源 {bindings.length} 项</p>
       </>}
-    </section>
+    </section>}
     <Modal className="source-setup-dialog" label="来源设置" description="选择读取账号和来源，再指定中转目标与采集方式。" open={opened} onOpenChange={v=>{if(saving)return;if(!v)invalidate();setOpened(v)}}>
       <div className="source-steps" aria-label="来源设置进度">{['选择来源','中转目标','采集方式'].map((name,i)=><span key={name} aria-current={step===i+1?'step':undefined}><i>{i+1}</i>{name}</span>)}</div>
       <div className="source-setup-scroll">
@@ -237,6 +244,6 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
         {step===1?<Button variant="primary" disabled={!topicValid||busy} onClick={()=>setStep(2)}>下一步：选目标</Button>:step===2?<><Button disabled={!target||target.peer===chosen?.peer||busy} onClick={()=>void save()}>仅保存来源</Button><Button variant="primary" disabled={!target||target.peer===chosen?.peer||busy} onClick={()=>setStep(3)}>下一步：采集</Button></>:<Button variant="primary" disabled={busy} onClick={()=>void save(true)}>保存并读取历史</Button>}
       </div>
     </Modal>
-    {canShowHistory&&<><Button onClick={()=>writeRoute('sources',new URLSearchParams({account:browseAccount}))}>返回频道与群组列表</Button><TelegramIntake key={browseAccount} {...props} account={browseAccount} sources={scopedSources} workerReady={props.workerReady&&!!settings?.relay}/></>}
+    {canShowHistory&&<TelegramIntake key={browseAccount} {...props} account={browseAccount} sources={scopedSources} workerReady={props.workerReady&&!!settings?.relay}/>}
   </div>;
 }

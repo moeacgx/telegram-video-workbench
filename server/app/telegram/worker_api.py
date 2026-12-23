@@ -422,10 +422,12 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
     @router.get('/api/telegram/sources/{source_id}/history')
     async def read_history(source_id: str, request: Request, response: Response,
                            limit: int = Query(50, ge=1, le=100),
-                            before: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
-                            first: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
-                            last: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
-                            topic: int | None = Query(None,ge=1,le=MAX_MESSAGE_ID),
+                           before: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
+                           after: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
+                           order: Literal['asc', 'desc'] = Query('desc'),
+                           first: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
+                           last: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
+                           topic: int | None = Query(None, ge=1, le=MAX_MESSAGE_ID),
                            start: datetime | None = None, end: datetime | None = None):
         require_operator(request)
         source = source_for(source_id)
@@ -436,6 +438,8 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         if topic is not None and not source.can_have_topics:
             raise HTTPException(422,'该来源没有论坛话题。')
         response.headers['Cache-Control'] = 'private, no-store'
+        if (before is not None and after is not None) or (order == 'asc' and before is not None) or (order == 'desc' and after is not None):
+            raise HTTPException(422, '分页游标与排序方向不匹配。')
         if not valid_history_dates(start, end) or (first is not None and last is not None and first > last):
             raise HTTPException(422, '日期范围须包含时区且顺序有效，消息范围须从小到大。')
         with db() as conn:
@@ -448,8 +452,9 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         try:
             async with asyncio.timeout(25), open_user(db, source.account) as tg:
                 page = await history_page(tg, source, read_media=media_for, limit=limit,
-                                           before=before, first=first, last=last, start=start, end=end,topic=topic,
-                                            thumbnail_ticket=history_issuer(request, source) if history_issuer else None)
+                                           before=before, after=after, order=order,
+                                           first=first, last=last, start=start, end=end, topic=topic,
+                                           thumbnail_ticket=history_issuer(request, source) if history_issuer else None)
             if sign_selection and page['items']:
                 def annotate():
                     with db() as conn:

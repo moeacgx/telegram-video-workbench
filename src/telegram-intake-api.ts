@@ -39,8 +39,9 @@ export const sourceApi={
 
 export type RangeFields={first:string;last:string;start:string;end:string};
 export type HistoryRange={first?:number;last?:number;start?:string;end?:string};
+export type HistoryOrder='asc'|'desc';
 export type IntakeScope=HistoryRange&{topic?:number};
-type HistoryQuery=HistoryRange&{source:string;topic?:string};
+type HistoryQuery=HistoryRange&{source:string;topic?:string;order?:HistoryOrder};
 type HistoryMedia={kind:'video'|'photo'|'document';file_name:string|null;size_bytes:number|null;duration_ms:number|null;caption:string|null};
 export type HistoryItem={messageId:number;date:string;media:HistoryMedia;topicId:number|null;albumGroupId:string|null;albumCaption?:string|null;thumbnailKey?:string;removed?:boolean};
 export type HistoryScan={messages:number;videos:number;media?:number;first:number|null;last:number|null;complete:boolean};
@@ -94,21 +95,23 @@ export function historyRange(fields:RangeFields):HistoryRange{
   return {...(first!==undefined?{first}:{}),...(last!==undefined?{last}:{}),...(start?{start}:{}),...(end?{end}:{})};
 }
 
-export function scopeQuery(source:string,topic:string,fields:RangeFields,account=''){
+export function scopeQuery(source:string,topic:string,fields:RangeFields,account='',order:HistoryOrder='asc'){
   const query=new URLSearchParams();
   for(const [key,value] of Object.entries({source,topic,...fields,account}))if(value)query.set(key,value);
+  if(order==='desc')query.set('order','desc');
   return query;
 }
 export function restoreScope(query:URLSearchParams){
   const fields={first:query.get('first')??'',last:query.get('last')??'',start:query.get('start')??'',end:query.get('end')??''};
-  try{return {fields,range:historyRange(fields),error:''}}
-  catch(e){return {fields,range:null,error:(e as Error).message}}
+  const order:HistoryOrder=query.get('order')==='desc'?'desc':'asc';
+  try{return {fields,range:historyRange(fields),error:'',order}}
+  catch(e){return {fields,range:null,error:(e as Error).message,order}}
 }
 export function topicAvailable(topic:string,forum:boolean,topics:{status:string;stale?:boolean;topics:{id:string}[]}|null){
   return !topic||!!(forum&&topics?.status==='ok'&&!topics.stale&&topics.topics.some(t=>t.id===topic));
 }
 
-export function historyCandidates(current:HistoryItem[],incoming:HistoryItem[],topic:string){
+export function historyCandidates(current:HistoryItem[],incoming:HistoryItem[],topic:string,order:HistoryOrder='desc'){
   const items=new Map(current.map(item=>[item.messageId,item]));
   for(const item of incoming){
     if((item.media.kind==='video'||item.media.kind==='photo')&&(!topic||String(item.topicId)===topic)){
@@ -116,7 +119,7 @@ export function historyCandidates(current:HistoryItem[],incoming:HistoryItem[],t
       items.set(item.messageId,previous?{...previous,...item}:item);
     }
   }
-  return [...items.values()].sort((a,b)=>b.messageId-a.messageId);
+  return [...items.values()].sort((a,b)=>order==='asc'?a.messageId-b.messageId:b.messageId-a.messageId);
 }
 
 export function historyGroups(source:string,items:HistoryItem[]){
@@ -158,12 +161,14 @@ async function request<T>(path:string,signal?:AbortSignal,init?:RequestInit):Pro
   return body as T;
 }
 
-export async function readHistory(query:HistoryQuery,before:number|null,signal?:AbortSignal){
+export async function readHistory(query:HistoryQuery,cursor:number|null,signal?:AbortSignal){
+  const order:HistoryOrder=query.order??'desc';
   const params=new URLSearchParams({limit:'50'});
   for(const key of ['first','last','start','end'] as const){
     if(query[key]!==undefined)params.set(key,String(query[key]));
   }
-  if(before!==null)params.set('before',String(before));
+  if(order==='asc')params.set('order','asc');
+  if(cursor!==null)params.set(order==='asc'?'after':'before',String(cursor));
   if(query.topic)params.set('topic',query.topic);
   const page=await request<HistoryPage>(`/sources/${encodeURIComponent(query.source)}/history?${params}`,signal);
   if(page.source!==query.source||!Array.isArray(page.items))throw Error('服务端返回的历史页与当前来源不符。');
@@ -173,7 +178,7 @@ export async function readHistory(query:HistoryQuery,before:number|null,signal?:
     (item.albumGroupId!==null&&(typeof item.albumGroupId!=='string'||! /^-?\d+$/.test(item.albumGroupId)))))throw Error('历史消息或相册身份无效，请重新读取。');
   if(query.topic&&page.topic!==query.topic)throw Error('服务端未确认所选话题，本页未应用。请重新读取。');
   if(page.binding!==undefined&&!/^[0-9a-f]{64}$/.test(page.binding))throw Error('来源绑定版本无效，请重新读取历史。');
-  if(page.next!==null&&(!messageId(page.next)||(before!==null&&page.next>=before)))throw Error('服务器返回了无效的历史游标。');
+  if(page.next!==null&&(!messageId(page.next)||(cursor!==null&&(order==='asc'?page.next<=cursor:page.next>=cursor))))throw Error('服务器返回了无效的历史游标。');
   if(page.next!==null&&((query.first!==undefined&&page.next<query.first)||(query.last!==undefined&&page.next>query.last)))throw Error('历史游标超出已应用消息范围，请重新读取。');
   return page;
 }

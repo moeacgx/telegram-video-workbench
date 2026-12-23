@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from base64 import b64encode
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import md5, sha256
 from http.client import HTTPException
 from typing import BinaryIO, Protocol
@@ -22,6 +22,7 @@ class ObjectInfo:
     size: int
     checksum: str | None
     content_type: str | None
+    etag: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,8 @@ class Part:
 
 class R2Client(Protocol):
     def head(self, bucket: str, key: str) -> ObjectInfo | None: ...
-    def put(self, bucket: str, key: str, file: BinaryIO, info: ObjectInfo, *, before_write=lambda: None) -> None: ...
+    def put(self, bucket: str, key: str, file: BinaryIO, info: ObjectInfo, *, before_write=lambda: None,
+            if_match: str | None = None) -> None: ...
     def public_matches(self, url: str, info: ObjectInfo) -> bool: ...
     def start_multipart(self, bucket: str, key: str, info: ObjectInfo) -> str: ...
     def multipart_candidates(self, bucket: str, key: str) -> int: ...
@@ -72,16 +74,19 @@ class S3R2Client:
             return None
         if type(result.get('ContentLength')) is not int or not isinstance(result.get('Metadata'), dict):
             raise RemoteError('R2 对象头缺少可验证的元数据')
-        return ObjectInfo(result['ContentLength'], result['Metadata'].get('sha256'), result.get('ContentType'))
+        etag = result.get('ETag')
+        return ObjectInfo(result['ContentLength'], result['Metadata'].get('sha256'), result.get('ContentType'),
+                          etag if isinstance(etag, str) and etag else None)
 
-    def put(self, bucket, key, file, info, *, before_write=lambda: None):
+    def put(self, bucket, key, file, info, *, before_write=lambda: None, if_match=None):
         body = file.read(info.size)
         if len(body) != info.size or sha256(body).hexdigest() != info.checksum:
             raise RemoteError('冻结文件在上传前发生变化')
         before_write()
+        condition = {'IfMatch': if_match} if if_match is not None else {'IfNoneMatch': '*'}
         self._call(self._client.put_object, Bucket=bucket, Key=key, Body=body, ContentLength=info.size,
                    ContentType=info.content_type, Metadata={'sha256': info.checksum}, ContentMD5=_md5(body),
-                   IfNoneMatch='*')
+                   **condition)
 
     def start_multipart(self, bucket, key, info):
         result = self._call(self._client.create_multipart_upload, Bucket=bucket, Key=key,
@@ -190,6 +195,9 @@ class R2Media:
         except RemoteError as exc:
             return MediaResult('unknown' if reconcile or phase else 'retry', reason=str(exc))
         if remote is not None:
+            if self._fixed_cover(claim, key) and not self._matches(remote, expected, public_url):
+                return self._overwrite_cover(claim, save, remote, bucket, key, expected, file, public_url,
+                                              attachment_id, reconcile)
             return self._verified(remote, expected, bucket, key, public_url, attachment_id, reconcile, save)
         if reconcile:
             if phase == 'r2_put':
@@ -250,6 +258,47 @@ class R2Media:
         if attachment_id is not None:
             data['attachment_id'] = attachment_id
         return MediaResult.success(**data)
+
+    @staticmethod
+    def _fixed_cover(claim, key):
+        return claim.step.kind == 'image' and key.rsplit('/', 1)[-1] == 'cover.webp'
+
+    @staticmethod
+    def _matches(remote, expected, public_url):
+        return (remote.size == expected.size and remote.checksum == expected.checksum
+                and (public_url is None or remote.content_type == expected.content_type))
+
+    def _overwrite_cover(self, claim, save, remote, bucket, key, expected, file, public_url, attachment_id, reconcile):
+        saved = claim.checkpoint
+        if not remote.etag:
+            return MediaResult('unknown' if reconcile else 'retry', reason='R2 固定封面缺少可比较的对象版本，无法条件覆写')
+        if file is None:
+            return MediaResult('retry', reason='冻结封面文件尚不可读')
+        if reconcile:
+            if (saved.get('phase') != 'r2_put' or saved.get('put_requested') is not True
+                    or saved.get('put_replayed') is True):
+                return MediaResult('unknown', reason='R2 固定封面与冻结内容不一致，等待核对后再覆写')
+            if_match = saved.get('if_match')
+            if not isinstance(if_match, str) or not if_match:
+                return MediaResult('manual', reason='R2 固定封面首次覆写前的对象版本缺失，需人工核对。')
+            if remote.etag != if_match:
+                return MediaResult('manual', reason='R2 固定封面在首次覆写后已被其他写入更新，需人工核对，不自动覆盖。')
+            before_write = lambda: save({'put_replayed': True})
+        else:
+            if saved.get('phase') in ('r2_put', 'r2_start', 'r2_complete'):
+                return MediaResult('unknown', reason='R2 固定封面写入回执待核对')
+            if_match = remote.etag
+            before_write = lambda: save({'phase': 'r2_put'})
+        try:
+            save({'size': expected.size, 'checksum': expected.checksum, 'if_match': if_match})
+            self.client.put(bucket, key, file, expected, before_write=before_write, if_match=if_match)
+            updated = self.client.head(bucket, key)
+        except (RemoteError, OSError) as exc:
+            return MediaResult('unknown', reason='R2 固定封面覆写中断，需核对对象' if isinstance(exc, OSError)
+                               else str(exc))
+        if updated is None:
+            return MediaResult('unknown', reason='R2 固定封面覆写后尚未读回对象')
+        return self._verified(updated, expected, bucket, key, public_url, attachment_id, reconcile, save)
 
     def _reconcile(self, saved, bucket, key, expected, save, public_url, attachment_id, allow_completion):
         phase, upload_id = saved.get('phase'), saved.get('upload_id')

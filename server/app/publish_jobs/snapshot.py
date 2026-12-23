@@ -179,14 +179,17 @@ def _path(template: str, work_id: UUID, episode_id: UUID | None = None) -> str:
 def validate_image_route_template(route: Route) -> None:
     if '\x00' in route.path or any(0xD800 <= ord(char) <= 0xDFFF for char in route.path):
         raise ValueError('图片路径包含无效字符。')
-    if route.directory == 'custom' and route.quality is not None:
-        fixed_directory(route.path)
-    if route.mode == 'r2' and route.directory != 'work':
-        example = UUID(int=0)
-        try:
-            _path(route.path, example, example)
-        except ValueError:
-            raise ValueError('R2 路径须为相对目录，路径段不可为空，仅支持 {workId} 和 {episodeId} 变量。') from None
+    legacy_work = route.directory is None and route.quality is None and route.mode == 'site' and not route.path
+    if route.directory != 'work' and not legacy_work:
+        if route.quality is None:
+            if route.mode == 'r2':
+                example = UUID(int=0)
+                try:
+                    _path(route.path, example, example)
+                except ValueError:
+                    raise ValueError('R2 路径须为相对目录，路径段不可为空，仅支持 {workId} 和 {episodeId} 变量。') from None
+        else:
+            custom_image_directory(route.path, UUID(int=0))
 
 
 def fixed_directory(value: str) -> str:
@@ -194,6 +197,35 @@ def fixed_directory(value: str) -> str:
         if segment in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9._-]+', segment):
             raise ValueError('请填写相对图片目录，例如 images/posts。')
     return value
+
+
+def _validate_custom_prefix(value: str) -> str:
+    if '{episodeId}' in value:
+        raise ValueError('图片目录不支持 {episodeId}，请只使用 {workId} 或固定前缀。')
+    for segment in value.split('/'):
+        if segment in ('.', '..') or not re.fullmatch(r'(?:(?:[A-Za-z0-9._-]+)|\{workId\})+', segment):
+            raise ValueError('图片目录每段只能使用字母、数字、点、下划线和短横线，或使用 {workId}。')
+    return value
+
+
+def custom_image_directory(value: str, work_id: UUID) -> str:
+    _validate_custom_prefix(value)
+    return fixed_directory(value.replace('{workId}', str(work_id)))
+
+
+def image_directory(route: Route, work_id: UUID, root: str, episode_id: UUID | None, *,
+                    follow_work: bool | None = None) -> str:
+    """Resolve the shared folder for one work's cover and screenshots."""
+    if (route.directory == 'work' if follow_work is None else follow_work):
+        return fixed_directory(root)
+    if route.quality is None:
+        prefix = _path(route.path, work_id, episode_id)
+        if route.mode == 'site':
+            fixed_directory(prefix)
+        return prefix if '{workId}' in route.path else f'{prefix}/w-{work_id}'
+    prefix = custom_image_directory(route.path, work_id)
+    # A custom prefix still nests each work so cover.webp never replaces another work's cover.
+    return prefix if '{workId}' in route.path else f'{prefix}/w-{work_id}'
 
 
 def image_domain(value: str | None) -> str:
@@ -227,22 +259,12 @@ def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, r
                 frame_id=frame.id if frame else None, episode_id=episode_id, asset_id=frame.asset if frame else None,
                 ms=frame.ms if frame else None, origin=origin, mode=route.mode, path_template=route.path)
     if settings.download_bucket is None:
-        # 封面和每集截图共享作品目录，固定目录下文件名仍带作品及图片身份。
+        # 同一作品的封面和截图放在同一个目录；封面固定 cover.webp，截图带内容版本避免覆盖旧图。
         follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
-        if follow:
-            prefix = fixed_directory(root)
-        elif route.quality is None:
-            prefix = _path(route.path, work_id, episode_id)
-            if route.mode == 'site':
-                fixed_directory(prefix)
-        else:
-            prefix = fixed_directory(route.path)
+        prefix = image_directory(route, work_id, root, episode_id, follow_work=follow)
         quality = route.quality or 82
         revision = sha256(f'{att_id}:{quality}:webp-1'.encode()).hexdigest()[:20]
-        stem = '' if follow else f'w-{work_id}-'
-        if role == 'shot':
-            stem += f'e-{episode_id}-'
-        name = f'{stem}{role}-{image_id}-{revision}.webp'
+        name = 'cover.webp' if role == 'cover' else f'shot-{image_id}-{revision}.webp'
         info.update(extension='webp', webp_quality=quality, upload_directory=prefix, upload_name=name,
                     directory='work' if follow else 'custom')
         if route.mode == 'site':

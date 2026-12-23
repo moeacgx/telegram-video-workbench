@@ -87,7 +87,14 @@ def preview(view, body):
         if not route:
             example, visibility = target['name'] + '/works/…/episodes/…/original-…', '站内授权下载'
         else:
-            path = 'images/…' if gateway else ('works/…/' if route.directory == 'work' else route.path + '/') + '…'
+            if route.directory == 'work':
+                folder = 'works/…'
+            else:
+                folder = route.path.replace('{workId}', '…')
+                if '{workId}' not in route.path:
+                    folder += '/w-…'
+            name = 'cover.webp' if role == 'cover' else 'shot-….webp'
+            path = f'images/…/{name}' if gateway else f'{folder}/{name}'
             example = f"https://{target['domain']}/{path}" if target['domain'] else '无图片入口'
             visibility = '仅图片代理展示' if gateway else '公开图片'
         rows.append(dict(role=role, example=example, visibility=visibility, blockers=blockers))

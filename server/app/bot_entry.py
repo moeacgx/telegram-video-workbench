@@ -2,6 +2,7 @@ import asyncio
 import os
 import secrets
 import stat
+import time
 from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import asdict
 from functools import partial
@@ -23,7 +24,7 @@ from .telegram.bot_original import original_router
 from .telegram.original_access import UPSTREAM_TIMEOUT, bot_failure, read_telegram, translate_failures
 from .telegram.originals import original_target, relay_channel, require_distinct_relay, resolve_relay
 from .telegram.protection import TIMED_MEDIA, inbox_rejection, media_rejection, timed_media
-from .telegram.runtime import AccountBusy, AccountUnavailable, authorized_bot, enabled, forwarded_source, idle, relay_peer, stop_event, user_id
+from .telegram.runtime import AccountBusy, AccountUnavailable, SOURCE_READ_DENIED, authorized_bot, enabled, forwarded_source, idle, relay_peer, stop_event, user_id
 from .telegram.transports import failure
 from .telegram.worker_api import media_for, report_worker_ready, wait_for_worker_auth, worker_token
 from .telegram.source_copies import media_identity
@@ -253,8 +254,109 @@ def listen(tg, stop, bot_id, senders, relay, connection):
     tg.add_event_handler(handler, events.NewMessage())
 
 
+MARKER_EDIT_UNAVAILABLE = (
+    errors.MessageAuthorRequiredError,
+    errors.MessageEditTimeExpiredError,
+    errors.ChatAdminRequiredError,
+    errors.ChatWriteForbiddenError,
+    errors.ChatForbiddenError,
+    errors.MessageIdInvalidError,
+    errors.ChannelPrivateError,
+    errors.ChannelInvalidError,
+    errors.PeerIdInvalidError,
+    errors.UserNotParticipantError,
+    errors.UserBannedInChannelError,
+)
+RELAY_PEER_COOLDOWN = 60
+MARKER_RETRY_SECONDS = 60
+
+
+def strip_relay_marker(raw_text, entities, marker):
+    if not marker:
+        return None
+    raw = raw_text or ''
+    if raw == marker:
+        clean = ''
+    elif raw.endswith('\n' + marker):
+        clean = raw[:-len(marker) - 1]
+    else:
+        return None
+    clean_len = len(clean.encode('utf-16-le')) // 2
+    kept = [
+        entity for entity in (entities or [])
+        if getattr(entity, 'offset', -1) >= 0 and entity.offset + entity.length <= clean_len
+    ]
+    return clean, kept
+
+
+async def clear_relay_markers(tg, inbox, relay, rows):
+    """Use the Bot session (not the personal user account) to strip temporary delivery markers."""
+    if not rows:
+        return 0
+    try:
+        async with asyncio.timeout(15):
+            peer = await relay_peer(tg, relay)
+    except errors.FloodWaitError as exc:
+        return max(1, int(exc.seconds))
+    except SOURCE_READ_DENIED:
+        return RELAY_PEER_COOLDOWN
+    except (errors.RPCError, OSError, TimeoutError, ValueError):
+        return RELAY_PEER_COOLDOWN
+    permission_logged = False
+    for row in rows:
+        message_id = int(row['message_id'])
+        marker = row['marker'] or ''
+        try:
+            async with asyncio.timeout(15):
+                message = await tg.get_messages(peer, ids=message_id)
+        except errors.FloodWaitError as exc:
+            return max(1, int(exc.seconds))
+        except MARKER_EDIT_UNAVAILABLE as exc:
+            if not permission_logged:
+                print(f'Telegram Bot 标记清理跳过：{type(exc).__name__}', flush=True)
+                permission_logged = True
+            inbox.clear_marker_cleanup(relay, message_id)
+            continue
+        except (errors.RPCError, OSError, TimeoutError):
+            inbox.defer_marker_cleanup(relay, message_id, MARKER_RETRY_SECONDS)
+            continue
+        if isinstance(message, list):
+            message = next((item for item in message
+                            if item is not None and getattr(item, 'id', None) == message_id), None)
+        if message is None:
+            inbox.clear_marker_cleanup(relay, message_id)
+            continue
+        stripped = strip_relay_marker(getattr(message, 'raw_text', ''), getattr(message, 'entities', None), marker)
+        if stripped is None:
+            inbox.clear_marker_cleanup(relay, message_id)
+            continue
+        clean_text, kept_entities = stripped
+        try:
+            async with asyncio.timeout(15):
+                await tg.edit_message(
+                    peer, message_id, clean_text,
+                    formatting_entities=kept_entities or None, parse_mode=None,
+                )
+        except errors.MessageNotModifiedError:
+            inbox.clear_marker_cleanup(relay, message_id)
+        except errors.FloodWaitError as exc:
+            return max(1, int(exc.seconds))
+        except MARKER_EDIT_UNAVAILABLE as exc:
+            if not permission_logged:
+                print(f'Telegram Bot 标记清理跳过：{type(exc).__name__}', flush=True)
+                permission_logged = True
+            inbox.clear_marker_cleanup(relay, message_id)
+        except (errors.RPCError, OSError, TimeoutError):
+            inbox.defer_marker_cleanup(relay, message_id, MARKER_RETRY_SECONDS)
+            continue
+        else:
+            inbox.clear_marker_cleanup(relay, message_id)
+    return 0
+
+
 async def drain_inbox(tg, stop, bot_id, senders, relay, connection):
     opening = True
+    marker_wait_until = 0.0
     while not stop.is_set() and tg.is_connected():
         try:
             with connection() as conn:
@@ -267,6 +369,12 @@ async def drain_inbox(tg, stop, bot_id, senders, relay, connection):
                 opening = False
                 inbox.store.mark_old_bot_deliveries_unknown(bot_id)
                 inbox.drain_relay(relay)
+                if not stop.is_set() and tg.is_connected() and time.monotonic() >= marker_wait_until:
+                    pending_cleanups = inbox.pending_marker_cleanups(relay)
+                    if pending_cleanups:
+                        cooldown = await clear_relay_markers(tg, inbox, relay, pending_cleanups)
+                        if cooldown:
+                            marker_wait_until = time.monotonic() + cooldown
                 title_bot = TitleBot(title_flow, tg, bot_id, relay,
                                      policy=partial(read_title_policy, token=worker_token('bot')))
                 for asset_id in titles.ready(raw_relay):

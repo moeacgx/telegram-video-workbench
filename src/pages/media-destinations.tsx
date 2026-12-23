@@ -11,7 +11,7 @@ export const accessLabels={private:'私有 · 仅原片',gateway:'私有 · 图�
 function initial(view:StorageView):MediaWrite{
   const {serviceRevision,defaultsRevision}=view;
   const defaults:Omit<MediaWrite,'serviceRevision'|'defaultsRevision'>=view.media??{videoTargetId:'',cover:{mode:'site',directory:'work',path:'covers/{workId}'},
-    shots:{mode:'site',directory:'work',path:'shots/{workId}/{episodeId}'}};
+    shots:{mode:'site',directory:'work',path:'shots/{workId}'}};
   return {...defaults,serviceRevision,defaultsRevision};
 }
 
@@ -82,10 +82,10 @@ export function MediaDestinations({storage,view}:{storage:StorageState;view:Stor
             </select>
             {image?.mode==='r2'&&<>
               <label>图片目录<select value={image.directory} onChange={event=>update({...media,[role]:{...image,directory:event.target.value}})}>
-                <option value="work">跟随作品目录</option><option value="custom">自定义目录</option>
+                <option value="work">按作品归档</option><option value="custom">自定义前缀</option>
               </select></label>
               {image.directory==='custom'&&<label>路径模板<input maxLength={300} value={image.path} onChange={event=>update({...media,[role]:{...image,path:event.target.value}})}/>
-                <small>可用 {'{workId}'}，分集图片还可用 {'{episodeId}'}。</small></label>}
+                <small>可用 {'{workId}'}；不含 {'{workId}'} 时会自动补上 w-作品编号，避免不同作品互相覆盖。</small></label>}
             </>}
           </div>
         </div>;

@@ -9,6 +9,9 @@
 .telegram-bindings-scroll small{display:block;color:var(--ink-2);margin-top:4px}
 .telegram-bindings-footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .source-page .source-account-heading{flex-wrap:wrap}
+.source-intake-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.source-intake-bar .source-back-btn{font-weight:600;color:var(--ink)}
+.source-intake-account{font-size:13px;color:var(--ink-2);margin-right:auto;overflow-wrap:anywhere}
 .source-account-switch{display:grid;gap:5px;min-width:0;max-width:100%;font-size:13px}
 .source-account-switch select{width:100%;max-width:360px;min-height:44px}
 .source-directory-status{padding:0 20px 16px;color:var(--ink-2);overflow-wrap:anywhere}
