@@ -43,7 +43,7 @@ from .field_rules.catalog import (
 )
 from .frames import NoFrameError, frame_jpeg
 from .intake import Asset, IntakeStore, PgIntakeStore
-from .intake.store import AssetQuery, ListedAsset
+from .intake.store import AssetQuery, ListedAsset, asset_album_key
 from .media_preview import COMPATIBILITY_PATH, PreviewMedia, create_preview_router
 from .media_preview.compatibility import CompatibilityPreviews
 from .media_preview.original import (OriginalContent, OriginalDamaged, OriginalEvidenceConflict,
@@ -284,7 +284,8 @@ def asset_json(item: ListedAsset, sources: SourceIndex, title: TitleState | None
         'topicName': (source.topic_name if source and source.topic_id not in (None, 'all')
                       and a.ref and str(source.topic_id) == str(a.ref.topic_id) else None),
         'messageId': a.ref.message_id if a.ref else None,
-        'album': {'groupId': str(a.album.group_id), 'index': a.album.index, 'size': a.album.size} if a.album else None,
+        'album': {'groupId': str(a.album.group_id), 'index': a.album.index, 'size': a.album.size,
+                  'key': asset_album_key(a.ref, a.album)} if a.album else None,
         'media': {'kind': a.media.kind, 'fileName': a.media.file_name, 'sizeBytes': a.media.size_bytes,
                   'durationMs': a.media.duration_ms, 'caption': a.media.caption},
         'receivedAt': item.received_at.isoformat() if item.received_at else None,
@@ -697,9 +698,10 @@ def create_assets_router(w: AssetsWiring) -> APIRouter:
                     batch: uuid.UUID | None = None, q: str = Query('',max_length=128),
                     dimension: Literal['all', 'channel', 'group'] = 'all',
                     source: str | None = Query(default=None, max_length=64),
-                    topic: str | None = Query(default=None, pattern=r'^[1-9][0-9]{0,18}$'),
-                    cursor: str | None = Query(default=None, max_length=200),
-                    limit: int = Query(default=60, ge=1, le=200)):
+                     topic: str | None = Query(default=None, pattern=r'^[1-9][0-9]{0,18}$'),
+                     cursor: str | None = Query(default=None, max_length=200),
+                     limit: int = Query(default=60, ge=1, le=200),
+                     keepAlbums: bool = False):
         w.auth.require(request)
         if trash:
             raise HTTPException(410, '已移除的素材不再提供列表。')
@@ -736,7 +738,8 @@ def create_assets_router(w: AssetsWiring) -> APIRouter:
                     zone=ZoneInfo(os.getenv('WVB_BUSINESS_TIMEZONE','Asia/Shanghai'))
                     day=datetime.now(zone).date();start=datetime.combine(day,time.min,zone);end=datetime.combine(day+timedelta(days=1),time.min,zone)
                 query = AssetQuery(chats=chats, topic_id=int(topic) if topic else None, limit=limit, cursor=cursor,
-                                   search=q.strip(), receipts=receipts,received_from=start,received_until=end)
+                                   search=q.strip(), receipts=receipts,received_from=start,received_until=end,
+                                   keep_albums=keepAlbums)
                 managed = isinstance(intake, PgIntakeStore)
                 with intake.conn.transaction() if managed else nullcontext():
                     if managed:

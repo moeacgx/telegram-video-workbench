@@ -91,6 +91,7 @@ export const mediaOf=(id:string)=>media[itemOf(id).media];
 export type Card={id:string;title:string;source:string;sourceName:string;kind:SourceKind|null;topicId?:string;topicName?:string;messageId?:number;
   received:string;still:string;duration:number;real:boolean;note?:string;
   mediaKind?:'video'|'photo'|'document';
+  album?:{groupId:string;index:number;size:number|null;key?:string|null}|null;
   titleSync?:import('./asset-title-state').AssetTitleSync;sourceText?:string|null};
 export function sampleCard(id:string):Card{
   const it=itemOf(id);const m=media[it.media];const s=sourceById[it.source];

@@ -14,7 +14,8 @@ from datetime import UTC, datetime
 from ..topics import asset_chat_key
 from .model import Asset, BotRef, Lane, NewAsset, Receipt, Registered, RelayEvent, SourceRef, Status, relay_key
 from .store import (
-    OPEN, SEND_LANES, AssetPage, AssetQuery, IntakeConflict, ListedAsset, _parse_cursor, check_settle, observed_asset,
+    MAX_ALBUM_EXTRA, OPEN, SEND_LANES, AssetPage, AssetQuery, IntakeConflict, ListedAsset, _parse_cursor,
+    album_identity, check_settle, observed_asset,
 )
 
 
@@ -96,30 +97,39 @@ class MemoryIntakeStore:
                       and (query.chats is None or (a.ref is not None
                            and asset_chat_key(a.ref.chat_id, a.ref.account) in query.chats))
                       and (query.topic_id is None or (a.ref is not None and a.ref.topic_id == query.topic_id))]
-            first: dict[tuple[int, str, int], int] = {}
-            first_born: dict[tuple[int, str, int], datetime] = {}
+            parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
+            legacy = parsed_cursor is not None and parsed_cursor[0] == '2'
+
+            def group_key(a: Asset) -> str | tuple[int, str, int] | None:
+                if a.album is None or a.ref is None:
+                    return None
+                if legacy:
+                    return (a.ref.chat_id, a.ref.account or '', a.album.group_id)
+                return album_identity(a.ref.chat_id, a.ref.account, a.ref.topic_id, a.album.group_id)
+
+            first: dict[str | tuple[int, str, int], int] = {}
+            first_born: dict[str | tuple[int, str, int], datetime] = {}
             for a in assets:
-                if a.album is not None:
-                    key = (a.ref.chat_id, a.ref.account or '', a.album.group_id)
+                key = group_key(a)
+                if key is not None:
                     first[key] = min(first.get(key, a.ref.message_id), a.ref.message_id)
                     first_born[key] = min(first_born.get(key, self._born[a.id][1]), self._born[a.id][1])
 
-            parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
             relay_ids: dict[uuid.UUID, int] = {}
             for a in assets:
                 delivered = next((r for r in self.receipts(a.id)
                                   if r.status == 'sent' and r.lane != 'titlecopy' and r.relay), None)
                 if delivered is not None:
                     relay_ids[a.id] = delivered.relay[1]
-            album_relay: dict[tuple[int, str, int], int] = {}
+            album_relay: dict[str | tuple[int, str, int], int] = {}
             for a in assets:
-                if a.album is not None and a.id in relay_ids:
-                    key = (a.ref.chat_id, a.ref.account or '', a.album.group_id)
+                key = group_key(a)
+                if key is not None and a.id in relay_ids:
                     album_relay[key] = min(album_relay.get(key, relay_ids[a.id]), relay_ids[a.id])
 
-            def key(a: Asset) -> tuple[int, int, int, int, str]:
-                album_key = a.album.group_id if a.album is not None else 0
-                key_group = (a.ref.chat_id, a.ref.account or '', a.album.group_id) if a.album else None
+            def key(a: Asset) -> tuple[int, int, str | int, int, str]:
+                key_group = group_key(a)
+                album_key: str | int = (a.album.group_id if a.album is not None else 0) if legacy else (key_group or '')
                 album_id = album_relay.get(key_group) if key_group is not None else None
                 relay_id = album_id if album_id is not None else relay_ids.get(a.id)
                 if relay_id is not None:
@@ -139,28 +149,55 @@ class MemoryIntakeStore:
             ranked = sorted(assets, key=key, reverse=True)
             if parsed_cursor is not None:
                 _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
-                bound = (int(sort_kind), int(sort_value), int(sort_album), int(rank), last)
+                bound = (int(sort_kind), int(sort_value), int(sort_album) if legacy else sort_album,
+                         int(rank), last)
                 ranked = [a for a in ranked if key(a) < bound]
-            page = ranked[:query.limit]
+            selected = ranked[:query.limit]
+            if query.keep_albums and selected and len(ranked) > len(selected):
+                want = group_key(selected[-1])
+                if want is not None:
+                    extra = 0
+                    while len(ranked) > len(selected) and extra < MAX_ALBUM_EXTRA:
+                        if group_key(ranked[len(selected)]) != want:
+                            break
+                        selected.append(ranked[len(selected)])
+                        extra += 1
+            more = len(ranked) > len(selected)
+            page = selected
             items = []
-            album_members = {}
+            album_members: dict[str | tuple[int, str, int], dict[uuid.UUID, Asset]] = {}
             for a in page:
                 mine = self.receipts(a.id)
                 sent = [r for r in mine if r.status == 'sent']
                 delivery = sent[0] if sent else (mine[-1] if mine else None)
-                if a.album:
-                    group = (a.ref.chat_id, a.ref.account or '', a.album.group_id)
+                group = group_key(a)
+                if group is not None:
                     if group not in album_members:
+                        if legacy:
+                            members = sorted(
+                                (member for member in self._assets.values()
+                                 if member.ref is not None and member.album is not None
+                                 and member.ref.chat_id == a.ref.chat_id
+                                 and member.album.group_id == a.album.group_id
+                                 and (member.ref.account or '') == (a.ref.account or '')),
+                                key=lambda member: member.ref.message_id)
+                        else:
+                            members = sorted(
+                                (member for member in self._assets.values()
+                                 if not member.trashed and group_key(member) == group),
+                                key=lambda member: member.ref.message_id)
                         album_members[group] = {
-                            member.id: member
-                            for member in self.album(a.ref.chat_id, a.album.group_id, a.ref.account)
-                        }
+                            member.id: replace(member, album=replace(
+                                member.album, index=index,
+                                size=member.album.size if (member.album.size or 0) >= index else None))
+                            for index, member in enumerate(members, 1)}
                     a = album_members[group][a.id]
                 items.append(ListedAsset(a, delivery, self._born[a.id][1]))
             nxt = None
-            if len(ranked) > query.limit and page:
+            if more and page:
                 k, s, album_key, r, i = key(page[-1])
-                nxt = f'2|{k}|{s}|{album_key}|{r}|{i}'
+                version = '2' if legacy else '3'
+                nxt = f'{version}|{k}|{s}|{album_key}|{r}|{i}'
             return AssetPage(items, nxt, len(assets))
 
     @property

@@ -171,7 +171,7 @@ export type ServerAsset={
   titleSync?:import('./asset-title-state').AssetTitleSync|null;
   sourceId:string|null;sourceName:string|null;sourceKind:'channel'|'group'|null;groupId:string|null;topicId:string|null;
   topicName:string|null;messageId:number|null;
-  album:{groupId:string;index:number;size:number|null}|null;
+  album:{groupId:string;index:number;size:number|null;key?:string|null}|null;
   media:{kind:string;fileName:string|null;sizeBytes:number|null;durationMs:number|null;caption:string|null};
   receivedAt:string|null;
   delivery:{status:string;lane:string;relay:{chatId:string;messageId:number}|null}|null;
@@ -201,7 +201,7 @@ export async function loadDraftAssets(ids:string[],signal:AbortSignal){
 }
 
 export async function listAssets(filter:AssetFilter,cursor:string|null=null,signal?:AbortSignal):Promise<AssetPage>{
-  const q=new URLSearchParams({dimension:filter.dimension,limit:'60'});
+  const q=new URLSearchParams({dimension:filter.dimension,limit:'60',keepAlbums:'true'});
   if(filter.source)q.set('source',filter.source);
   if(filter.topic)q.set('topic',filter.topic);
   if(filter.batch)q.set('batch',filter.batch);

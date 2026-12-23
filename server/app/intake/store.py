@@ -23,6 +23,7 @@ SEND_LANES: tuple[str, ...] = ('forward', 'resend', 'dm')
 
 
 MAX_PAGE = 200
+MAX_ALBUM_EXTRA = 20
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class AssetQuery:
     search: str = ''
     received_from: datetime | None = None
     received_until: datetime | None = None
+    keep_albums: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.limit, int) or not 1 <= self.limit <= MAX_PAGE:
@@ -167,11 +169,36 @@ def _clip(text: str | None) -> str | None:
     return None if text is None else text[:500]
 
 
+def album_identity(chat_id: int, account: str | None, topic_id: int | None, group_id: int) -> str:
+    """相册的完整来源身份键：同号相册在不同群、话题或账号下互不混淆。"""
+    return f'{chat_id}:{account or ""}:{topic_id or 0}:{group_id}'
+
+
+def asset_album_key(ref: SourceRef | None, album: Album | None) -> str | None:
+    """返回给前端的稳定分组键；没有来源聊天身份或相册身份时不生成。"""
+    if ref is None or album is None:
+        return None
+    return album_identity(ref.chat_id, ref.account, ref.topic_id, album.group_id)
+
+
+def _row_album_identity(row: dict) -> str | None:
+    if row.get('album_group_id') is None or row.get('source_chat_id') is None:
+        return None
+    return album_identity(row['source_chat_id'], row.get('source_account'), row.get('source_topic_id'),
+                          row['album_group_id'])
+
+
 _ASSET_COLUMNS = ('id, origin, source_chat_id, source_message_id, source_account, source_topic_id, '
                   'album_group_id, album_index, album_size, media_kind, file_name, caption, size_bytes, duration_ms')
 _ASSET_READ = _ASSET_COLUMNS + ', trashed_at, generation, source_conflict'
+_PROJECT_ALBUM_LEGACY = ('CASE WHEN a.album_group_id IS NOT NULL THEN (SELECT 1 + count(*) FROM intake_assets member '
+                         'WHERE member.source_chat_id = a.source_chat_id AND member.source_account = a.source_account '
+                         'AND member.album_group_id = a.album_group_id '
+                         'AND NOT member.retired AND member.source_message_id < a.source_message_id) END '
+                         'AS album_position')
 _PROJECT_ALBUM = ('CASE WHEN a.album_group_id IS NOT NULL THEN (SELECT 1 + count(*) FROM intake_assets member '
                   'WHERE member.source_chat_id = a.source_chat_id AND member.source_account = a.source_account '
+                  'AND member.source_topic_id IS NOT DISTINCT FROM a.source_topic_id '
                   'AND member.album_group_id = a.album_group_id '
                   'AND NOT member.retired AND member.source_message_id < a.source_message_id) END AS album_position')
 _RECEIPT_COLUMNS = 'id, asset_id, lane, dedupe_key, status, relay_chat_id, relay_message_id, ticket, error, attempt_started'
@@ -331,12 +358,20 @@ class PgIntakeStore:
             'SELECT count(*) AS active '
             f'FROM intake_assets a WHERE {predicate}', params).fetchone()
         parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
+        legacy = parsed_cursor is not None and parsed_cursor[0] == '2'
         kind_expr = 'CASE WHEN relay_group_id IS NOT NULL THEN 1 ELSE 0 END'
         value_expr = (
             'CASE WHEN relay_group_id IS NOT NULL THEN -relay_group_id '
             'ELSE -(extract(epoch from album_created) * 1000000)::bigint END'
         )
-        album_expr = 'CASE WHEN a.album_group_id IS NULL THEN 0 ELSE a.album_group_id END'
+        if legacy:
+            album_expr = 'CASE WHEN a.album_group_id IS NULL THEN 0 ELSE a.album_group_id END'
+            partition = 'a.source_chat_id, a.source_account, a.album_group_id'
+        else:
+            album_expr = ("CASE WHEN a.album_group_id IS NULL THEN '' ELSE "
+                          "concat(a.source_chat_id, ':', a.source_account, ':', COALESCE(a.source_topic_id, 0), ':', "
+                          'a.album_group_id) END')
+            partition = 'a.source_chat_id, a.source_account, a.source_topic_id, a.album_group_id'
         rank_expr = (
             'CASE WHEN relay_group_id IS NOT NULL THEN -COALESCE(delivery_relay_id, relay_group_id) '
             'WHEN a.album_group_id IS NOT NULL THEN -COALESCE(a.source_message_id, 0) ELSE 0 END'
@@ -345,16 +380,19 @@ class PgIntakeStore:
         if parsed_cursor is not None:
             _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
             after = 'WHERE (sort_kind, sort_value, sort_album, rank, id) < (%s, %s, %s, %s, %s)'
-            params += [int(sort_kind), int(sort_value), int(sort_album), int(rank), uuid.UUID(last)]
+            params += [int(sort_kind), int(sort_value), int(sort_album) if legacy else sort_album,
+                       int(rank), uuid.UUID(last)]
         base_query = (
             f'SELECT a.{_ASSET_READ.replace(", ", ", a.")}, a.created_at, '
             '  delivery.relay_message_id AS delivery_relay_id, '
             '  CASE WHEN a.album_group_id IS NULL THEN delivery.relay_message_id '
             '       ELSE min(delivery.relay_message_id) OVER '
-            '            (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id) END AS relay_group_id, '
+            f'            (PARTITION BY {partition}) '
+            '       END AS relay_group_id, '
             '  CASE WHEN a.album_group_id IS NULL THEN a.created_at '
             '       ELSE min(a.created_at) OVER '
-            '            (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id) END AS album_created '
+            f'            (PARTITION BY {partition}) '
+            '       END AS album_created '
             'FROM intake_assets a '
             'LEFT JOIN LATERAL ('
             '  SELECT r.relay_message_id FROM intake_receipts r '
@@ -371,14 +409,26 @@ class PgIntakeStore:
             f'         {album_expr} AS sort_album, {rank_expr} AS rank'
             ') computed'
         )
+        requested = query.limit + 1 + (MAX_ALBUM_EXTRA if query.keep_albums else 0)
+        project_album = _PROJECT_ALBUM_LEGACY if legacy else _PROJECT_ALBUM
         rows = self.conn.execute(
-            f'SELECT a.*, {_PROJECT_ALBUM} FROM ('
+            f'SELECT a.*, {project_album} FROM ('
             f'  SELECT * FROM ({sort_query}) page {after} '
             '  ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC LIMIT %s'
             ') a ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC',
-            (*params, query.limit + 1)).fetchall()
-        more = len(rows) > query.limit
-        rows = rows[:query.limit]
+            (*params, requested)).fetchall()
+        selected = rows[:query.limit]
+        if query.keep_albums and selected and len(rows) > len(selected):
+            ident = _row_album_identity(selected[-1])
+            if ident is not None:
+                extra = 0
+                while len(rows) > len(selected) and extra < MAX_ALBUM_EXTRA:
+                    if _row_album_identity(rows[len(selected)]) != ident:
+                        break
+                    selected.append(rows[len(selected)])
+                    extra += 1
+        more = len(rows) > len(selected)
+        rows = selected
         ids = [r['id'] for r in rows]
         best: dict[uuid.UUID, Receipt] = {}
         if ids:
@@ -391,7 +441,8 @@ class PgIntakeStore:
         nxt = None
         if more and rows:
             last = rows[-1]
-            nxt = f'2|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
+            version = '2' if legacy else '3'
+            nxt = f'{version}|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
         return AssetPage(items, nxt, counts['active'])
 
     # -- 写入 --
@@ -745,12 +796,13 @@ class PgIntakeStore:
 
 def _parse_cursor(cursor: str) -> tuple[str, str, str, str, str, str]:
     parts = cursor.split('|')
-    if len(parts) != 6 or parts[0] not in ('0', '1', '2'):
+    if len(parts) != 6 or parts[0] not in ('2', '3'):
         raise ValueError('分页游标无效')
     try:
         int(parts[1])
         int(parts[2])
-        int(parts[3])
+        if parts[0] == '2':
+            int(parts[3])
         int(parts[4])
         uuid.UUID(parts[5])
     except ValueError:
