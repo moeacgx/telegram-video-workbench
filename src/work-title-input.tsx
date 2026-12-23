@@ -12,19 +12,22 @@ type TitleProps = {
   people: string[];
   outfits: string[];
   onChange: (value: string) => void;
+  album?: boolean;
+  photoCount?: number;
 };
 
-export function WorkTitleInput({title, busy, original, parts, single, durations, people, outfits, onChange}: TitleProps) {
+export function WorkTitleInput({title, busy, original, parts, single, durations, people, outfits, onChange, album = false, photoCount = 0}: TitleProps) {
   const input = useRef<HTMLInputElement>(null);
   const edited = useRef(false);
   const [tooLong, setTooLong] = useState(false);
   const positioned = useRef(false);
+  const limit = album ? 200 : 300;
   const parsed = workTitleParts([title]);
   const author = parsed.author || parts.author || (people.length === 1 ? people[0] : '');
   const duration = workTitleDuration(durations);
   const month = parsed.month || parts.month;
   const suggested = parsed.suggested || parts.suggested;
-  const canRewrite = single && (title === original || isUpdateTitle(title) || isVideoFilename(title));
+  const canRewrite = !album && single && (title === original || isUpdateTitle(title) || isVideoFilename(title));
 
   useEffect(() => {
     if (busy || edited.current || !canRewrite || !suggested || suggested.length > 300 || title === suggested) return;
@@ -47,7 +50,7 @@ export function WorkTitleInput({title, busy, original, parts, single, durations,
     const right = title.slice(end).trimStart();
     const prefix = [left, value].filter(Boolean).join(' ');
     const next = [prefix, right].filter(Boolean).join(' ');
-    if (next.length > 300) {
+    if (next.length > limit) {
       setTooLong(true);
       return;
     }
@@ -66,17 +69,18 @@ export function WorkTitleInput({title, busy, original, parts, single, durations,
   }
 
   return <div className="work-title">
-    <label>{single ? '作品标题' : '合集标题'}
-      <input ref={input} value={title} maxLength={300} disabled={busy}
+    <label>{album ? '相册标题' : single ? '作品标题' : '合集标题'}
+      <input ref={input} value={title} maxLength={limit} disabled={busy}
         onFocus={() => { positioned.current = true; }} onChange={event => change(event.target.value)}/>
     </label>
-    {single && <small>博主名称 + 视频时长 + 服装 + 动作1 + 动作2 + 最终形态</small>}
+    {album ? <small>博主名称 + 年月 + 图片张数，最多 200 字</small> : single && <small>博主名称 + 视频时长 + 服装 + 动作1 + 动作2 + 最终形态</small>}
     <div className="title-shortcuts">
-      {single && shortcut('博主', author)}
-      {single && shortcut('年月', month)}
-      {shortcut('时长', duration, title.match(/\d+分钟/g)?.includes(duration))}
-      {single && shortcut('服装', outfits.filter(name => !title.includes(name)).join('、') || outfits.join('、'))}
+      {(single || album) && shortcut('博主', author)}
+      {(single || album) && shortcut('年月', month)}
+      {album && shortcut('张数', `${photoCount}张`, title.includes(`${photoCount}张`))}
+      {!album && shortcut('时长', duration, title.match(/\d+分钟/g)?.includes(duration))}
+      {!album && single && shortcut('服装', outfits.filter(name => !title.includes(name)).join('、') || outfits.join('、'))}
     </div>
-    {tooLong && <small role="alert">插入后标题超过 300 字，请先缩短标题。</small>}
+    {tooLong && <small role="alert">插入后标题超过 {limit} 字，请先缩短标题。</small>}
   </div>;
 }

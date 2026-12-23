@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 import re
 
-from .publish_jobs.snapshot import Settings, Storage, image_domain, r2_bucket
+from .publish_jobs.snapshot import Settings, Storage, image_domain, r2_bucket, snapshot_images
 from .publish_runtime import freeze_settings
 from .r2_store import catalog, grants, permitted
 
@@ -107,7 +107,8 @@ def resolve(conn, base, key, draft, defaults, revision, intent=None):
             checked(conn, config.storage)
     else:
         config = freeze_settings(base, defaults, revision).model_copy(update={'publication_id': publication_id(key)})
-        for role in ('cover', 'shots'):
+        roles = ('cover',) if draft.mode == 'album' else ('cover', 'shots')
+        for role in roles:
             pick = (draft.routes and getattr(draft.routes, role)) or getattr(defaults, role)
             if pick.mode != 'r2' or (role == 'shots' and not draft.frames):
                 continue
@@ -194,7 +195,7 @@ def valid_job(conn,snapshot,base):
                     identity += ':' + ep.media_revision
                 if ep.object_key != f'{snapshot.work_root}/episodes/{ep.episode_id}/original-{sha256(identity.encode()).hexdigest()}':
                     return False
-        for image in (snapshot.cover,*snapshot.gallery):
+        for image in snapshot_images(snapshot):
             if image.mode != 'r2':
                 continue
             if not image.object_key or any(part in ('','.','..') or any(ch in part for ch in '\\%?#') for part in image.object_key.split('/') ):

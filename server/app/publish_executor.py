@@ -9,6 +9,7 @@ from uuid import UUID
 
 from .publish_jobs import Claim, DownloadRegistration, FrozenEpisode, FrozenSnapshot, Receipt, StepKey
 from .publish_jobs.service import SITE_WRITE_PHASES, request_digest
+from .publish_jobs.snapshot import is_album
 from .publish_media import MediaResult, PublishMedia
 from .publish_runtime import OriginalUnavailable, source_receipt_identity
 from .site_publish.draft import (
@@ -183,6 +184,9 @@ class PublishExecutor:
                 }))
                 if result is not None:
                     return result
+        if is_album(snapshot):
+            from .site_publish.album import AlbumPublication
+            return AlbumPublication(self.site, self.jobs, self.files).run(snapshot, claim, receipts, save)
         if not snapshot.download_bucket:
             from .site_publish.video import VideoPublication
             publisher = VideoPublication(self.site, self.jobs, self.files)

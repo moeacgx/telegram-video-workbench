@@ -101,6 +101,15 @@ class Preparation:
                 conn.execute("UPDATE publish_preparations SET due=now()+interval '4 seconds' WHERE work_id=%s AND version=%s", key)
                 return
         _, _, draft = store.load_draft(conn, row['slot'])
+        if draft.mode == 'album':
+            # 相册图片在编辑选择时已拉取并登记为附件，后台只需核对配置并冻结版本。
+            stage('核对相册图片与发布配置')
+            token = self.active.current.set(self.load_settings())
+            try:
+                self.finish(row)
+            finally:
+                self.active.current.reset(token)
+            return
         app = telegram_application.load(self.db)
         if not app.enabled or not app.relay or self.media is None:
             raise HTTPException(503, '请先启用 Telegram 并配置中转频道和原片缓存。')
@@ -140,7 +149,7 @@ class Preparation:
                         return
                 checksum = original.verify_checksum(reuse=True)
                 for frame in draft.frames:
-                    if frame.episode != episode.id or frame.originId or frame.source == 'upload':
+                    if frame.episode != episode.id or frame.originId or frame.source in ('upload', 'photo'):
                         continue
                     if self.stop.is_set():
                         return

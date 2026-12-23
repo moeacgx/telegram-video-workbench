@@ -6,18 +6,19 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import date as Date
+from datetime import date as Date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .site_metadata import SiteId, SiteMetadata
 
 # 草稿通过 JSON 交给浏览器，毫秒值须可由 JavaScript 整数精确往返。
 MAX_FRAME_MS = 2**53 - 1
 ASSET = r'^[A-Za-z0-9_-]{1,64}$'
-SLOT = re.compile(r'^(collection(?::[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})?|single:([A-Za-z0-9_-]{1,64}))$')
+_UUID = r'[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}'
+SLOT = re.compile(rf'^(collection(?::{_UUID})?|album:{_UUID}|single:([A-Za-z0-9_-]{{1,64}}))$')
 ATTACHMENT_URL = re.compile(
     r'^/api/attachments/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(jpg|png|webp)$'
 )
@@ -78,15 +79,19 @@ class Frame(_Strict):
     ms: int | None = Field(default=None, strict=True, ge=0, le=MAX_FRAME_MS)
     image: str
     originId: uuid.UUID | None = None
-    source: Literal['frame', 'upload'] = 'frame'
+    source: Literal['frame', 'upload', 'photo'] = 'frame'
     name: str | None = Field(default=None, max_length=300)
+    photoId: uuid.UUID | None = None
 
     @model_validator(mode='after')
     def _source(self):
         if self.source == 'upload':
-            if not self.image or self.ms is not None or self.originId is not None:
+            if not self.image or self.ms is not None or self.originId is not None or self.photoId is not None:
                 raise ValueError('手传图片必须引用独立附件，不得包含时间点或截帧出处。')
-        elif self.ms is None or self.name is not None:
+        elif self.source == 'photo':
+            if not self.image or self.ms is not None or self.originId is not None or self.photoId is None:
+                raise ValueError('Telegram 图片须引用已登记的图片附件和图片 ID。')
+        elif self.ms is None or self.name is not None or self.photoId is not None:
             raise ValueError('截帧图片需要真实时间点，不能声明手传文件名。')
         return self
 
@@ -113,11 +118,31 @@ class FrameOrigin(BaseModel):
             frame.asset, frame.ms, frame.image)
 
 
+class PhotoOrigin(BaseModel):
+    """One verified Telegram photo original stored as an immutable attachment."""
+
+    model_config = ConfigDict(extra='ignore', frozen=True)
+    id: uuid.UUID
+    asset_id: uuid.UUID
+    attachment_id: uuid.UUID
+    original_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    original_size: int = Field(gt=0)
+    source_photo_id: int | None = None
+
+
 class Cover(_Strict):
     name: str = Field(max_length=300)
     image: str
     id: uuid.UUID | None = None
     frameId: uuid.UUID | None = None
+    photoId: uuid.UUID | None = None
+
+
+class DraftPhoto(_Strict):
+    id: uuid.UUID
+    asset: str = Field(pattern=ASSET)
+    image: str
+    name: str | None = Field(default=None, max_length=300)
 
 
 class DraftSiteMetadata(SiteMetadata):
@@ -127,19 +152,36 @@ class DraftSiteMetadata(SiteMetadata):
 
 class Draft(_Strict):
     id: uuid.UUID
-    mode: Literal['single', 'collection'] | None = None
+    mode: Literal['single', 'collection', 'album'] | None = None
     revision: str | None = Field(default=None, max_length=100)
     routes: Routes | None = None
     metadata: DraftSiteMetadata | None = None
     bunnyPersonId: SiteId | None = None
     title: str = Field(max_length=300)
-    note: str = Field(default='', max_length=5000)
+    note: str = Field(default='', max_length=20000)
     date: str = Field(default='', pattern=r'^(\d{4}-\d{2}-\d{2})?$')
     permission: Literal['公开', '会员', '付费']
-    episodes: list[Episode] = Field(min_length=1, max_length=50)
+    episodes: list[Episode] = Field(default_factory=list, max_length=50)
     frames: list[Frame] = Field(default_factory=list, max_length=200)
+    photos: list[DraftPhoto] = Field(default_factory=list, max_length=500)
+    coverIndex: int | None = Field(default=None, strict=True, ge=0, le=499)
+    publishedAt: str | None = None
+    forceNoindex: bool | None = Field(default=None, strict=True)
     fixedGalleryOrder: bool | None = None
     cover: Cover | None = None
+
+    @field_validator('publishedAt')
+    @classmethod
+    def _published(cls, value: str | None):
+        if value is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            raise ValueError('定时公开时间格式无效。') from None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError('定时公开时间需要包含时区。')
+        return value
 
     @property
     def bunny_route(self) -> BunnyRoute | None:
@@ -161,16 +203,34 @@ class Draft(_Strict):
             raise ValueError('标题不能为空')
         if self.date:
             Date.fromisoformat(self.date)
+        if len({p.id for p in self.photos}) != len(self.photos):
+            raise ValueError('图片 ID 重复')
+        for photo in self.photos:
+            attachment_id(photo.image)
+        if self.mode == 'album':
+            if self.episodes or self.frames:
+                raise ValueError('相册草稿不能包含视频分集或截图。')
+            if self.cover is not None:
+                raise ValueError('相册封面由图片列表的封面选择决定。')
+            if self.coverIndex is not None and self.photos and self.coverIndex >= len(self.photos):
+                raise ValueError('封面索引超出图片列表范围。')
+        elif not self.episodes:
+            raise ValueError('作品草稿至少需要一个分集')
         episodes = {e.id: e for e in self.episodes}
         if len(episodes) != len(self.episodes):
             raise ValueError('分集 ID 重复')
         if len({f.id for f in self.frames}) != len(self.frames):
             raise ValueError('截图 ID 重复')
+        photos = {p.id: p for p in self.photos}
         for frame in self.frames:
             episode = episodes.get(frame.episode)
             if episode is None:
                 raise ValueError(f'截图 {frame.id} 指向不存在的分集')
-            if episode.asset != frame.asset:
+            if frame.source == 'photo':
+                photo = photos.get(frame.photoId)
+                if photo is None or photo.asset != frame.asset or photo.image != frame.image:
+                    raise ValueError('Telegram 图片须与本草稿登记的图片一致。')
+            elif episode.asset != frame.asset:
                 raise ValueError(f'截图 {frame.id} 的素材与所属分集不一致')
             if frame.image:
                 attachment_id(frame.image)
@@ -185,10 +245,18 @@ class Draft(_Strict):
                     raise ValueError('截图封面的图片必须与所选截图一致')
             else:
                 attachment_id(self.cover.image)
+                if self.cover.photoId is not None:
+                    photo = photos.get(self.cover.photoId)
+                    if photo is None or photo.image != self.cover.image:
+                        raise ValueError('Telegram 图片封面须与本草稿登记的图片一致。')
         return self
 
     def doc(self) -> dict[str, Any]:
         doc = self.model_dump(mode='json', exclude_none=True)
+        if not doc.get('photos'):
+            doc.pop('photos', None)
+        if not doc.get('episodes'):
+            doc.pop('episodes', None)
         for frame in doc['frames']:
             if frame.get('source') == 'upload':
                 frame['ms'] = None
@@ -198,13 +266,17 @@ class Draft(_Strict):
 def check_slot(slot: str, draft: Draft) -> None:
     match = SLOT.match(slot)
     if not match:
-        raise ValueError('草稿槽位须为 collection、collection:<作品ID> 或 single:<素材ID>')
-    mode = 'single' if slot.startswith('single:') else 'collection'
+        raise ValueError('草稿槽位须为 collection、collection:<作品ID>、album:<作品ID> 或 single:<素材ID>')
+    mode = 'album' if slot.startswith('album:') else 'single' if slot.startswith('single:') else 'collection'
     if draft.mode is not None and draft.mode != mode:
         raise ValueError('作品模式与草稿槽位不一致。')
     draft.mode = mode
     if slot.startswith('collection:') and slot != f'collection:{draft.id}':
         raise ValueError('合集地址与作品 ID 不符。')
+    if slot.startswith('album:') and slot != f'album:{draft.id}':
+        raise ValueError('相册地址与作品 ID 不符。')
+    if mode == 'album' and (draft.episodes or draft.frames):
+        raise ValueError('相册草稿不能包含视频分集或截图。')
     asset = match.group(2)
     if asset and (len(draft.episodes) != 1 or draft.episodes[0].asset != asset):
         raise ValueError('单片草稿只能包含该素材本身这一集')
@@ -236,6 +308,10 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
             'cover_name': cover.name if cover else None,
             'cover_attachment_id': attachment,
             'cover_frame_id': frame_id,
+            'cover_photo_id': cover.photoId if cover else None,
+            'cover_index': draft.coverIndex,
+            'published_at': datetime.fromisoformat(draft.publishedAt.replace('Z', '+00:00')) if draft.publishedAt else None,
+            'force_noindex': draft.forceNoindex,
         },
         'episodes': [
             {'id': e.id, 'draft_id': draft.id, 'asset_id': e.asset, 'title': e.title, 'position': i}
@@ -249,18 +325,34 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
             }
             for i, f in enumerate(draft.frames)
         ],
+        'photos': [
+            {'draft_id': draft.id, 'photo_id': p.id, 'asset_id': p.asset, 'position': i,
+             'attachment_id': attachment_id(p.image), 'file_name': p.name}
+            for i, p in enumerate(draft.photos)
+        ],
     }
 
 
-def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types: dict[uuid.UUID, str]) -> Draft:
+def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types: dict[uuid.UUID, str],
+              photos: list[dict] | None = None) -> Draft:
     episodes = sorted(episodes, key=lambda r: r['position'])
     frames = sorted(frames, key=lambda r: r['position'])
+    photos = sorted(photos or [], key=lambda r: r['position'])
+    photo_docs = [
+        {'id': p['photo_id'], 'asset': p['asset_id'],
+         'image': attachment_url(p['attachment_id'], media_types[p['attachment_id']]),
+         **({'name': p['file_name']} if p.get('file_name') else {})}
+        for p in photos
+    ]
+    photo_by_attachment = {(p['asset_id'], p['attachment_id']): p['photo_id'] for p in photos}
     frame_docs = [
         {
             'id': f['id'], 'episode': f['episode_id'], 'asset': f['asset_id'], 'ms': f['ms'],
             'image': attachment_url(f['image_attachment_id'], media_types[f['image_attachment_id']]) if f['image_attachment_id'] else '',
             'originId': f.get('origin_id'),
             'source': f.get('source_kind', 'frame'), 'name': f.get('file_name'),
+            **({'photoId': photo_by_attachment[f['asset_id'], f['image_attachment_id']]}
+               if f.get('source_kind') == 'photo' else {}),
         }
         for f in frames
     ]
@@ -273,19 +365,32 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
         cover = {'name': draft['cover_name'], 'image': attachment_url(att, media_types[att])}
     if cover is not None and draft['cover_id'] is not None:
         cover['id'] = draft['cover_id']
+    if cover is not None and draft.get('cover_photo_id') is not None:
+        cover['photoId'] = draft['cover_photo_id']
     doc: dict[str, Any] = {
         'id': draft['id'],
-        'mode': 'single' if draft['slot'].startswith('single:') else 'collection',
+        'mode': 'album' if draft['slot'].startswith('album:') else 'single' if draft['slot'].startswith('single:') else 'collection',
         'title': draft['title'],
         'note': draft['note'],
         'date': draft['source_date'].isoformat() if draft['source_date'] else '',
         'permission': draft['permission'],
         'episodes': [{'id': e['id'], 'asset': e['asset_id'], 'title': e['title']} for e in episodes],
         'frames': frame_docs,
+        'photos': photo_docs,
         'cover': cover,
     }
     for key, column in (('revision', 'revision'), ('routes', 'routes'), ('fixedGalleryOrder', 'fixed_gallery_order'),
-                        ('metadata', 'site_metadata'), ('bunnyPersonId', 'bunny_person_id')):
+                        ('metadata', 'site_metadata'), ('bunnyPersonId', 'bunny_person_id'),
+                        ('coverIndex', 'cover_index')):
         if draft.get(column) is not None:
             doc[key] = draft[column]
+    if draft.get('published_at') is not None:
+        value = draft['published_at']
+        doc['publishedAt'] = value.isoformat() if hasattr(value, 'isoformat') else value
+    if draft.get('force_noindex') is not None:
+        doc['forceNoindex'] = draft['force_noindex']
+    if not photo_docs:
+        doc.pop('photos', None)
+    if not episodes:
+        doc.pop('episodes', None)
     return Draft.model_validate(doc)

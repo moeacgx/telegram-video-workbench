@@ -53,6 +53,32 @@ def missing_config(settings: Settings) -> list[str]:
     return missing
 
 
+def missing_album_config(settings: Settings) -> list[str]:
+    """发相册只需要站点连接、公开 R2 图片设置和 Telegram 图片读取。"""
+    fields = {
+        '站点 HTTPS 地址': site_origin(settings.site_base_url),
+        '站点脚本令牌': settings.site_script_token,
+        'R2 图片账户': re.fullmatch('[a-f0-9]{32}', settings.r2_account or '') is not None,
+        'R2 图片桶': bool(settings.r2_image_bucket) and 3 <= len(settings.r2_image_bucket) <= 63
+                      and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', settings.r2_image_bucket or '') is not None
+                      and settings.r2_image_bucket != settings.r2_download_bucket,
+        'R2 图片展示域名': bool(settings.r2_image_domain),
+    }
+    missing = [name for name, value in fields.items() if not value or isinstance(value, str) and not value.strip()]
+    if fields['站点 HTTPS 地址'] and fields['站点脚本令牌']:
+        try:
+            site_adapters(settings)
+        except SitePublishInputError:
+            missing.append('有效的站点 HTTPS 地址和脚本令牌格式')
+    if fields['R2 图片展示域名']:
+        try:
+            from .publish_jobs.snapshot import image_domain
+            image_domain(settings.r2_image_domain)
+        except ValueError:
+            missing.append('有效的 R2 图片展示域名')
+    return missing
+
+
 def site_adapters(settings: Settings, *, capabilities=SiteCapabilities(), transport=_send):
     origin = site_origin(settings.site_base_url)
     if origin is None or not settings.site_script_token:
@@ -109,6 +135,8 @@ def originals_for(conn, draft: Draft, *, sources=None) -> dict[str, Original]:
 
 
 def require_cached_originals(draft: Draft, originals: dict[str, Original], media_cache_dir) -> None:
+    if draft.mode == 'album' or not draft.episodes:
+        return
     if media_cache_dir is None:
         raise ValueError('原片缓存目录尚未配置。')
     cache = CacheDirLocator(media_cache_dir)
@@ -140,7 +168,7 @@ def source_receipt_identity(episode: FrozenEpisode, receipt: Receipt | None) -> 
 class PublishFiles:
     def __init__(self, conn, settings: Settings):
         self.conn = conn
-        self.cache = CacheDirLocator(settings.media_cache_dir)
+        self.cache = CacheDirLocator(settings.media_cache_dir) if settings.media_cache_dir is not None else None
         self.attachments = AttachmentStore(settings.attachment_dir, settings.max_attachment_bytes)
 
     def _asset_id(self, episode: FrozenEpisode) -> UUID:
@@ -152,6 +180,8 @@ class PublishFiles:
             raise OriginalUnavailable('冻结原片的素材标识无效，请核对记录后恢复。') from None
 
     def _original_content(self, asset_id: UUID, identity: dict) -> OriginalContent:
+        if self.cache is None:
+            raise OriginalUnavailable('原片缓存目录尚未配置。')
         path = self.cache.candidate(asset_id)
         if path is None:
             raise OriginalUnavailable('原片缓存不可读。请通过素材的原片缓存接口查询或恢复。')

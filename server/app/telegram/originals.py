@@ -89,6 +89,11 @@ def preview_target(store, registry, relay, asset_id, *, verified=None):
     return _target(store, registry, relay, asset_id, verified, preview=True)
 
 
+def photo_target(store, registry, relay, asset_id, *, verified=None):
+    """已登记图片的 Telegram 原图读取目标；仍需有效的中转回执和来源权限。"""
+    return _target(store, registry, relay, asset_id, verified, preview=False, photo=True)
+
+
 def _copy_document_id(asset, receipt):
     if receipt.lane != 'forward' or not receipt.ticket:
         return None
@@ -99,7 +104,7 @@ def _copy_document_id(asset, receipt):
     return identity[3]
 
 
-def _target(store, registry, relay, asset_id, verified, *, preview):
+def _target(store, registry, relay, asset_id, verified, *, preview, photo=False):
     relay = utils.resolve_id(relay_channel(relay))[0]
     if not isinstance(asset_id, UUID) or (asset := store.asset(asset_id)) is None or asset.trashed:
         raise LookupError('没有这条已登记素材。')
@@ -114,8 +119,8 @@ def _target(store, registry, relay, asset_id, verified, *, preview):
     require_distinct_relay(registry, relay)
     if verified is not None and verified.get('relay', relay_channel(relay)) != relay_channel(relay):
         raise CacheConflict('原片核验记录与当前中转频道不符。')
-    if asset.media.kind not in (('video', 'photo') if preview else ('video',)):
-        raise CacheRejected('只有已登记的视频可以进入原片缓存。')
+    if asset.media.kind not in (('video', 'photo') if preview or photo else ('video',)):
+        raise CacheRejected('只有已登记的图片可以读取 Telegram 原图。' if photo else '只有已登记的视频可以进入原片缓存。')
     # 发送回执可归并同一条频道观察。核验后始终沿用已记录的消息位置。
     pinned = verified.get('message_id') if verified else None
     receipts = store.receipts(asset.id)

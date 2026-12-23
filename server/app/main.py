@@ -38,8 +38,11 @@ from .telegram_login_api import login_router
 from .telegram.bot_original import BotOriginalClient
 from .telegram.jobs import PgOriginalJobs
 from .telegram.original_access import ChannelChoice, OriginalAccess, PgChannelChoice
-from .telegram.originals import configured_account, original_target, preview_target, relay_channel
-from .telegram.runtime import authorized_user, enabled
+from .telegram.originals import (
+    CacheConflict, CacheRejected, ProtectedOriginal, configured_account, original_target, preview_target, relay_channel,
+)
+from .telegram.photos import PhotoRejected, PhotoUnavailable, fetch_photo_original
+from .telegram.runtime import AccountBusy, SourceDenied, authorized_user, enabled
 from .telegram.worker_api import intake_worker_status, worker_router
 from .telegram.listen import listen_router
 from .telegram.thumbnails import Thumbnails
@@ -146,7 +149,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
                 return await JSONResponse({'detail':'服务配置暂不可用，请检查应用设置和数据库。'},503)(scope,receive,send_private)
             # Keep reader protection through the last Range chunk, including disconnect cleanup.
             with ExitStack() as leases:
-                match = re.fullmatch(r'/api/assets/(?!cleanup/)([^/]+)/(?:preview(?:/.*)?|frame|original-cache|title(?:/retry)?)', path)
+                match = re.fullmatch(r'/api/assets/(?!cleanup/)([^/]+)/(?:preview(?:/.*)?|frame|original-cache|title(?:/retry)?|photo)', path)
                 if persistent and match:
                     try:
                         asset_id = uuid.UUID(match[1])
@@ -213,6 +216,26 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
             origin = store.put_frame_origin(conn, asset_id=asset_id, original_sha256=checksum,
                                             original_size=size, ms=ms, attachment=attachment)
         return str(origin.id), attachment_url(attachment['id'], attachment['media_type'])
+
+    @app.post('/api/assets/{asset_id}/photo', dependencies=[Depends(require_operator)])
+    async def import_telegram_photo(asset_id: uuid.UUID):
+        """把一条已登记的 Telegram 图片原图拉取为工作台附件，供相册或图文视频引用。"""
+        if not persistent:
+            raise HTTPException(503, 'Telegram 图片原图读取需要 PostgreSQL 与 Telegram 配置。')
+        try:
+            return await fetch_photo_original(db, sources, asset_id, files)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ProtectedOriginal as exc:
+            raise HTTPException(409, str(exc)) from None
+        except SourceDenied as exc:
+            raise HTTPException(403, str(exc)) from None
+        except (PhotoRejected, CacheRejected, CacheConflict) as exc:
+            raise HTTPException(422, str(exc)) from None
+        except PhotoUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
+        except AccountBusy as exc:
+            raise HTTPException(429, str(exc)) from None
 
     if topics is None:
         topics = TopicService(read=lambda source: read_telegram_topics(

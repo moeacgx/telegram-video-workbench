@@ -1,5 +1,5 @@
 import type {Draft,Topic} from './model';
-import {draftKey,restore} from './model';
+import {draftKey,restore,storageKey} from './model';
 
 /**
  * Two run modes, decided once at startup:
@@ -8,15 +8,24 @@ import {draftKey,restore} from './model';
  *   failed save. Browser storage is never used as a silent fallback or reported as a server save.
  */
 export type Mode={kind:'local'}|{kind:'server';ok:true}|{kind:'server';ok:false;reason:string};
-export type Slot='collection'|`collection:${string}`|`single:${string}`;
-export type DraftTarget={kind:'single';id:string}|{kind:'collection';id?:string};
+export type Slot='collection'|`collection:${string}`|`single:${string}`|`album:${string}`;
+export type DraftTarget={kind:'single';id:string}|{kind:'collection';id?:string}|{kind:'album';id:string};
 export const slotOf=(single:string|null,workId?:string):Slot=>single?`single:${single}`:workId?`collection:${workId}`:'collection';
 export function targetForSlot(slot:string|null):DraftTarget|null{
   if(slot==='collection')return {kind:'collection'};
   if(slot&&/^collection:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(slot))return {kind:'collection',id:slot.slice(11)};
   if(slot&&/^single:[A-Za-z0-9_-]{1,64}$/.test(slot))return {kind:'single',id:slot.slice(7)};
+  if(slot&&/^album:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(slot))return {kind:'album',id:slot.slice(6)};
   return null;
 }
+
+/** Offline draft storage keyed by the same slot the server API uses. */
+export const slotKey=(slot:string)=>slot==='collection'?storageKey:`${storageKey}:${slot}`;
+export function readSlotDraft(slot:string):Draft|null{
+  try{return JSON.parse(localStorage.getItem(slotKey(slot))||'null')}catch{return null}
+}
+export function writeSlotDraft(slot:string,draft:Draft){localStorage.setItem(slotKey(slot),JSON.stringify(draft))}
+export function removeSlotDraft(slot:string){localStorage.removeItem(slotKey(slot))}
 
 export class SaveError extends Error{
   constructor(message:string,readonly status:number|null,readonly currentVersion?:number|null){super(message)}
@@ -85,18 +94,38 @@ export async function withAttachments(draft:Draft):Promise<Draft>{
     const source=cover.frameId?frames.find(f=>f.id===cover!.frameId):null;
     cover={...cover,image:source?source.image:await uploadImage(cover.image)};
   }
-  return {...draft,frames,cover};
+  const photos=[];
+  for(const photo of draft.photos??[])photos.push({...photo,image:photo.image?await uploadImage(photo.image):''});
+  return {...draft,frames,cover,...(draft.photos?{photos}:{})};
+}
+
+/* ---------------- Telegram photo originals ---------------- */
+export type PhotoOriginal={id:string;attachmentId:string;assetId:string;url:string;sha256:string;size:number;mediaType:string};
+export async function fetchPhotoOriginal(assetId:string):Promise<PhotoOriginal>{
+  let res:Response;
+  try{
+    res=await fetch(`/api/assets/${encodeURIComponent(assetId)}/photo`,{method:'POST',cache:'no-store'});
+  }catch{
+    throw new SaveError('无法连接服务器，请稍后重试。',null);
+  }
+  if(!res.ok)throw new SaveError((await detail(res)).text,res.status);
+  const body=await res.json().catch(()=>null);
+  if(!body||typeof body.id!=='string'||typeof body.url!=='string'||!body.url.startsWith('/api/attachments/')){
+    throw new SaveError('服务器返回的图片原图信息不完整。',res.status);
+  }
+  return body as PhotoOriginal;
 }
 
 /* ---------------- drafts ---------------- */
 export type Saved={draft:Draft;version:number;savedAt:string};
+const normalizeDraft=(draft:Draft):Draft=>({...draft,episodes:draft.episodes??[],frames:draft.frames??[],photos:draft.photos??[]});
 
 export async function loadServerDraft(slot:Slot):Promise<Saved|null>{
   const res=await request(`/api/drafts/${encodeURIComponent(slot)}`,{cache:'no-store'});
   if(res.status===404)return null;
   if(!res.ok)throw new SaveError(`读取服务器草稿失败：${(await detail(res)).text}`,res.status);
   const body=await res.json();
-  return {draft:body.draft,version:body.version,savedAt:body.savedAt};
+  return {draft:normalizeDraft(body.draft),version:body.version,savedAt:body.savedAt};
 }
 
 export async function listServerDrafts():Promise<Map<string,{version:number;title:string}>>{
@@ -117,7 +146,7 @@ export async function saveServerDraft(slot:Slot,draft:Draft,baseVersion:number|n
     throw new SaveError(`保存失败：${text}`,res.status,body?.currentVersion);
   }
   const body=await res.json();
-  return {draft:body.draft,version:body.version,savedAt:body.savedAt};
+  return {draft:normalizeDraft(body.draft),version:body.version,savedAt:body.savedAt};
 }
 
 export async function deleteServerDraft(slot:Slot,draftId:string,version:number):Promise<void>{

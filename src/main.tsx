@@ -7,12 +7,12 @@ import type {Card,Draft,Frame,Topic} from './model';
 import {Button,Modal} from './ui';
 import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
-import {albumCollage,albumMediaLabel,albumMessageRange,albumStatusSummary,albumVideoIds,albumVideoMembers,groupLibraryCards} from './library-album';
+import {albumCollage,albumMediaLabel,albumMessageRange,albumPhotoIds,albumPhotoMembers,albumSelectableIds,albumStatusSummary,albumVideoIds,albumVideoMembers,groupLibraryCards} from './library-album';
 import type {LibraryAlbumGroup} from './library-album';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
 import {cardThumbnail} from './asset-thumbnail-source';
 import type {LibraryCounts} from './persist';
-import {deleteServerDraft,detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
+import {deleteServerDraft,detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,readSlotDraft,removeSlotDraft,saveServerDraft,slotKey,slotOf,writeSlotDraft} from './persist';
 import {readSession} from './admin-auth';
 import {useSyncExternalStore} from 'react';
 import {resolveRoute,subscribeRoute,writeRoute} from './app-routes';
@@ -41,6 +41,9 @@ import {AssetFieldsEditor} from './asset-fields-editor';
 import {FieldRulesBatch,FieldRulesSettings} from './field-rules';
 import {latestAssetTitle,startAssetTitleRequest,updateKnownAssetTitle} from './asset-title-state';
 import type {AssetTitleSnapshot,KnownAsset} from './asset-title-state';
+import {AlbumEditor} from './album-editor';
+import {exportFailed,mergePhotos,pullPhotoOriginals} from './album-photos';
+import type {PhotoImportItem,PhotoImportOption} from './album-photos';
 
 type Dimension='all'|'channel'|'group';
 type AssetStatus='idle'|'loading'|'ready'|'more'|'auth_required'|'auth_not_configured'|'error';
@@ -66,7 +69,7 @@ function sourceStrip(st:IntakeStatus|null){
   return `素材来自服务器登记的收片（${st.store==='postgres'?'PostgreSQL':'进程内存储'}），已配置来源 ${st.sources.configured} 个 · 采集 Worker ${labels[st.transports.source]??on(st.transports.source)} · Bot ${labels[st.transports.bot]??on(st.transports.bot)} · 话题读取${on(st.transports.topics)}`;
 }
 import {targetForSlot,type DraftTarget as Target,type Slot} from './persist';
-const targetKey=(t:Target)=>slotOf(t.kind==='single'?t.id:null,t.id);
+const targetKey=(t:Target)=>t.kind==='album'?`album:${t.id}` as const:slotOf(t.kind==='single'?t.id:null,t.id);
 const resumeKey=`${storageKey}:open-editor`;
 
 function rememberEditor(target:Target|null){
@@ -79,11 +82,12 @@ function rememberEditor(target:Target|null){
 function savedEditor():Target|null{
   try{
     const key=localStorage.getItem(resumeKey);
-    if(key==='collection'&&restore())return {kind:'collection'};
-    if(key?.startsWith('single:')){
-      const id=key.slice(7);
-      if(itemIds.includes(id)&&restore(id))return {kind:'single',id};
-    }
+    if(!key)return null;
+    const next=targetForSlot(key);
+    if(!next)return null;
+    if(next.kind==='single'&&!itemIds.includes(next.id))return null;
+    if(!readSlotDraft(key))return null;
+    return next;
   }catch{/* Storage may be unavailable. */}
   return null;
 }
@@ -140,6 +144,8 @@ function App(){
   const [active,setActive]=useState('');
   const [raw,setRaw]=useState<PointInputs>({});
   const [busy,setBusy]=useState(false);
+  const [pulling,setPulling]=useState(false);
+  const pullingRef=useRef(false);
   const [dirty,setDirty]=useState(false);
   const [notice,setNotice]=useState('');
   const [issue,setIssue]=useState('');
@@ -360,7 +366,7 @@ function App(){
   },[]);
   useEffect(()=>{
     if(!signedIn||!target||!draft)return;
-    const ids=new Set(draft.episodes.map(episode=>episode.asset));
+    const ids=new Set([...(draft.episodes??[]).map(episode=>episode.asset),...(draft.photos??[]).map(photo=>photo.asset)]);
     const missing=[...ids].filter(id=>!known.get(id)?.asset);
     if(!missing.length)return;
     const controller=new AbortController();
@@ -369,7 +375,7 @@ function App(){
       if(!controller.signal.aborted&&items.length)remember(items,request,true);
     });
     return ()=>controller.abort();
-  },[signedIn,target,draft?.id]);
+  },[signedIn,target,draft?.id,(draft?.photos??[]).map(photo=>photo.asset).join(',')]);
   useEffect(()=>{
     if(!signedIn||page!=='library')return;
     const controller=Object.assign(new AbortController(),{paging:false});
@@ -410,10 +416,38 @@ function App(){
 
   const pendingDrafts=new Map(serverDrafts);
   for(const [key,work] of Object.entries(drafts)){
-    if(dirtyKeys.current.has(key)||work.episodes.some(episode=>raw[episode.id]))pendingDrafts.set(key,{version:0,title:work.title});
+    if(dirtyKeys.current.has(key)||(work.episodes??[]).some(episode=>raw[episode.id]))pendingDrafts.set(key,{version:0,title:work.title});
   }
-  const localSaved=useMemo(()=>server?null:{ids:new Set(itemIds.filter(id=>!!restore(id))),collection:!!restore()},[server,savedTick]);
-  const savedIds=localSaved?.ids??new Set([...pendingDrafts.keys()].filter(k=>k.startsWith('single:')).map(k=>k.slice(7)));
+  const localSaved=useMemo(()=>{
+    if(server)return null;
+    const ids=new Set(itemIds.filter(id=>!!restore(id)));
+    const collection=!!restore();
+    try{
+      for(let i=0;i<localStorage.length;i++){
+        const storedName=localStorage.key(i);
+        if(!storedName?.startsWith(`${storageKey}:`))continue;
+        const slot=storedName.slice(storageKey.length+1);
+        if(!slot.startsWith('album:')&&!slot.startsWith('collection:'))continue;
+        const value=readSlotDraft(slot);
+        for(const photo of value?.photos??[])ids.add(photo.asset);
+      }
+      for(const [slot,value] of Object.entries(drafts)){
+        if(!dirtyKeys.current.has(slot)||slot==='collection')continue;
+        for(const photo of value.photos??[])ids.add(photo.asset);
+      }
+    }catch{/* Storage may be unavailable. */}
+    return {ids,collection};
+  },[server,savedTick,drafts]);
+  const savedIds=new Set<string>();
+  if(localSaved)localSaved.ids.forEach(id=>savedIds.add(id));
+  else{
+    for(const key of pendingDrafts.keys())if(key.startsWith('single:'))savedIds.add(key.slice(7));
+    for(const [key,value] of Object.entries(drafts)){
+      if(!pendingDrafts.has(key)&&!dirtyKeys.current.has(key))continue;
+      if(key.startsWith('collection')||key.startsWith('album:')||key.startsWith('single:'))
+        for(const photo of value.photos??[])savedIds.add(photo.asset);
+    }
+  }
   const savedCollection=localSaved?.collection;
   const hasCollection=!server&&(savedCollection||!!drafts.collection);
   const draftCount=server?pendingDrafts.size:savedIds.size+(savedCollection?1:0);
@@ -444,8 +478,8 @@ function App(){
       ||live||bound||(!server?topicName(sourceId,topicId):'')||'';
   };
 
-  const ep=draft?.episodes.find(e=>e.id===active)||draft?.episodes[0];
-  const number=(id:string)=>(draft?.episodes.findIndex(e=>e.id===id)??-1)+1;
+  const ep=draft?.episodes?.find(e=>e.id===active)||draft?.episodes?.[0];
+  const number=(id:string)=>(draft?.episodes?.findIndex(e=>e.id===id)??-1)+1;
 
   // Keep the grid control that started the flow; a button inside another overlay is not a valid return target.
   const rememberFocus=()=>{const el=document.activeElement as HTMLElement|null;if(el&&!el.closest('[role=dialog]'))opener.current=el};
@@ -469,7 +503,7 @@ function App(){
     const single=next.kind==='single'?next.id:null;
     const slot=key;
     if(mode?.kind==='server'&&!mode.ok){setIssue(`服务器未就绪（${mode.reason}）：无法读取或保存草稿。`);return}
-    const unsaved=dirtyKeys.current.has(key)||drafts[key]?.episodes.some(episode=>raw[episode.id]);
+    const unsaved=dirtyKeys.current.has(key)||(drafts[key]?.episodes??[]).some(episode=>raw[episode.id]);
     const inMemory=fresh||server&&!unsaved?null:drafts[key]??null;
     let stored:Draft|null=null;
     let base:number|null=serverDrafts.get(slot)?.version??null;
@@ -482,20 +516,25 @@ function App(){
           stored=found?.draft??null;base=found?.version??null;
         }catch(e){if(request===editorRequest.current)setIssue((e as Error).message);return}
       }
-    }else if(!fresh){stored=restore(single)}
+    }else if(!fresh){stored=readSlotDraft(slot)}
     // Reopening keeps unsaved edits from this session; otherwise fall back to the saved draft.
     let value:Draft|null=inMemory??stored;
     const restored=!!value;
     if(!inMemory)setBases(b=>({...b,[key]:base}));
+    if(!value&&next.kind==='album'){
+      setIssue('没有找到这份相册草稿，可能已删除或尚未保存。');
+      if(server&&page==='library'){query.delete('slot');writeRoute('library',query)}
+      return;
+    }
     if(!value&&next.kind==='collection'&&picked.length&&(!server||fresh)){
       value={id:next.id??crypto.randomUUID(),title:`${picked.length} 条素材的临时小合集`,note:'',date:server?'':'2026-12-06',permission:'公开',episodes:picked.map(asset=>({id:crypto.randomUUID(),asset,title:cardOf(asset).title})),frames:[],cover:null};
     }
     if(!value&&next.kind==='single')value=freshSingle(next.id);
     if(!value){setIssue('先勾选一条或多条素材，再创建小合集。');return}
     value={...value,mode:next.kind};
-    const savedCopy=server?(inMemory?null:stored):restore(single);
+    const savedCopy=server?(inMemory?null:stored):readSlotDraft(slot);
     if(!server)rememberEditor(savedCopy?next:null);
-    setPublicMode(publishChoices.current.get(value.id)??(server&&!restored&&base===null));
+    setPublicMode(next.kind==='album'?false:publishChoices.current.get(value.id)??(server&&!restored&&base===null));
     setDraft(value);setDirty(inMemory?dirtyKeys.current.has(key):!savedCopy||JSON.stringify(savedCopy)!==JSON.stringify(value));
     setActive('');setIssue('');
     setNotice(inMemory?'已回到上次的编辑内容':restored?(server?`已从服务器读回草稿（第 ${base} 版）`:'已恢复本机草稿'):'');
@@ -547,7 +586,7 @@ function App(){
       return;
     }
     try{
-      localStorage.setItem(draftKey(single),JSON.stringify(draft));
+      localStorage.setItem(slotKey(key),JSON.stringify(draft));
       rememberEditor(target);
       setDrafts(m=>({...m,[key]:draft}));setSavedTick(n=>n+1);
       setDirty(false);setIssue('');setNotice('已保存到本机浏览器（离线样机），刷新后可恢复');
@@ -556,7 +595,17 @@ function App(){
   };
   const reset=()=>{
     if(mode?.kind!=='local')return;
-    try{localStorage.removeItem(draftKey(null));itemIds.forEach(id=>localStorage.removeItem(draftKey(id)))}catch{setIssue('浏览器未允许清除本地草稿。');setResetOpen(false);return}
+    try{
+      const remove:string[]=[];
+      for(let i=0;i<localStorage.length;i++){
+        const name=localStorage.key(i);
+        if(!name)continue;
+        if(name===storageKey){remove.push(name);continue}
+        if(!name.startsWith(`${storageKey}:`))continue;
+        if(targetForSlot(name.slice(storageKey.length+1)))remove.push(name);
+      }
+      remove.forEach(name=>localStorage.removeItem(name));
+    }catch{setIssue('浏览器未允许清除本地草稿。');setResetOpen(false);return}
     rememberEditor(null);
     dirtyKeys.current.clear();
     setResetOpen(false);setRaw({});setDrafts({});setDraft(null);setTarget(null);setPicked([]);setActive('');setIssue('');setNotice('已清空本机草稿，可重新选片');setDirty(false);setSavedTick(n=>n+1);
@@ -568,14 +617,14 @@ function App(){
     if(mode?.kind==='server'&&!mode.ok)throw Error(`服务器未就绪（${mode.reason}）：无法删除草稿。`);
     setBusy(true);setIssue('');setNotice('');
     const slot=targetKey(target) as Slot;
-    const removedEpisodeIds=draft?.episodes.map(episode=>episode.id)??[];
+    const removedEpisodeIds=draft?.episodes?.map(episode=>episode.id)??[];
     try{
       if(mode?.kind==='server'){
         const savedVersion=bases[slot]??serverDrafts.get(slot)?.version??null;
         if(!draft?.id||savedVersion===null)throw Error('草稿尚未保存或已变化，请重新打开后再删除。');
         await deleteServerDraft(slot,draft.id,savedVersion);
       }else{
-        localStorage.removeItem(draftKey(target.kind==='single'?target.id:null));
+        removeSlotDraft(slot);
         rememberEditor(null);
       }
       setServerDrafts(current=>{const next=new Map(current);next.delete(slot);return next});
@@ -593,20 +642,152 @@ function App(){
   const intakeProps={query,sources:serverSources,sourceError,sourcesLoading,reloadSources:()=>setSourceAttempt(n=>n+1),initialSource:query.get('source')??'',initialTopic:query.get('topic')??'',onAssetsChanged:refreshAssets,
     workerReady:['online','partial'].includes(intake?.transports.source??''),batch:query.get('batch')??''};
   const localDraftItems=new Map<string,{key:string;label:string}[]>();
-  const dirtyDrafts=Object.entries(drafts).filter(([key,value])=>dirtyKeys.current.has(key)||value.episodes.some(episode=>raw[episode.id]));
-  const draftLabel=(value:Draft)=>`「${value.title.trim()||'未命名作品'}」${value.episodes.length>1?`（合集 ${value.episodes.length} 集）`:''}`;
+  const dirtyDrafts=Object.entries(drafts).filter(([key,value])=>dirtyKeys.current.has(key)||(value.episodes??[]).some(episode=>raw[episode.id]));
+  const draftLabel=(value:Draft)=>value.mode==='album'
+    ?`「${value.title.trim()||'未命名相册'}」（相册 ${value.photos?.length??0} 张）`
+    :`「${value.title.trim()||'未命名作品'}」${(value.episodes?.length??0)>1?`（合集 ${value.episodes.length} 集）`:''}`;
   const draftLabelCounts=new Map<string,number>();
   for(const [,value] of dirtyDrafts){const base=draftLabel(value);draftLabelCounts.set(base,(draftLabelCounts.get(base)??0)+1)}
   for(const [key,value] of dirtyDrafts){
     const base=draftLabel(value);
-    const suffix=key.startsWith('collection:')?key.slice(11,19):key.startsWith('single:')?key.slice(7,15):key;
+    const suffix=key.startsWith('collection:')?key.slice(11,19):key.startsWith('single:')?key.slice(7,15):key.startsWith('album:')?key.slice(6,14):key;
     const label=(draftLabelCounts.get(base)??0)>1?`${base}（草稿 ${suffix}）`:base;
-    for(const episode of value.episodes){
-      const current=localDraftItems.get(episode.asset)??[];
-      if(!current.some(item=>item.key===key))localDraftItems.set(episode.asset,[...current,{key,label}]);
+    for(const asset of [...new Set([...(value.episodes??[]).map(episode=>episode.asset),...(value.photos??[]).map(photo=>photo.asset)])]){
+      const current=localDraftItems.get(asset)??[];
+      if(!current.some(item=>item.key===key))localDraftItems.set(asset,[...current,{key,label}]);
     }
   }
   const localDraftIds=new Set(localDraftItems.keys());
+  const beginPull=()=>{
+    if(pullingRef.current)return false;
+    pullingRef.current=true;setPulling(true);
+    return true;
+  };
+  const endPull=()=>{pullingRef.current=false;setPulling(false)};
+  const photoItems=(ids:string[])=>ids.map(id=>({id,title:cardOf(id).title||id}));
+  const saveNewDraft=async(slot:Slot,draft:Draft,base:number|null)=>{
+    if(mode?.kind==='server'){
+      if(!mode.ok)throw Error(`服务器未就绪（${mode.reason}）：无法保存草稿。`);
+      const saved=await saveServerDraft(slot,draft,base);
+      dirtyKeys.current.delete(slot);
+      setServerDrafts(m=>new Map(m).set(slot,{version:saved.version,title:saved.draft.title}));
+      setBases(b=>({...b,[slot]:saved.version}));
+      setDrafts(m=>({...m,[slot]:saved.draft}));
+      setSavedTick(n=>n+1);
+      return saved.draft;
+    }
+    writeSlotDraft(slot,draft);
+    dirtyKeys.current.delete(slot);
+    setDrafts(m=>({...m,[slot]:draft}));
+    setSavedTick(n=>n+1);
+    return draft;
+  };
+  const createAlbumFromPhotos=async(photoIds:string[])=>{
+    const unique=[...new Set(photoIds)];
+    if(!unique.length||!beginPull())return;
+    if(unique.length>500){endPull();setIssue('相册最多支持 500 张图片，请减少勾选后重试。');return}
+    try{
+      setIssue('');setNotice('正在拉取图片原图…');
+      const items=photoItems(unique);
+      const result=await pullPhotoOriginals(items,({done,total})=>setNotice(`正在拉取相册图片原图 ${done}/${total}…`));
+      if(result.failed.length){
+        setNotice('');
+        setIssue(`有 ${result.failed.length} 张图片原图拉取失败，相册未创建：${exportFailed(result.failed)}`);
+        return;
+      }
+      if(!result.photos.length){setNotice('');setIssue('没有可用的图片素材。');return}
+      const title=((items[0]?.title??'').trim()||`${result.photos.length} 张图片`).slice(0,200);
+      const draft:Draft={id:crypto.randomUUID(),mode:'album',title,note:'',date:'',permission:'公开',episodes:[],frames:[],cover:null,
+        photos:result.photos,coverIndex:0,metadata:{personIds:[]}};
+      const slot=`album:${draft.id}` as Slot;
+      const saved=await saveNewDraft(slot,draft,null);
+      setNotice('');
+      await openTarget({kind:'album',id:saved.id});
+    }catch(error){setNotice('');setIssue((error as Error).message)}
+    finally{endPull()}
+  };
+  const createVideoPost=async(videoIds:string[],photoIds:string[])=>{
+    const uniqueVideos=[...new Set(videoIds)],uniquePhotos=[...new Set(photoIds)];
+    if(!uniqueVideos.length||!uniquePhotos.length||!beginPull())return;
+    if(uniquePhotos.length>200){endPull();setIssue('视频作品最多支持 200 张图片，请减少勾选后重试。');return}
+    try{
+      setIssue('');setNotice('正在拉取图片原图…');
+      const items=photoItems(uniquePhotos);
+      const result=await pullPhotoOriginals(items,({done,total})=>setNotice(`正在拉取图片原图 ${done}/${total}…`));
+      if(result.failed.length){
+        setNotice('');
+        setIssue(`有 ${result.failed.length} 张图片原图拉取失败，未创建图文视频帖子：${exportFailed(result.failed)}`);
+        return;
+      }
+      if(!result.photos.length){setNotice('');setIssue('没有可用的图片素材。');return}
+      const id=crypto.randomUUID();
+      const episodes=uniqueVideos.map(asset=>({id:crypto.randomUUID(),asset,title:cardOf(asset).title||asset}));
+      const title=((cardOf(uniqueVideos[0]).title||`图文视频帖子（${result.photos.length} 张图片）`)).slice(0,300);
+      const base:Draft={id,mode:'collection',title,note:'',date:'',permission:'公开',episodes,frames:[],photos:[],cover:null};
+      const merged=mergePhotos(base,result.photos,episodes[0].id).draft;
+      const slot=`collection:${id}` as Slot;
+      await saveNewDraft(slot,merged,null);
+      setNotice('');
+      await openTarget({kind:'collection',id});
+    }catch(error){setNotice('');setIssue((error as Error).message)}
+    finally{endPull()}
+  };
+  const editVideoWithPhotos=async(videoId:string,photoIds:string[])=>{
+    if(!videoId||!beginPull())return;
+    try{
+      setIssue('');setNotice(photoIds.length?'正在拉取相册图片原图…':'');
+      const items=photoItems([...new Set(photoIds)]);
+      const result=items.length
+        ?await pullPhotoOriginals(items,({done,total})=>setNotice(`正在拉取相册图片原图 ${done}/${total}…`))
+        :{photos:[],failed:[]};
+      if(result.failed.length){
+        setNotice('');
+        setIssue(`有 ${result.failed.length} 张图片原图拉取失败，未打开视频草稿：${exportFailed(result.failed)}`);
+        return;
+      }
+      const slot=`single:${videoId}` as Slot;
+      let existing:Draft|null=server?(drafts[slot]??null):readSlotDraft(slot);
+      let base=server?(bases[slot]??null):null;
+      if(server&&!existing){
+        if(mode?.kind==='server'&&!mode.ok)throw Error(`服务器未就绪（${mode.reason}）：无法读取草稿。`);
+        const found=await loadServerDraft(slot);
+        existing=found?.draft??null;base=found?.version??null;
+      }
+      const draft0=existing??freshSingle(videoId);
+      const remaining=200-draft0.frames.length;
+      const limited=mergePhotos(draft0,result.photos.slice(0,Math.max(0,remaining)),draft0.episodes?.[0]?.id);
+      if(!existing||limited.added){
+        const toSave:Draft={...limited.draft,mode:'single'};
+        await saveNewDraft(slot,toSave,base);
+      }
+      setNotice('');
+      await openTarget({kind:'single',id:videoId});
+    }catch(error){setNotice('');setIssue((error as Error).message)}
+    finally{endPull()}
+  };
+  const photoImportOptions=(value:Draft):PhotoImportOption[]=>{
+    if(!server)return [];
+    const options:PhotoImportOption[]=[];
+    const used=new Set((value.photos??[]).map(photo=>photo.asset));
+    const albumKeys=new Set((value.episodes??[])
+      .map(episode=>known.get(episode.asset)?.asset?.album?.key)
+      .filter((key):key is string=>!!key));
+    if(albumKeys.size){
+      const ids=[...new Set([...known.values()]
+        .flatMap(item=>item.asset?.media.kind==='photo'&&item.asset.album?.key&&albumKeys.has(item.asset.album.key)&&!used.has(item.asset.id)?[item.asset.id]:[]))];
+      if(ids.length)options.push({key:'album',label:`同相册图片（${ids.length} 张）`,images:ids.map(id=>({id,title:cardOf(id).title||id}))});
+    }
+    const pickedPhotos=[...new Set(picked)].filter(id=>cardOf(id).mediaKind==='photo'&&!used.has(id));
+    if(pickedPhotos.length)options.push({key:'picked',label:`从已选素材导入图片（${pickedPhotos.length} 张）`,images:pickedPhotos.map(id=>({id,title:cardOf(id).title||id}))});
+    return options;
+  };
+  const dropSubmittedAssets=(value:Draft)=>{
+    const ids=[...(value.episodes??[]).map(episode=>episode.asset),...(value.photos??[]).map(photo=>photo.asset)];
+    if(!ids.length)return;
+    setPicked(current=>current.filter(id=>!ids.includes(id)));
+    setAssetIds(current=>current.filter(id=>!ids.includes(id)));
+    refreshAssets();
+  };
   const grid=mode?<Library
         counts={currentAssets?.counts} filtered={!!(source||filter.batch||filter.q||filter.received||dimension!=='all')}
         describe={id=>({id,title:cardOf(id).title,localDraft:localDraftIds.has(id),localDrafts:localDraftItems.get(id)})} cacheState={id=>known.get(id)?.asset?.cacheState}
@@ -619,18 +800,20 @@ function App(){
           if(effect==='removed'){
             const removed=new Set(ids);
             const affectedKeys=new Set(Object.entries(drafts)
-              .filter(([,value])=>value.episodes.some(episode=>removed.has(episode.asset))).map(([key])=>key));
-            if(target&&draft?.episodes.some(episode=>removed.has(episode.asset)))affectedKeys.add(targetKey(target));
+              .filter(([,value])=>(value.episodes??[]).some(episode=>removed.has(episode.asset))
+                ||(value.photos??[]).some(photo=>removed.has(photo.asset))).map(([key])=>key));
+            if(target&&draft&&((draft.episodes??[]).some(episode=>removed.has(episode.asset))
+              ||(draft.photos??[]).some(photo=>removed.has(photo.asset))))affectedKeys.add(targetKey(target));
             const removedEpisodeIds=new Set<string>();
-            for(const [key,value] of Object.entries(drafts))if(affectedKeys.has(key))value.episodes.forEach(episode=>removedEpisodeIds.add(episode.id));
-            if(target&&affectedKeys.has(targetKey(target)))draft?.episodes.forEach(episode=>removedEpisodeIds.add(episode.id));
+            for(const [key,value] of Object.entries(drafts))if(affectedKeys.has(key))(value.episodes??[]).forEach(episode=>removedEpisodeIds.add(episode.id));
+            if(target&&affectedKeys.has(targetKey(target)))(draft?.episodes??[]).forEach(episode=>removedEpisodeIds.add(episode.id));
             if(removedEpisodeIds.size)setRaw(current=>{const next={...current};removedEpisodeIds.forEach(id=>delete next[id]);return next});
             if(affectedKeys.size){
               setDrafts(current=>{const next={...current};affectedKeys.forEach(key=>delete next[key]);return next});
               setServerDrafts(current=>{const next=new Map(current);affectedKeys.forEach(key=>next.delete(key));return next});
               affectedKeys.forEach(key=>{
                 dirtyKeys.current.delete(key);
-                if(!server)try{localStorage.removeItem(draftKey(key.startsWith('single:')?key.slice(7):null))}catch{/* optional local cleanup */}
+                if(!server)try{removeSlotDraft(key)}catch{/* optional local cleanup */}
               });
               if(target&&affectedKeys.has(targetKey(target))){
                 setTarget(null);setDraft(null);setDirty(false);
@@ -652,6 +835,9 @@ function App(){
         {...{visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId:(id:string)=>{setGroupId(id);setTopicState(null);setAttempt(0)},
         topicId,setTopicId,topics,topicStatus,topicError,topicStale,topicLabel,hasTopicPicker,channelOptions,groupOptions,retry:()=>setAttempt(n=>n+1),
         picked,setPicked,savedIds,draftCount,openTarget,notice,issue,hasCollection,server,formal,
+        onCreateAlbum:createAlbumFromPhotos,onEditVideoWithPhotos:editVideoWithPhotos,onCreateVideoPost:createVideoPost,
+        mediaKindOf:(id:string)=>(server?known.get(id)?.asset?.media.kind:cardOf(id).mediaKind)??(server?undefined:'video'),
+        pulling,
         unavailable:mode.kind==='server'&&!mode.ok?mode.reason:'',assetStatus,assetError,hasMore:!!assetNext,loadMore,retryAssets:refreshAssets,intake}}
         fieldTools={signedIn&&picked.length>0&&<FieldRulesBatch assets={picked.map(id=>({id,title:cardOf(id).title}))}/>}
         intakeTools={server&&<div className="actions"><Search size={16}/><input type="search" aria-label="搜索视频" maxLength={128} placeholder="搜索标题、文件名或说明" value={query.get('q')??''} onChange={e=>changeFilter('q',e.target.value)}/>
@@ -661,7 +847,7 @@ function App(){
           }}>
             <option value="" disabled>继续编辑（{pendingDrafts.size}）</option>
             {Array.from(pendingDrafts,([slot,work])=><option key={slot} value={slot}>
-              {slot.startsWith('collection')?'合集 · ':''}{work.title.trim()||'未命名作品'}{work.version?'':'（未保存）'}
+              {slot.startsWith('collection')?'合集 · ':slot.startsWith('album:')?'相册 · ':''}{work.title.trim()||(slot.startsWith('album:')?'未命名相册':'未命名作品')}{work.version?'':'（未保存）'}
             </option>)}
           </select>}
           {filter.batch&&<Button onClick={()=>changeFilter('batch','')}>本批 {filter.batch.slice(0,8)} <X size={14}/></Button>}</div>}/>:null;
@@ -690,16 +876,28 @@ function App(){
       <Modal open={resetOpen} onOpenChange={setResetOpen} label="重新试用？" description="清空此浏览器保存的素材草稿与合集草稿。模拟素材会保留。" trigger={<Button variant="ghost" disabled={busy}><RotateCcw size={14}/>重新试用</Button>}><Button variant="primary" onClick={reset}>清空草稿并重新选片</Button></Modal></header>{grid}</main>}
 
 
-    <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog" label={target?.kind==='single'?'编辑单片':'编辑合集'} description="填写分集时间点和作品资料，保存草稿或提交处理。">
-      {draft&&target&&<Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
+    <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog"
+      label={target?.kind==='album'?'编辑相册':target?.kind==='single'?'编辑单片':'编辑合集'}
+      description={target?.kind==='album'?'填写相册资料、博主与图片顺序，保存草稿或提交并公开。':'填写分集时间点和作品资料，保存草稿或提交处理。'}>
+      {draft&&target&&(target.kind==='album'?<AlbumEditor key={targetKey(target)} draft={draft} target={target}
+        server={server} formal={signedIn} savedVersion={bases[targetKey(target)]??null}
+        busy={busy} dirty={dirty} notice={notice} issue={issue} cardOf={cardOf}
+        edit={edit} setNotice={setNotice} setIssue={setIssue} save={save}
+        onQueued={version=>setServerDrafts(current=>{
+          const key=targetKey(target);
+          if(current.get(key)?.version!==version)return current;
+          const updated=new Map(current);
+          updated.delete(key);
+          return updated;
+        })}
+        onSubmittedAssets={dropSubmittedAssets} onDeleteDraft={removeDraft}/>:
+      <Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
+        importOptions={(draft.episodes?.length??0)?photoImportOptions(draft):[]}
         onSubmitted={()=>{
           editorRequest.current++;
-          const ids=draft.episodes.map(episode=>episode.asset);
-          setPicked(current=>current.filter(id=>!ids.includes(id)));
-          setAssetIds(current=>current.filter(id=>!ids.includes(id)));
+          dropSubmittedAssets(draft);
           setTarget(null);setNotice('');setIssue('');setDirty(false);
           dirtyKeys.current.delete(targetKey(target));
-          refreshAssets();
           writeRoute('publishing/queue');
         }}
         onQueued={version=>setServerDrafts(current=>{
@@ -713,7 +911,7 @@ function App(){
         onDeleteDraft={removeDraft}
         retrySharedSettings={()=>{setSharedSettingsError('');setSharedSettingsAttempt(n=>n+1)}}
         raw={raw} setRaw={setRaw} receive={saved=>{if(!dirty&&!busy)setDraft(old=>old?.id===saved.id?saved:old)}}
-        {...{draft,target,server,formal:signedIn,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,setNotice,setIssue,save}}/>}
+        {...{draft,target,server,formal:signedIn,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,setNotice,setIssue,save}}/>)}
     </Modal>
   </>;
 }
@@ -726,9 +924,12 @@ type LibraryProps={visible:Card[];dimension:Dimension;setDimension:(d:Dimension)
   channelOptions:{id:string;name:string}[];groupOptions:{id:string;name:string}[];topicLabel:(groupId:string,topicId?:string)=>string;
   picked:string[];setPicked:(p:string[])=>void;savedIds:Set<string>;draftCount:number;
   openTarget:(t:Target,fresh?:boolean)=>void;notice:string;issue:string;hasCollection:boolean;
+  onCreateAlbum:(photoIds:string[])=>void;onEditVideoWithPhotos:(videoId:string,photoIds:string[])=>void;
+  onCreateVideoPost:(videoIds:string[],photoIds:string[])=>void;mediaKindOf:(id:string)=>string|undefined;pulling:boolean;
   server:boolean;formal:boolean;unavailable:string;assetStatus:AssetStatus;assetError:string;hasMore:boolean;loadMore:()=>void;retryAssets:()=>void;intake:IntakeStatus|null;intakeTools:ReactNode;fieldTools:ReactNode};
 
 function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId,topicId,setTopicId,topics,topicStatus,topicError,topicStale,retry,hasTopicPicker,channelOptions,groupOptions,topicLabel,picked,setPicked,savedIds,draftCount,openTarget,notice,issue,hasCollection,
+  onCreateAlbum,onEditVideoWithPhotos,onCreateVideoPost,mediaKindOf,pulling,
   counts,filtered,describe,cacheState,afterCleanup,
   server,formal,unavailable,assetStatus,assetError,hasMore,loadMore,retryAssets,intake,intakeTools,fieldTools}:LibraryProps){
   const cleanup=useLibraryCleanup(picked,describe,afterCleanup);
@@ -745,18 +946,19 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
   });
   const singleCard=(it:Card)=>{
     const on=picked.includes(it.id);
+    const photo=it.mediaKind==='photo';
     const cache=cacheState(it.id);
     const thumb=cardThumbnail(it);
     return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
       <div className="card-media">
-        <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
-          aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
+        <button className="thumb" disabled={pulling&&photo} onClick={()=>photo?onCreateAlbum([it.id]):openTarget({kind:'single',id:it.id})}
+          aria-label={photo?`编辑相册 ${it.title}`:`编辑作品 ${it.title}`}>
           {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
             thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
             <span className="thumb-blank">{thumb.photo?<Images size={24}/>:<Film size={24}/>}</span>}
           {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
         </button>
-        <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
+        <label className="pick"><input type="checkbox" aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
         {formal&&cleanup.more(it.id,it.title)}
         {savedIds.has(it.id)&&<span className="draft-flag">有草稿</span>}
       </div>
@@ -775,7 +977,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
       <div className="card-foot">
         <span className="card-id" title={it.id}>{it.real?it.id.slice(0,8):it.id}</span>
         <span className="card-actions">
-          {it.mediaKind==='photo'?<small>图片相册素材</small>:
+          {photo?<Button className="small" disabled={pulling} aria-label={`编辑相册 ${it.title}`} onClick={()=>onCreateAlbum([it.id])}><Pencil size={13}/>编辑相册</Button>:
             <Button className="small" aria-label={`编辑${it.title}`} onClick={()=>openTarget({kind:'single',id:it.id})}><Pencil size={13}/>编辑</Button>}
         </span>
       </div>
@@ -788,9 +990,16 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
     const open=openAlbums.has(albumKey);
     const videos=albumVideoMembers(members);
     const videoIds=albumVideoIds(members);
+    const photos=albumPhotoMembers(members);
+    const photoIds=albumPhotoIds(members);
+    const selectableIds=albumSelectableIds(members);
     const photoOnly=videos.length===0;
-    const allPicked=videoIds.length>0&&videoIds.every(id=>picked.includes(id));
-    const somePicked=videoIds.some(id=>picked.includes(id));
+    const allPicked=selectableIds.length>0&&selectableIds.every(id=>picked.includes(id));
+    const somePicked=selectableIds.some(id=>picked.includes(id));
+    const selectLabel=photos.length&&!videos.length
+      ?`选择相册 ${rep.title} 的全部 ${photos.length} 张图片`
+      :photos.length?`选择相册 ${rep.title} 的全部 ${selectableIds.length} 项素材`
+      :`选择相册 ${rep.title} 的全部 ${videoIds.length} 个视频`;
     const status=albumStatusSummary(members,savedIds);
     const collage=albumCollage(members);
     const range=albumMessageRange(members);
@@ -819,10 +1028,10 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
               </div>
               <span className="album-count-badge">{albumMediaLabel(members)}</span>
             </button>
-            {!photoOnly&&<label className="pick" title={allPicked?'取消选择全部视频':'选择全部视频'}>
-              <input type="checkbox" aria-label={`选择相册 ${rep.title} 的全部 ${videoIds.length} 个视频`} checked={allPicked}
+            {!!selectableIds.length&&<label className="pick" title={allPicked?'取消选择全部素材':'选择全部素材'}>
+              <input type="checkbox" aria-label={selectLabel} checked={allPicked}
                 ref={el=>{if(el)el.indeterminate=somePicked&&!allPicked}}
-                onChange={()=>toggleIds(videoIds,!allPicked)}/>
+                onChange={()=>toggleIds(selectableIds,!allPicked)}/>
               <span className="pick-mark" aria-hidden="true">{allPicked?<Check size={12}/>:somePicked?<span className="pick-dash"/>:null}</span>
             </label>}
             {formal&&cleanup.more(rep.id,`${rep.title}（相册）`,albumCleanup)}
@@ -842,7 +1051,14 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
           <div className="card-foot">
             <span className="card-id" title={group.albumKey??rep.id}>{members.length} 项 · {rep.real?rep.id.slice(0,8):rep.id}</span>
             <span className="card-actions">
-              {videos.length===1&&<Button className="small" aria-label={`编辑视频 ${videos[0].title}`} onClick={()=>openTarget({kind:'single',id:videos[0].id})}><Pencil size={13}/>编辑视频</Button>}
+              {videos.length===1&&<Button className="small" disabled={pulling&&!!photoIds.length}
+                aria-label={photoIds.length?`编辑视频 ${videos[0].title}（带同相册 ${photoIds.length} 张图）`:`编辑视频 ${videos[0].title}`}
+                onClick={()=>photoIds.length?onEditVideoWithPhotos(videos[0].id,photoIds):openTarget({kind:'single',id:videos[0].id})}>
+                <Pencil size={13}/>{photoIds.length?`编辑视频（带同相册 ${photoIds.length} 张图）`:'编辑视频'}</Button>}
+              {videos.length>1&&!!photoIds.length&&<Button className="small" disabled={pulling} aria-label={`编辑视频（带同相册 ${photoIds.length} 张图）`}
+                onClick={()=>onCreateVideoPost(videoIds,photoIds)}><Pencil size={13}/>编辑视频（带同相册 {photoIds.length} 张图）</Button>}
+              {photoOnly&&!!photoIds.length&&<Button className="small" disabled={pulling} aria-label={`编辑整册 ${rep.title}`} onClick={()=>onCreateAlbum(photoIds)}><Images size={13}/>编辑整册</Button>}
+              {!photoOnly&&!!photoIds.length&&<Button className="small" disabled={pulling} aria-label={`用图片建相册 ${rep.title}`} onClick={()=>onCreateAlbum(photoIds)}><Images size={13}/>用图片建相册</Button>}
               <Button className="small album-toggle" aria-expanded={open} onClick={()=>toggleAlbum(albumKey)}>{open?<><ChevronUp size={13}/>收起</>:<><ChevronDown size={13}/>看相册</>}</Button>
             </span>
           </div>
@@ -855,6 +1071,8 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
               const cache=cacheState(member.id);
               const thumb=cardThumbnail(member);
               const video=member.mediaKind==='video';
+              const photo=member.mediaKind==='photo';
+              const selectable=video||photo;
               return <li key={member.id} className="album-member" data-id={member.id}>
                 <span className="album-member-art">
                   {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId} size={16}/>:
@@ -873,8 +1091,9 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
                   </div>
                 </div>
                 <div className="album-member-actions">
-                  {video&&<label className="album-member-pick"><input type="checkbox" aria-label={`选择${member.title}`} checked={on} onChange={()=>toggle(member.id)}/><span>勾选</span></label>}
+                  {selectable&&<label className="album-member-pick"><input type="checkbox" aria-label={`选择${member.title}`} checked={on} onChange={()=>toggle(member.id)}/><span>勾选</span></label>}
                   {video&&<Button className="small" aria-label={`编辑${member.title}`} onClick={()=>openTarget({kind:'single',id:member.id})}><Pencil size={13}/>编辑</Button>}
+                  {photo&&<Button className="small" disabled={pulling} aria-label={`编辑相册 ${member.title}`} onClick={()=>onCreateAlbum([member.id])}><Pencil size={13}/>编辑相册</Button>}
                   {formal&&<Button className="small ghost" aria-label={`清理缓存 ${member.title}`} onClick={e=>cleanup.openCleanup([member.id],e.currentTarget,'cache')}>清缓存</Button>}
                   {formal&&<Button className="small ghost" aria-label={`移除此素材 ${member.title}`} onClick={e=>cleanup.openCleanup([member.id],e.currentTarget)}><Trash2 size={13}/>移除此素材</Button>}
                 </div>
@@ -884,6 +1103,16 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
         </div>}
       </div>
     </li>;
+  };
+  const pickedPhotos=picked.filter(id=>mediaKindOf(id)==='photo');
+  const pickedDocs=picked.filter(id=>mediaKindOf(id)==='document');
+  const pickedVideos=picked.filter(id=>{const kind=mediaKindOf(id);return kind!=='photo'&&kind!=='document'});
+  const bulkMode=picked.length&&!pickedDocs.length&&pickedPhotos.length===picked.length
+    ?'album':pickedPhotos.length>0&&pickedVideos.length>0&&!pickedDocs.length?'post':'collection';
+  const runBulk=()=>{
+    if(bulkMode==='album')onCreateAlbum(pickedPhotos);
+    else if(bulkMode==='post')onCreateVideoPost(pickedVideos,pickedPhotos);
+    else openTarget({kind:'collection'},true);
   };
   return <>
     <div className="page-head">
@@ -923,7 +1152,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
         </>}
         <span className="grow"/>
         <span className="count" role="status">显示 {groups.length} 张卡片 · 共 {visible.length} 条素材 · 已选 {picked.length} 条</span>
-        {formal&&<Button className="small" disabled={!visible.some(it=>it.mediaKind!=='photo')} onClick={()=>setPicked([...new Set([...picked,...visible.filter(it=>it.mediaKind!=='photo').map(it=>it.id)])])}>全选已加载</Button>}
+        {formal&&<Button className="small" disabled={!visible.some(it=>it.mediaKind==='video'||it.mediaKind==='photo')} onClick={()=>setPicked([...new Set([...picked,...visible.filter(it=>it.mediaKind==='video'||it.mediaKind==='photo').map(it=>it.id)])])}>全选已加载</Button>}
       </div>
 
       {server&&!formal?<div className="empty" role="alert"><AlertCircle size={20}/><strong>服务器未就绪</strong><span>{unavailable}：不显示任何样例素材来代替。</span></div>
@@ -939,11 +1168,11 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
         <span className="hint-inline"><Search size={13}/>{dimension==='all'?'全部来源':dimension==='channel'?'频道':'群组 / 论坛话题'} · {groups.length} 张卡片 · {visible.length} 条</span>
         <span className="grow"/>
         {hasCollection&&<Button onClick={()=>openTarget({kind:'collection'})}><FolderOpen size={14}/>打开合集草稿</Button>}
-        <Button variant="primary" disabled={!picked.length} onClick={()=>openTarget({kind:'collection'},true)}><Images size={15}/>创建临时小合集</Button>
+        <Button variant="primary" disabled={!picked.length||pulling} onClick={runBulk}><Images size={15}/>{bulkMode==='album'?'创建图片相册':bulkMode==='post'?'创建图文视频帖子':'创建临时小合集'}</Button>
       </div>
-      {!!picked.length&&<div className="bulk-bar"><span role="status">已勾选 <b>{picked.length}</b> 条 · 切换筛选也会保留</span>{fieldTools}<Button className="small ghost" onClick={()=>setPicked([])}>清空勾选</Button>
+      {!!picked.length&&<div className="bulk-bar"><span role="status">已勾选 <b>{picked.length}</b> 条{pickedPhotos.length>0?` · 图片 ${pickedPhotos.length}`:''}{pickedVideos.length>0?` · 视频 ${pickedVideos.length}`:''} · 切换筛选也会保留{pulling?' · 正在拉取图片原图…':''}</span>{fieldTools}<Button className="small ghost" disabled={pulling} onClick={()=>setPicked([])}>清空勾选</Button>
         {formal&&cleanup.batch}
-        <Button className="small" variant="primary" onClick={()=>openTarget({kind:'collection'},true)}><Images size={13}/>用这 {picked.length} 条建小合集</Button></div>}
+        <Button className="small" variant="primary" disabled={pulling} onClick={runBulk}><Images size={13}/>{bulkMode==='album'?'创建图片相册':bulkMode==='post'?'创建图文视频帖子':`用这 ${picked.length} 条建小合集`}</Button></div>}
       {formal&&cleanup.overlay}
     </section>
   </>;
@@ -951,6 +1180,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
 
 type EditorProps={
   server:boolean;formal:boolean;savedVersion:number|null;
+  importOptions:PhotoImportOption[];
   onQueued:(version:number)=>void;
   onSubmitted:()=>void;
   onDeleteDraft:()=>Promise<void>|void;
@@ -965,7 +1195,35 @@ type EditorProps={
   setNotice:(s:string)=>void;setIssue:(s:string)=>void;
   save:(draft:Draft)=>Promise<number|undefined>;
 };
-function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,onDeleteDraft,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
+
+function PhotoImportDialog({option,disabled,onImport}:{option:PhotoImportOption;disabled:boolean;onImport:(items:PhotoImportItem[])=>Promise<void>|void}){
+  const [open,setOpen]=useState(false);
+  const [selected,setSelected]=useState<string[]>([]);
+  const change=(next:boolean)=>{setOpen(next);setSelected([])};
+  const toggle=(id:string)=>setSelected(current=>current.includes(id)?current.filter(value=>value!==id):[...current,id]);
+  const confirm=()=>{
+    const items=option.images.filter(image=>selected.includes(image.id));
+    if(!items.length)return;
+    change(false);
+    void onImport(items);
+  };
+  const actionLabel=option.key==='album'?`导入${option.label}`:option.label;
+  return <Modal open={open} onOpenChange={change} label={actionLabel}
+    description="勾选要带入本作品的 Telegram 图片；确认后拉取原图并加入图集与图片池。"
+    trigger={<Button disabled={disabled}><Images size={14}/>{actionLabel}</Button>}>
+    <div className="album-import-list" role="group" aria-label="选择要导入的图片">
+      {option.images.map(image=><label key={image.id}>
+        <input type="checkbox" checked={selected.includes(image.id)} onChange={()=>toggle(image.id)}/>
+        <span>{image.title}</span>
+      </label>)}
+    </div>
+    <footer className="actions">
+      <Button variant="primary" disabled={disabled||!selected.length} onClick={confirm}>导入所选（{selected.length}）</Button>
+    </footer>
+  </Modal>;
+}
+
+function Editor({draft:D,target,server,formal,savedVersion,importOptions,onQueued,onSubmitted,onDeleteDraft,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
   const single=target.kind==='single';
   const current=ep?cardOf(ep.asset):undefined;
   const [deleteOpen,setDeleteOpen]=useState(false);
@@ -1002,7 +1260,26 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
     if(busy)return;
-    edit({cover:{frameId:f.id,image:f.image,name:`第 ${number(f.episode)} 集 · ${frameLabel(f)}`.slice(0,300)}});setIssue('');
+    const photos=D.photos??[];
+    const photoId=f.source==='photo'?f.photoId:undefined;
+    const nextPhotos=photoId&&!photos.some(photo=>photo.id===photoId)
+      ?[...photos,{id:photoId,asset:f.asset,image:f.image,name:f.name}]
+      :photos;
+    edit({cover:{frameId:f.id,image:f.image,name:`第 ${number(f.episode)} 集 · ${frameLabel(f)}`.slice(0,300)},
+      ...(nextPhotos!==photos?{photos:nextPhotos}:{})});
+    setIssue('');
+  }
+  function choosePhotoCoverOnly(f:Frame){
+    if(busy||f.source!=='photo'||!f.photoId)return;
+    const photos=D.photos??[];
+    const nextPhotos=photos.some(photo=>photo.id===f.photoId)
+      ?photos:[...photos,{id:f.photoId,asset:f.asset,image:f.image,name:f.name}];
+    const frames=D.frames.filter(item=>item.id!==f.id);
+    edit({frames,photos:nextPhotos,cover:{
+      id:f.photoId,photoId:f.photoId,image:f.image,
+      name:(f.name||cardOf(f.asset).title||'图片').slice(0,300),
+    }});
+    setIssue('');setNotice('已将该 Telegram 图片设为封面，并从图集中移除。');
   }
   async function addImages(files:File[],poster=false,episodeId=ep?.id){
     if(!files.length||busy||imageOperation.current)return;
@@ -1042,6 +1319,42 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
       setIssue(errors.length?`未添加 ${errors.length} 个文件，${errors.slice(0,3).join('、')}`:'');
     }finally{imageOperation.current=false;if(alive.current)setReadingImages(false)}
   }
+  async function importPhotos(items:PhotoImportItem[],episodeId=ep?.id){
+    if(!items.length||busy||imageOperation.current)return;
+    const workId=D.id;
+    const remaining=200-latest.current.frames.length;
+    if(remaining<=0){setIssue('全作品最多 200 张图片或时间点，请先移除部分图片。');return}
+    const chosen=items.slice(0,remaining),skipped=items.length-chosen.length;
+    imageOperation.current=true;setReadingImages(true);setIssue('');
+    setNotice(`正在拉取图片原图 0/${chosen.length}…`);
+    try{
+      const result=await pullPhotoOriginals(chosen,({done,total})=>{
+        if(alive.current)setNotice(`正在拉取图片原图 ${done}/${total}…`);
+      });
+      if(!alive.current||latest.current.id!==workId)return;
+      if(!result.photos.length){
+        setNotice('');
+        setIssue(result.failed.length
+          ?`导入图片失败：${exportFailed(result.failed)}`
+          :'没有可导入的图片。');
+        return;
+      }
+      const merged=mergePhotos(latest.current,result.photos,episodeId);
+      if(!merged.added){
+        setNotice('');
+        setIssue('所选图片已在本作品图片池中，未重复添加。');
+        return;
+      }
+      edit({photos:merged.draft.photos,frames:merged.draft.frames,cover:merged.draft.cover,fixedGalleryOrder:true});
+      setNotice(`已导入 ${merged.added} 张 Telegram 图片${skipped>0?`（最多 200 张，已忽略 ${skipped} 张）`:''}；可在图集点击「设封面」调整封面。`);
+      if(result.failed.length)setIssue(`未导入 ${result.failed.length} 张：${exportFailed(result.failed)}`);
+    }catch(error){
+      setNotice('');
+      setIssue(`导入图片失败：${(error as Error).message}`);
+    }finally{
+      imageOperation.current=false;if(alive.current)setReadingImages(false);
+    }
+  }
   function imageDrop(poster:boolean){return {
     onDragOver:(e:DragEvent)=>{if(busy)return;const files=e.dataTransfer.types.includes('Files'),frame=poster&&e.dataTransfer.types.includes('application/x-winter-frame');if(files||frame){e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect=files?'copy':'move';setDropZone(poster?'cover':'shots')}},
     onDragLeave:(e:DragEvent)=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setDropZone('')},
@@ -1073,7 +1386,8 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
       <div className="frame-actions"><span draggable={!busy} className="handle" title="拖动图片"><GripVertical size={14}/></span>
          <Controls name={`图 ${i+1}`} index={i} count={D.frames.length} move={to=>moveFrame(i,to)}/>
           <Button className="small" variant="ghost" disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>chooseFrameCover(f)}>{D.cover?.frameId===f.id?'封面':'设封面'}</Button>
-         <Button className="icon danger" variant="ghost" disabled={busy||D.cover?.frameId===f.id} title={D.cover?.frameId===f.id?'请先更换封面':'移除截图'} aria-label={`移除图 ${i+1}`} onClick={()=>points.removePoint(f)}><X size={13}/></Button>
+          {f.source==='photo'&&<Button className="small" variant="ghost" disabled={busy} onClick={()=>choosePhotoCoverOnly(f)}>仅作封面</Button>}
+         <Button className="icon danger" variant="ghost" disabled={busy||(D.cover?.frameId===f.id&&f.source!=='photo')} title={D.cover?.frameId===f.id?(f.source==='photo'?'移除图片（封面改为该图片直用）':'请先更换封面'):'移除图片'} aria-label={`移除图 ${i+1}`} onClick={()=>points.removePoint(f)}><X size={13}/></Button>
       </div>
     </li>)}</ol>
   </details>;
@@ -1107,7 +1421,7 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
           <PointInput value={input?.text??''} onChange={text=>points.changeInput(ep.id,text,input?.frameId)}
             cancel={input?.frameId?()=>points.changeInput(ep.id,''):undefined}
             add={()=>points.collect(ep.id)} busy={busy}/>
-          <div className="point-list">{D.frames.filter(f=>f.episode===ep.id&&f.source!=='upload').map(f=>{
+          <div className="point-list">{D.frames.filter(f=>f.episode===ep.id&&f.source!=='upload'&&f.source!=='photo').map(f=>{
             const selected=coverFrame===f,stamp=time(f.ms,true);
             return <div className={`point-chip${input?.frameId===f.id?' editing':''}`} key={f.id}>
               <Button variant="ghost" disabled={busy} aria-label={`修改时间点 ${stamp}`} onClick={()=>points.editPoint(f)}>
@@ -1123,6 +1437,10 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
         <section className="image-import">
           <input hidden ref={shotsInput} type="file" multiple accept="image/jpeg,image/png,image/webp" aria-label="选择多张截图" onChange={e=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,false,pickerEpisode.current)}}/>
           <Button className={`image-drop ${dropZone==='shots'?'drag-over':''}`} disabled={busy||!ep} {...imageDrop(false)} onClick={()=>{pickerEpisode.current=ep?.id??'';shotsInput.current?.click()}}><ImagePlus size={22}/><span><strong>拖入截图或点击选择</strong><small>追加到第 {ep?number(ep.id):'—'} 集 · JPG、PNG、WebP · 每张最多 2 MB · 全作品最多 200 张</small></span><span>选择多张</span></Button>
+          {!!importOptions.length&&<div className="photo-import-actions">
+            {importOptions.map(option=><PhotoImportDialog key={option.key} option={option} disabled={busy}
+              onImport={items=>importPhotos(items)}/>)}
+          </div>}
         </section>
         {gallery}
       </article>

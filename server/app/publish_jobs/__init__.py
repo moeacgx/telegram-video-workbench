@@ -3,9 +3,10 @@ from .service import (
     Claim, Decision, DownloadRegistration, DraftSubmission, JobService, JobStatus, Receipt, ReceiptStore,
     SnapshotStore, StepKey, StepState,
 )
-from .snapshot import FrozenEpisode, FrozenImage, FrozenSnapshot, Original, Settings, SnapshotKey
+from .snapshot import FrozenAlbumSnapshot, FrozenEpisode, FrozenImage, FrozenSnapshot, Original, Settings, SnapshotKey
 
 __all__ = [
-    'Claim', 'Decision', 'DownloadRegistration', 'DraftSubmission', 'FrozenEpisode', 'FrozenImage', 'FrozenSnapshot', 'JobService',
+    'Claim', 'Decision', 'DownloadRegistration', 'DraftSubmission', 'FrozenAlbumSnapshot', 'FrozenEpisode',
+    'FrozenImage', 'FrozenSnapshot', 'JobService',
     'JobStatus', 'Original', 'Receipt', 'ReceiptStore', 'Settings', 'SnapshotKey', 'SnapshotStore', 'StepKey', 'StepState',
 ]

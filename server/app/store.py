@@ -8,7 +8,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .attachments import Stored
-from .drafts import Draft, FrameOrigin, attachment_id, attachment_url, check_slot, from_rows, to_rows
+from .drafts import Draft, FrameOrigin, PhotoOrigin, attachment_id, attachment_url, check_slot, from_rows, to_rows
 
 
 class Conflict(Exception):
@@ -65,6 +65,29 @@ def frame_origins(conn, draft: Draft) -> dict[uuid.UUID, FrameOrigin]:
     return origins
 
 
+def photo_origins(conn, draft: Draft) -> dict[uuid.UUID, PhotoOrigin]:
+    """Each referenced Telegram photo must be backed by its verified original attachment."""
+    if not draft.photos:
+        return {}
+    origins: dict[uuid.UUID, PhotoOrigin] = {}
+    for photo in draft.photos:
+        try:
+            asset_id = uuid.UUID(photo.asset)
+        except ValueError:
+            raise ValueError('相册图片须绑定已登记的图片素材。') from None
+        att_id = attachment_id(photo.image)
+        row = conn.execute('''SELECT p.* FROM photo_origins p
+            JOIN attachments a ON a.id = p.attachment_id
+            JOIN intake_assets ia ON ia.id = p.asset_id
+            WHERE p.asset_id = %s AND p.attachment_id = %s AND a.sha256 = p.original_sha256
+              AND a.size_bytes = p.original_size AND ia.trashed_at IS NULL
+              AND ia.media_kind = 'photo' AND NOT ia.retired''', (asset_id, att_id)).fetchone()
+        if row is None:
+            raise ValueError('图片须先通过 Telegram 原图接口拉取并登记为附件。')
+        origins[photo.id] = PhotoOrigin.model_validate(row)
+    return origins
+
+
 def lock_media_retention(conn, asset_id: str, *, wait: bool) -> bool:
     key = f'wvb-media-retention:{asset_id}'
     if wait:
@@ -80,12 +103,15 @@ def has_unfinished_media_use(conn, asset_id: uuid.UUID) -> bool:
         SELECT 1 FROM publish_preparations p JOIN episodes e ON e.draft_id=p.work_id
         WHERE p.state='active' AND e.asset_id=%s
         UNION ALL
+        SELECT 1 FROM publish_preparations p JOIN draft_photos dp ON dp.draft_id=p.work_id
+        WHERE p.state='active' AND lower(replace(dp.asset_id,'-',''))=%s
+        UNION ALL
         SELECT 1 FROM publish_original_pins AS p
         WHERE (p.original_ref = %s OR p.asset_id = %s) AND NOT EXISTS (
           SELECT 1 FROM publish_steps AS s
           WHERE (s.site, s.work_id, s.version) = (p.site, p.work_id, p.version)
             AND s.kind = 'publish' AND s.status = 'succeeded'
-        )) AS pending''', (asset_id, str(asset_id), str(asset_id), str(asset_id))).fetchone()['pending']
+        )) AS pending''', (asset_id, str(asset_id), asset_id.hex, str(asset_id), str(asset_id))).fetchone()['pending']
 
 
 # 版本提交后由发布队列负责重试和查看。原始资料仍供后台截帧、恢复和编辑下一版使用。
@@ -109,11 +135,15 @@ PENDING_PUBLISH_STEP = """
 """
 
 # A failed preparation stays in history, but cannot be retried after a source is removed.
-DRAFT_HAS_REMOVED_ASSET = """EXISTS (
+DRAFT_HAS_REMOVED_ASSET = """(EXISTS (
     SELECT 1 FROM episodes e JOIN intake_assets a
       ON lower(replace(e.asset_id, '-', '')) = replace(a.id::text, '-', '')
     WHERE e.draft_id = d.id AND a.trashed_at IS NOT NULL
-)"""
+) OR EXISTS (
+    SELECT 1 FROM draft_photos dp JOIN intake_assets a
+      ON lower(replace(dp.asset_id, '-', '')) = replace(a.id::text, '-', '')
+    WHERE dp.draft_id = d.id AND a.trashed_at IS NOT NULL
+))"""
 CURRENT_PREPARATIONS = """
     FROM publish_preparations p JOIN drafts d ON (p.work_id,p.version)=(d.id,d.version)
     WHERE (p.state='active' OR (p.state='failed' AND NOT """ + DRAFT_HAS_REMOVED_ASSET + ')) '
@@ -126,7 +156,9 @@ def list_drafts(conn: psycopg.Connection) -> list[dict]:
 def mark_assets_submitted(conn, work_id):
     conn.execute('''UPDATE intake_assets a SET submitted_at=COALESCE(submitted_at,clock_timestamp())
                     WHERE EXISTS (SELECT 1 FROM episodes e WHERE e.draft_id=%s
-                      AND lower(replace(e.asset_id,'-',''))=replace(a.id::text,'-',''))''', (work_id,))
+                      AND lower(replace(e.asset_id,'-',''))=replace(a.id::text,'-',''))
+                    OR EXISTS (SELECT 1 FROM draft_photos p WHERE p.draft_id=%s
+                      AND lower(replace(p.asset_id,'-',''))=replace(a.id::text,'-',''))''', (work_id, work_id))
 
 
 def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draft] | None:
@@ -135,17 +167,20 @@ def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draf
         return None
     episodes = conn.execute('SELECT * FROM episodes WHERE draft_id = %s ORDER BY position', (draft['id'],)).fetchall()
     frames = conn.execute('SELECT * FROM frames WHERE draft_id = %s ORDER BY position', (draft['id'],)).fetchall()
+    photos = conn.execute('SELECT * FROM draft_photos WHERE draft_id = %s ORDER BY position', (draft['id'],)).fetchall()
     ids = [f['image_attachment_id'] for f in frames if f['image_attachment_id']]
+    ids.extend(p['attachment_id'] for p in photos)
     if draft['cover_attachment_id']:
         ids.append(draft['cover_attachment_id'])
     types = {}
     if ids:
         types = {r['id']: r['media_type'] for r in conn.execute('SELECT id, media_type FROM attachments WHERE id = ANY(%s)', (ids,))}
-    return draft['version'], draft['updated_at'], from_rows(draft, episodes, frames, types)
+    return draft['version'], draft['updated_at'], from_rows(draft, episodes, frames, types, photos)
 
 
 _COLUMNS = ('revision', 'title', 'note', 'source_date', 'permission', 'routes', 'site_metadata', 'bunny_person_id', 'fixed_gallery_order',
-            'cover_kind', 'cover_id', 'cover_name', 'cover_attachment_id', 'cover_frame_id')
+            'cover_kind', 'cover_id', 'cover_name', 'cover_attachment_id', 'cover_frame_id',
+            'cover_photo_id', 'cover_index', 'published_at', 'force_noindex')
 
 
 def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: int | None, *,
@@ -176,12 +211,18 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                 asset_ids.add(uuid.UUID(episode.asset))
             except ValueError:
                 continue  # legacy/prototype draft references are not registered assets
+        for photo in draft.photos:
+            try:
+                asset_ids.add(uuid.UUID(photo.asset))
+            except ValueError:
+                raise ValueError('图片须绑定已登记的图片素材。') from None
         for asset_id in sorted(asset_ids):
             lock_media_retention(conn, str(asset_id), wait=True)
             if conn.execute('SELECT 1 FROM intake_assets WHERE id = %s AND trashed_at IS NOT NULL',
                             (asset_id,)).fetchone():
                 raise ValueError('素材已移除，请从草稿中移除该引用。')
         frame_origins(conn, draft)
+        photos = photo_origins(conn, draft)
         if require_frame_origins:
             if draft.cover and not draft.cover.frameId:
                 att_id = attachment_id(draft.cover.image)
@@ -189,9 +230,18 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                                    'FROM attachments a WHERE a.id=%s', (att_id,)).fetchone()
                 legacy_cover = conn.execute("SELECT 1 FROM drafts WHERE id=%s AND cover_kind='upload' AND cover_attachment_id=%s",
                                            (draft.id, att_id)).fetchone() if current_row else None
-                if not row or attachment_url(att_id, row['media_type']) != draft.cover.image or not (row['uploaded'] or legacy_cover):
+                photo_covered = bool(draft.cover.photoId and draft.cover.photoId in photos
+                                     and photos[draft.cover.photoId].attachment_id == att_id)
+                if not row or attachment_url(att_id, row['media_type']) != draft.cover.image or not (row['uploaded'] or legacy_cover or photo_covered):
                     raise ValueError('海报须来自已授权的图片上传接口，旧海报可原样保留。')
             uploads = [frame for frame in draft.frames if frame.source == 'upload']
+            for frame in draft.frames:
+                if frame.source != 'photo':
+                    continue
+                origin = photos.get(frame.photoId)
+                att_id = attachment_id(frame.image)
+                if origin is None or origin.attachment_id != att_id or str(origin.asset_id) != frame.asset:
+                    raise ValueError('Telegram 图片须与已登记的图片原图附件一致。')
             for frame in uploads:
                 try:
                     asset_id = uuid.UUID(frame.asset)
@@ -217,6 +267,7 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
             assignments = ', '.join(f'{c} = %({c})s' for c in _COLUMNS)
             conn.execute(f'UPDATE drafts SET version = %(version)s, {assignments}, updated_at = now() WHERE id = %(id)s', params)
             conn.execute('DELETE FROM episodes WHERE draft_id = %s', (draft.id,))  # frames cascade
+            conn.execute('DELETE FROM draft_photos WHERE draft_id = %s', (draft.id,))
         else:
             columns = ('id', 'slot', 'version', *_COLUMNS)
             conn.execute(
@@ -232,6 +283,11 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                     'INSERT INTO frames (id, draft_id, episode_id, asset_id, ms, position, image_attachment_id, origin_id, source_kind, file_name) '
                     'VALUES (%(id)s, %(draft_id)s, %(episode_id)s, %(asset_id)s, %(ms)s, %(position)s, %(image_attachment_id)s, %(origin_id)s, %(source_kind)s, %(file_name)s)',
                     rows['frames'])
+            if rows['photos']:
+                cur.executemany(
+                    'INSERT INTO draft_photos (draft_id, photo_id, asset_id, position, attachment_id, file_name) '
+                    'VALUES (%(draft_id)s, %(photo_id)s, %(asset_id)s, %(position)s, %(attachment_id)s, %(file_name)s)',
+                    rows['photos'])
         saved = load_draft(conn, slot)
     assert saved is not None
     return saved

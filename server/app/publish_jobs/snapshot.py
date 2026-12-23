@@ -11,7 +11,7 @@ from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ..drafts import Draft, DraftSiteMetadata, Frame, FrameOrigin, Route, attachment_id
+from ..drafts import Draft, DraftSiteMetadata, Frame, FrameOrigin, PhotoOrigin, Route, attachment_id
 from ..bunny import route_collection
 from ..site_metadata import SiteMetadata
 
@@ -121,6 +121,7 @@ class FrozenImage(FrozenModel):
 
 
 class FrozenSnapshot(FrozenModel):
+    kind: Literal['video'] = 'video'
     storage: Storage | None = None
     route_set_id: UUID | None = None
     key: SnapshotKey
@@ -164,6 +165,60 @@ class FrozenSnapshot(FrozenModel):
     @property
     def image_routes(self) -> tuple[Literal['site', 'r2'], Literal['site', 'r2']]:
         return self.cover.mode, self.gallery[0].mode if self.gallery else 'site'
+
+
+class FrozenAlbumSnapshot(FrozenModel):
+    """已确认相册版本的冻结输入；相机图片全部走公开 R2 对象。"""
+
+    kind: Literal['album'] = 'album'
+    key: SnapshotKey
+    storage: Storage | None = None
+    title: str
+    description: str = ''
+    person_ids: tuple[str, ...] = Field(min_length=1, max_length=50)
+    published_at: str | None = None
+    force_noindex: bool = False
+    images: tuple[FrozenImage, ...] = Field(min_length=1, max_length=500)
+    cover_index: int = Field(ge=0, le=499)
+    image_account: str | None = None
+    image_bucket: str | None = None
+    image_domain: str | None = None
+    image_defaults_revision: int | None = None
+    route_set_id: UUID | None = None
+    work_root: str = ''
+
+    @property
+    def source_key(self) -> str:
+        return f'workbench-album-{self.key.work_id}'
+
+    @property
+    def cover(self) -> FrozenImage:
+        return self.images[self.cover_index]
+
+    @property
+    def gallery(self) -> tuple[FrozenImage, ...]:
+        return tuple(image for index, image in enumerate(self.images) if index != self.cover_index)
+
+    @property
+    def episodes(self) -> tuple[()]:
+        return ()
+
+    @property
+    def download_bucket(self) -> None:
+        return None
+
+    @property
+    def image_routes(self) -> tuple[Literal['r2'], Literal['r2']]:
+        return ('r2', 'r2')
+
+
+def is_album(snapshot) -> bool:
+    return getattr(snapshot, 'kind', 'video') == 'album'
+
+
+def snapshot_images(snapshot):
+    """按冻结顺序返回全部图片：相册为有序列表，视频为封面加图集。"""
+    return snapshot.images if is_album(snapshot) else (snapshot.cover, *snapshot.gallery)
 
 
 def _path(template: str, work_id: UUID, episode_id: UUID | None = None) -> str:
@@ -302,7 +357,7 @@ def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, r
     # Attachment UUID identifies the image revision; include source revision/time for derived images.
     # The draft version and display positions are intentionally not part of the object name.
     image_version = str(att_id)
-    if frame and frame.source != 'upload':
+    if frame and frame.source == 'frame':
         if original is None:
             raise ValueError('图片来源素材缺少已登记的版本。')
         version = origin.original_sha256 if origin else original.version
@@ -367,6 +422,97 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
                          'position': position, 'mode': route.mode, 'blocker': str(exc)}
 
 
+def resolve_album_images(draft: Draft, settings: Settings):
+    """解析相册每张图片的公开 R2 路由；相册固定使用封面去向且必须在同一目录。"""
+    root = f'albums/{draft.id}'
+    route = draft.routes.cover if draft.routes and draft.routes.cover else settings.cover
+    cover_index = draft.coverIndex if draft.coverIndex is not None else 0
+    for index, photo in enumerate(draft.photos):
+        role = 'cover' if index == cover_index else 'shot'
+        try:
+            if route.mode != 'r2':
+                raise ValueError('相册图片须发布到 Cloudflare R2，请先在「图片设置」将封面去向选择为 Cloudflare R2。')
+            validate_image_route_template(route)
+            if cover_index >= len(draft.photos):
+                raise ValueError('封面索引超出图片列表范围。')
+            att_id = attachment_id(photo.image)
+            extension = photo.image.rsplit('.', 1)[1]
+            follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
+            prefix = image_directory(route, draft.id, root, None, follow_work=follow)
+            quality = route.quality or 82
+            revision = sha256(f'{att_id}:{quality}:webp-1'.encode()).hexdigest()[:20]
+            upload_name = 'cover.webp' if role == 'cover' else f'img-{photo.id}-{revision}.webp'
+            target = settings.image_targets.get('cover')
+            if target is not None:
+                if target.purpose != 'image_write' or target.access != 'public':
+                    raise ValueError('相册图片需要可公开读取的 R2 图片桶。')
+                bucket = target.bucket
+                domain = image_domain(target.domain)
+            else:
+                bucket = r2_bucket(settings.image_bucket)
+                if not bucket or bucket == settings.download_bucket:
+                    raise ValueError('请选择独立且可公开读取的 R2 图片桶。')
+                domain = image_domain(settings.image_domain)
+            key = f'{prefix}/{upload_name}'
+            url = f'https://{domain}/' + quote(key, safe='/')
+            if len(key.encode()) > 1024 or len(url) > 2048:
+                raise ValueError('R2 图片路径过长。')
+            yield FrozenImage(role=role, image_id=photo.id, attachment_id=att_id, extension='webp',
+                              position=None if role == 'cover' else index + 1, name=photo.name, mode='r2',
+                              directory='work' if follow else 'custom', path_template=route.path,
+                              webp_quality=quality, upload_directory=prefix, upload_name=upload_name,
+                              bucket=bucket, domain=domain, object_key=key, url=url, storage=target,
+                              asset_id=photo.asset), None
+        except ValueError as exc:
+            yield None, {'id': 'cover' if index == cover_index else str(photo.id), 'imageId': str(photo.id),
+                         'position': None if role == 'cover' else index + 1, 'mode': route.mode,
+                         'blocker': str(exc)}
+
+
+def freeze_album(key: SnapshotKey, draft: Draft, settings: Settings,
+                 photo_origins: Mapping[UUID, PhotoOrigin] | None = None) -> FrozenAlbumSnapshot:
+    draft = Draft.model_validate(draft.doc())
+    if draft.mode != 'album':
+        raise ValueError('只有相册草稿可以确认相册发布。')
+    if not draft.photos:
+        raise ValueError('相册至少需要一张图片。')
+    if len(draft.photos) > 500:
+        raise ValueError('相册最多支持 500 张图片。')
+    title = draft.title.strip()
+    if not title or len(title) > 200:
+        raise ValueError('相册标题须为 1 到 200 个字符。')
+    description = draft.note.strip()
+    if len(description) > 20000:
+        raise ValueError('相册简介最多 20000 个字符。')
+    person_ids = [str(person) for person in (draft.metadata.personIds if draft.metadata else ()) or ()]
+    if not person_ids:
+        raise ValueError('相册至少需要选择一位博主。')
+    if len(set(person_ids)) > 50:
+        raise ValueError('相册最多选择 50 位博主。')
+    origins = photo_origins or {}
+    images = []
+    for photo, (image, problem) in zip(draft.photos, resolve_album_images(draft, settings), strict=True):
+        if problem is not None:
+            raise ValueError(problem['blocker'])
+        origin = origins.get(photo.id)
+        if origin is None or origin.attachment_id != image.attachment_id or str(origin.asset_id) != photo.asset:
+            raise ValueError('相册图片须先通过 Telegram 原图接口拉取并登记为附件。')
+        images.append(image)
+    cover_index = draft.coverIndex if draft.coverIndex is not None else 0
+    if cover_index >= len(images):
+        raise ValueError('封面索引超出图片列表范围。')
+    cover = images[cover_index]
+    target = cover.storage
+    return FrozenAlbumSnapshot(
+        key=key, title=title, description=description, person_ids=tuple(dict.fromkeys(person_ids)),
+        published_at=draft.publishedAt, force_noindex=bool(draft.forceNoindex), images=tuple(images),
+        cover_index=cover_index, work_root=f'albums/{key.work_id}',
+        image_account=target.account if target else settings.image_account,
+        image_bucket=(r2_bucket(settings.image_bucket) if settings.image_bucket else (cover.bucket if target else None)),
+        image_domain=(settings.image_domain if settings.image_domain else (cover.domain if target else None)),
+        image_defaults_revision=settings.image_defaults_revision, route_set_id=settings.route_set_id)
+
+
 def price_blocker(permission: str, price: Decimal | None) -> str | None:
     if permission in ('付费', 'PAY') and price is None:
         return '付费作品需要先在草稿站点元数据中保存有效价格。'
@@ -377,6 +523,8 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
            metadata: Mapping | None, *, origins: Mapping[UUID, FrameOrigin] | None = None) -> FrozenSnapshot:
     # Draft editing models are mutable; revalidate at the confirmation boundary.
     draft = Draft.model_validate(draft.doc())
+    if draft.mode == 'album':
+        raise ValueError('相册草稿请使用相册冻结。')
     collection = draft.direct_collection(settings.bunny_library)
     if draft.bunnyPersonId:
         collection = route_collection(draft.bunnyPersonId, settings.bunny_collections)

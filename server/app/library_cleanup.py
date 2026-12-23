@@ -116,7 +116,10 @@ def _check_use(conn, asset_id, row, *, removing, drop_drafts=False):
         FROM drafts d WHERE EXISTS (
             SELECT 1 FROM episodes e WHERE e.draft_id=d.id
             AND (e.asset_id=%s OR lower(replace(e.asset_id,'-',''))=%s)
-        ) ORDER BY d.id FOR UPDATE OF d NOWAIT""", (str(asset_id), asset_id.hex)).fetchall()
+            UNION ALL
+            SELECT 1 FROM draft_photos p WHERE p.draft_id=d.id
+            AND (p.asset_id=%s OR lower(replace(p.asset_id,'-',''))=%s)
+        ) ORDER BY d.id FOR UPDATE OF d NOWAIT""", (str(asset_id), asset_id.hex, str(asset_id), asset_id.hex)).fetchall()
     if store.has_unfinished_media_use(conn, asset_id):
         raise Skip('发布任务尚未完成')
     pending_drafts = []
@@ -134,8 +137,10 @@ def _pending_drafts_for(conn, asset_id):
     return [(draft['id'], draft['version'], draft['title']) for draft in conn.execute(
         'SELECT d.id, d.version, d.title FROM drafts d WHERE ' + store.PENDING_DRAFT_CONDITION + ' '
         'AND EXISTS (SELECT 1 FROM episodes e WHERE e.draft_id=d.id '
-        'AND (e.asset_id=%s OR lower(replace(e.asset_id,\'-\',\'\'))=%s)) ORDER BY d.id',
-        (str(asset_id), asset_id.hex),
+        'AND (e.asset_id=%s OR lower(replace(e.asset_id,\'-\',\'\'))=%s) '
+        'UNION ALL SELECT 1 FROM draft_photos p WHERE p.draft_id=d.id '
+        'AND (p.asset_id=%s OR lower(replace(p.asset_id,\'-\',\'\'))=%s)) ORDER BY d.id',
+        (str(asset_id), asset_id.hex, str(asset_id), asset_id.hex),
     ).fetchall()]
 
 
@@ -300,7 +305,7 @@ def _one(conn, auth, cache, target, action, apply, *, expected_drafts=None, dele
                 ]
                 warnings.append(
                     f'将同时删除 {len(unique)} 份关联草稿：{"、".join(labels)}'
-                    '（含其分集、时间点和截图记录，已上传图片附件仍保留）。')
+                    '（含其分集、时间点、截图和相册图片记录，已上传图片附件仍保留）。')
             if affected:
                 warnings.append('移除后，关联的失败任务会退出发布队列，无法直接重试。')
             if warnings:

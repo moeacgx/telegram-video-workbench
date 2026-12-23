@@ -11,8 +11,8 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from .config import Settings
-from .publish_jobs import FrozenImage, FrozenSnapshot
-from .publish_jobs.snapshot import Checksum, NonEmpty, image_domain, price_blocker, r2_bucket
+from .publish_jobs import FrozenAlbumSnapshot, FrozenImage, FrozenSnapshot
+from .publish_jobs.snapshot import Checksum, NonEmpty, image_domain, is_album, price_blocker, r2_bucket
 from .publish_runtime import site_origin
 from .site_publish.draft import ImageRoutes, SiteCapabilities, site_version
 from .site_publish.script import DRAFT_BLOCKER, DOWNLOAD_BLOCKER, PUBLICATION_BLOCKER
@@ -55,6 +55,8 @@ class PublishCapability(BaseModel):
     draft: StrictBool
     download: StrictBool
     publication: StrictBool
+    album_configured: StrictBool = False
+    album_missing: tuple[str, ...] = ()
     write_fence: StrictBool = False
     url_routes: frozenset[ImageRoutes]
 
@@ -139,6 +141,26 @@ class PublishAccess:
                 (self.worker.download, DOWNLOAD_BLOCKER), (self.worker.publication, PUBLICATION_BLOCKER)) if not confirmed]
 
     @property
+    def album_configuration(self) -> list[str]:
+        if self.worker is None:
+            return ['发布进程尚未连接，请稍后重查。若持续离线，请在运行状态核对进程和连接凭据。']
+        if self.revision != self.worker.revision:
+            return ['发布进程尚未确认当前服务配置修订。']
+        if self.worker.target.site != self.target.site:
+            return ['API 与发布进程的站点配置不一致。']
+        if not self.worker.album_configured:
+            if self.worker.album_missing:
+                return ['发布进程缺少：' + name for name in self.worker.album_missing]
+            return ['发布进程的站点、R2 图片配置或 Telegram 图片读取能力不完整。']
+        if self.target.site is None:
+            return ['缺少有效的站点 HTTPS 地址。']
+        return []
+
+    @property
+    def album_contract(self) -> list[str]:
+        return []
+
+    @property
     def confirmed_url_routes(self) -> list[ImageRoutes]:
         if self.configuration or self.contract or (self.target.image_bucket, self.target.image_domain) != (
                 self.worker.target.image_bucket, self.worker.target.image_domain):
@@ -147,8 +169,10 @@ class PublishAccess:
             return []
         return sorted(self.worker.url_routes)
 
-    def image_blockers(self, images: tuple[FrozenImage, ...], routes: ImageRoutes) -> list[str]:
-        if 'r2' not in routes or self.worker is None or self.worker.target.base != self.target.base:
+    def image_blockers(self, images: tuple[FrozenImage, ...], routes: ImageRoutes, *, album: bool = False) -> list[str]:
+        matches = (self.worker is not None and self.worker.target.site == self.target.site) if album else (
+            self.worker is not None and self.worker.target.base == self.target.base)
+        if 'r2' not in routes or not matches:
             return []
         problems = []
         if any(i.mode == 'r2' and i.storage is None for i in images):
@@ -166,11 +190,23 @@ class PublishAccess:
                        and image.bucket==self.worker.target.download_bucket)))
                for image in images if image.mode == 'r2'):
             problems.append('冻结图片的 R2 桶或展示域名与发布进程配置不一致。')
-        if routes not in self.worker.url_routes:
+        if not album and routes not in self.worker.url_routes:
             problems.append('站点尚未核验当前封面与截图的图片组合。')
         return problems
 
-    def snapshot_blockers(self, snapshot: FrozenSnapshot) -> list[str]:
+    def album_snapshot_blockers(self, snapshot: FrozenAlbumSnapshot) -> list[str]:
+        if self.worker and self.worker.target.site != self.target.site:
+            return ['该版本冻结的发布站点与当前配置不一致。']
+        if not site_version(snapshot.key.version):
+            return ['冻结版本超出站点支持的版本范围。']
+        if (snapshot.cover.storage is None
+                and (snapshot.image_bucket, snapshot.image_domain) != (self.target.image_bucket, self.target.image_domain)):
+            return ['该版本冻结的 R2 图片桶或展示域名与当前配置不一致。']
+        return self.image_blockers(snapshot.images, ('r2', 'r2'), album=True)
+
+    def snapshot_blockers(self, snapshot: FrozenSnapshot | FrozenAlbumSnapshot) -> list[str]:
+        if is_album(snapshot):
+            return self.album_snapshot_blockers(snapshot)
         if (snapshot.key.site, snapshot.bunny_library) != self.target.base:
             return ['该版本冻结的发布站点或 Bunny 库与当前配置不一致。']
         if self.worker and self.worker.protocol == 2 and snapshot.download_bucket and not self.worker.download:
@@ -187,8 +223,11 @@ class PublishAccess:
             return ['冻结截图的图片模式不一致。']
         return self.image_blockers((snapshot.cover, *snapshot.gallery), snapshot.image_routes)
 
-    def allows(self, snapshot: FrozenSnapshot) -> bool:
+    def allows(self, snapshot: FrozenSnapshot | FrozenAlbumSnapshot) -> bool:
+        if is_album(snapshot):
+            return not (self.album_configuration or self.album_contract or self.snapshot_blockers(snapshot))
         return not (self.configuration or self.contract or self.snapshot_blockers(snapshot))
 
     def allows_site_fence(self, snapshot: FrozenSnapshot) -> bool:
-        return not self.configuration and self.worker.write_fence and snapshot.key.site == self.target.site
+        return (not is_album(snapshot) and not self.configuration and self.worker.write_fence
+                and snapshot.key.site == self.target.site)

@@ -14,6 +14,8 @@ GRANT SELECT ON schema_migrations, account_sessions,
   intake_receipts, telegram_intake_jobs, telegram_original_jobs,
   telegram_intake_events, telegram_bot_private_gaps, telegram_relay_progress,
   telegram_agent_accounts, publish_jobs, publish_steps TO wvb_api;
+GRANT SELECT, INSERT ON photo_origins TO wvb_api;
+GRANT SELECT, INSERT, DELETE ON draft_photos TO wvb_api;
 REVOKE ALL ON publish_capability FROM wvb_api, wvb_agent, wvb_bot;
 GRANT SELECT ON publish_capability TO wvb_api;
 GRANT SELECT, INSERT ON frame_origins TO wvb_api;
@@ -26,7 +28,8 @@ GRANT REFERENCES ON intake_bot_messages, telegram_bot_progress,
 GRANT INSERT ON account_sessions, attachments, drafts, episodes, frames,
   asset_field_sets, asset_fields, bunny_person_collections, bunny_mock_collections,
   telegram_intake_jobs, telegram_original_jobs, telegram_relay_progress,
-  publish_jobs, publish_steps, publish_attachment_pins, publish_original_pins TO wvb_api;
+  publish_jobs, publish_steps, publish_attachment_pins, publish_original_pins,
+  draft_photos TO wvb_api;
 GRANT UPDATE ON drafts, asset_field_sets, asset_fields TO wvb_api;
 GRANT UPDATE (trashed_at, cleanup_revision, submitted_at) ON intake_assets TO wvb_api;
 GRANT UPDATE (account_key, key_version, nonce, ciphertext, updated_at) ON account_sessions TO wvb_api;
@@ -70,7 +73,7 @@ DO $$ BEGIN
 END $$;
 GRANT UPDATE (revision, configuration) ON asset_rule_catalog TO wvb_api;
 GRANT UPDATE (revision, cover, shots) ON publish_image_defaults TO wvb_api;
-GRANT DELETE ON drafts, episodes TO wvb_api;
+GRANT DELETE ON drafts, episodes, draft_photos TO wvb_api;
 GRANT DELETE ON account_sessions,telegram_agent_accounts TO wvb_api;
 GRANT SELECT(session_status,session_checked_at),UPDATE(session_status,session_checked_at) ON account_sessions TO wvb_api;
 GRANT UPDATE(session_status,session_checked_at) ON account_sessions TO wvb_agent;
@@ -124,7 +127,7 @@ GRANT INSERT (asset_id) ON telegram_original_jobs TO wvb_agent, wvb_bot;
 
 -- 结构检查通过 information_schema.columns 查看列。REFERENCES 允许看到列，且不授予读取数据的权利。
 -- 运行角色禁止创建或更改表，因而不能用这个权限添加外键。
-GRANT SELECT ON attachments, publish_jobs, publish_steps TO wvb_publish;
+GRANT SELECT ON attachments, publish_jobs, publish_steps, photo_origins, draft_photos TO wvb_publish;
 GRANT SELECT ON publish_approvals TO wvb_publish;
 GRANT SELECT (asset_id, verified) ON telegram_original_jobs TO wvb_publish;
 GRANT REFERENCES ON asset_rule_catalog, publish_image_defaults TO wvb_publish;
