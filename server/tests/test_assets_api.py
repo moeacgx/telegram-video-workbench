@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,10 +17,10 @@ from app.asset_fields import MemoryFieldStore
 from app.assets_api import CacheDirLocator, memory_stores
 from app.config import Settings
 from app.intake import (
-    Album, BotMessage, BotRef, IntakeService, Media, MemoryIntakeStore, RelayEvent, SourceMessage, SourceRef,
-    policy_for, raw_chat_id,
+    Album, Asset, BotMessage, BotRef, IntakeService, Media, MemoryIntakeStore, NewAsset, RelayEvent, SourceMessage,
+    SourceRef, policy_for, raw_chat_id,
 )
-from app.intake.store import AssetQuery
+from app.intake.store import AssetQuery, asset_album_key
 from app.main import create_app
 from app.topics import SourceConfigError, SourceRegistry, load_sources
 from tests.test_intake_support import BOT, RELAY, Channel, FakeBot, FakeSource, video
@@ -152,6 +153,88 @@ def test_pages_walk_every_asset_once_and_keep_albums_in_order(world):
     assert album == [1, 2, 3]
     start = next(n for n, i in enumerate(seen) if i['album'])
     assert [bool(i['album']) for i in seen[start:start + 3]] == [True, True, True]
+
+
+def test_default_paging_still_splits_album_at_limit(world):
+    world.collect('g-winter', *[msg(WINTER, 20 + i, album=Album(77, i, 4)) for i in (1, 2, 3, 4)])
+    seen, cursor = [], None
+    while True:
+        params = {'limit': 2, **({'cursor': cursor} if cursor else {})}
+        body = world.client.get('/api/assets', params=params).json()
+        assert len(body['items']) <= 2
+        seen += body['items']
+        cursor = body['next']
+        if not cursor:
+            break
+    assert len({i['id'] for i in seen}) == 4
+
+
+def test_keep_albums_completes_album_at_page_tail_without_duplicates(world):
+    world.collect('g-winter', msg(WINTER, 1))
+    world.collect('g-winter', *[msg(WINTER, 20 + i, album=Album(55, i, 4), account='user:7200000001')
+                                for i in (1, 2, 3, 4)])
+    world.collect('g-winter', msg(WINTER, 30))
+    seen, cursor, pages = [], None, []
+    while True:
+        params = {'limit': 2, 'keepAlbums': 'true', **({'cursor': cursor} if cursor else {})}
+        body = world.client.get('/api/assets', params=params).json()
+        pages.append(body['items'])
+        seen += body['items']
+        cursor = body['next']
+        if not cursor:
+            break
+    assert len(seen) == 6 and len({i['id'] for i in seen}) == 6
+    album_pages = [p for p in pages if any(i['album'] for i in p)]
+    assert len(album_pages) == 1
+    members = [i for i in album_pages[0] if i['album']]
+    assert [i['album']['index'] for i in members] == [1, 2, 3, 4]
+    assert {i['album']['key'] for i in members} == {'7001:user:7200000001:0:55'}
+    assert album_pages[0][-1] in members  # 补齐遇到下一组素材即止，游标挂在最后一条相册成员上
+
+
+def test_keep_albums_respects_extension_cap_and_tail_cursor(world):
+    for i in range(1, 26):
+        world.intake.register(
+            NewAsset('source', Media('video'), ref=SourceRef(WINTER, 100 + i, account='user:7200000001'),
+                     album=Album(66, i, 25)), 'forward', f'album-cap-{i}')
+    first = world.client.get('/api/assets', params={'limit': 2, 'keepAlbums': 'true'}).json()
+    assert len(first['items']) == 2 + 20
+    assert first['next'] is not None
+    second = world.client.get('/api/assets', params={'limit': 2, 'keepAlbums': 'true', 'cursor': first['next']}).json()
+    seen = first['items'] + second['items']
+    assert len({i['id'] for i in seen}) == 25
+    assert [i['album']['index'] for i in seen] == list(range(1, 26))
+    assert second['next'] is None
+
+
+def test_album_key_isolates_chats_topics_and_accounts_same_group_id(world):
+    world.collect('g-winter', msg(WINTER, 11, topic=5, album=Album(77, 1, 1)))
+    world.collect('g-winter', msg(WINTER, 12, topic=6, album=Album(77, 1, 1)))
+    world.collect('g-cut', msg(CUT, 11, topic=5, album=Album(77, 1, 1)))
+    for index, account in enumerate(('user:7200000001', 'user:7200000002'), 13):
+        world.intake.register(
+            NewAsset('source', Media('video'), ref=SourceRef(WINTER, index, 5, account=account),
+                     album=Album(77, 1, 1)), 'forward', f'album-key-isolation-{index}')
+    items = [i for i in world.assets(limit=200) if i['album'] and i['album']['groupId'] == '77']
+    keys = {i['album']['key'] for i in items}
+    assert keys == {
+        '7001::5:77',
+        '7001::6:77',
+        '7002::5:77',
+        '7001:user:7200000001:5:77',
+        '7001:user:7200000002:5:77',
+    }
+
+
+def test_album_key_ignores_generation_and_missing_identity(world):
+    ref = SourceRef(WINTER, 5, 5, account='user:7')
+    album = Album(77, 2, 3)
+    first = Asset(uuid.uuid4(), 'source', Media('video'), ref=ref, album=album, generation=1)
+    second = replace(first, id=uuid.uuid4(), generation=9)
+    assert asset_album_key(first.ref, first.album) == asset_album_key(second.ref, second.album) == '7001:user:7:5:77'
+    assert asset_album_key(SourceRef(WINTER, 5, 5), album) == '7001::5:77'
+    assert asset_album_key(None, album) is None
+    assert asset_album_key(ref, None) is None
 
 
 @pytest.mark.parametrize('params, status', [

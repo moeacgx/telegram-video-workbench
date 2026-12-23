@@ -10,7 +10,8 @@ type Action='remove'|'cache';
 type LocalDraftRef={key:string;label:string};
 type Item={id:string;title:string;localDraft:boolean;localDraftLabel?:string;localDrafts?:LocalDraftRef[]};
 type Result={id:string;status:'ready'|'success'|'skipped'|'failed';reason?:string;warning?:string;bytes?:number;proof?:string};
-type Popup={x:number;y:number;id:string;trigger:HTMLElement};
+export type AlbumCleanup={ids:string[];videoIds:string[];removeLabel:string};
+type Popup={x:number;y:number;id:string;trigger:HTMLElement;album?:AlbumCleanup};
 const limit=100;
 const verbs={remove:'移除',cache:'清理缓存'};
 const states={ready:'可处理',success:'成功',skipped:'跳过',failed:'失败'};
@@ -62,8 +63,8 @@ async function applyRequest(action:Action,items:{id:string;proof?:string}[],onRe
 }
 
 type CleanupEffect='removed'|'cache'|'reload';
-function CleanupDialog({targets,close,refresh}:{targets:Item[];close:()=>void;refresh:(ids:string[],effect?:CleanupEffect)=>void}){
-  const [action,setAction]=useState<Action>('remove');
+function CleanupDialog({targets,initialAction='remove',close,refresh}:{targets:Item[];initialAction?:Action;close:()=>void;refresh:(ids:string[],effect?:CleanupEffect)=>void}){
+  const [action,setAction]=useState<Action>(initialAction);
   const [rows,setRows]=useState<Result[]>([]);
   const [error,setError]=useState('');
   const [attempt,retry]=useState(0);
@@ -156,15 +157,15 @@ function CleanupDialog({targets,close,refresh}:{targets:Item[];close:()=>void;re
 
 export function useLibraryCleanup(picked:string[],describe:(id:string)=>Item,refresh:(ids:string[],effect?:CleanupEffect)=>void){
   const [menu,setMenu]=useState<Popup|null>(null);
-  const [targets,setTargets]=useState<Item[]>([]);
+  const [targets,setTargets]=useState<{items:Item[];action:Action}|null>(null);
   const panel=useRef<HTMLDivElement>(null);
   const opener=useRef<HTMLElement|null>(null);
   const verb='移除';
-  function open(ids:string[],origin:HTMLElement){
-    opener.current=origin;setMenu(null);setTargets([...new Set(ids)].map(describe));
+  function open(ids:string[],origin:HTMLElement,action:Action='remove'){
+    opener.current=origin;setMenu(null);setTargets({items:[...new Set(ids)].map(describe),action});
   }
   function close(){
-    setTargets([]);
+    setTargets(null);
     requestAnimationFrame(()=>{
       const el=opener.current;
       if(el?.isConnected)el.focus({preventScroll:true});
@@ -193,20 +194,24 @@ export function useLibraryCleanup(picked:string[],describe:(id:string)=>Item,ref
       document.removeEventListener('keydown',key);window.removeEventListener('resize',hide);window.removeEventListener('scroll',hide,true)};
   },[menu]);
   const batch=<Button className="small cleanup-action" disabled={!picked.length} onClick={e=>open(picked,e.currentTarget)}><Trash2 size={14}/>{verb}已选 ({picked.length})</Button>;
-  function context(event:MouseEvent<HTMLElement>,id:string){
+  function context(event:MouseEvent<HTMLElement>,id:string,album?:AlbumCleanup){
+    if((event.target as HTMLElement).closest('.album-members'))return;
     const trigger=event.currentTarget.querySelector<HTMLElement>('.cleanup-more');
     if(!trigger)return;
-    event.preventDefault();setMenu({id,trigger,x:event.clientX,y:event.clientY});
+    event.preventDefault();setMenu({id,trigger,x:event.clientX,y:event.clientY,album});
   }
-  function more(id:string,title:string){
+  function more(id:string,title:string,album?:AlbumCleanup){
     return <Button className="cleanup-more" aria-label={`${title}的更多操作`} title="更多操作" aria-expanded={menu?.id===id}
-      onClick={e=>{const trigger=e.currentTarget,{left,bottom}=trigger.getBoundingClientRect();setMenu(menu?.id===id?null:{id,trigger,x:left,y:bottom})}}><Ellipsis size={17}/></Button>;
+      onClick={e=>{const trigger=e.currentTarget,{left,bottom}=trigger.getBoundingClientRect();setMenu(menu?.id===id?null:{id,trigger,x:left,y:bottom,album})}}><Ellipsis size={17}/></Button>;
   }
   const overlay=<>{menu&&createPortal(<div className="cleanup-popup" ref={panel} role="group" aria-label="素材操作">
-      <Button variant="ghost" className="cleanup-action" onClick={()=>open([menu.id],menu.trigger)}><Trash2 size={15}/>{verb}此素材</Button>
+      {menu.album?<>
+        <Button variant="ghost" className="cleanup-action" onClick={()=>open(menu.album!.ids,menu.trigger)}><Trash2 size={15}/>{menu.album.removeLabel}</Button>
+        {!!menu.album.videoIds.length&&<Button variant="ghost" className="cleanup-action" onClick={()=>open(menu.album!.videoIds,menu.trigger,'cache')}><Trash2 size={15}/>清理视频缓存（{menu.album.videoIds.length} 项）</Button>}
+      </>:<Button variant="ghost" className="cleanup-action" onClick={()=>open([menu.id],menu.trigger)}><Trash2 size={15}/>{verb}此素材</Button>}
       {!!picked.length&&(picked.length>1||picked[0]!==menu.id)&&<Button variant="ghost" onClick={()=>open(picked,menu.trigger)}>{verb}已选 ({picked.length})</Button>}
     </div>,document.body)}
-    {!!targets.length&&<CleanupDialog targets={targets} close={close} refresh={refresh}/>}
+    {!!targets&&<CleanupDialog targets={targets.items} initialAction={targets.action} close={close} refresh={refresh}/>}
   </>;
-  return {batch,context,more,overlay};
+  return {batch,context,more,overlay,openCleanup:open};
 }

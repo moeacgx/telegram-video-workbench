@@ -163,6 +163,41 @@ main{max-width:1560px;margin:0 auto;padding:20px max(18px,calc((100vw - 1560px)/
 .card-actions{display:flex;gap:4px}
 .card-actions .button{min-height:28px;padding:0 8px;font-size:11.5px}
 
+/* library albums */
+.library-album .album-layout{display:contents}
+.library-album .album-main{display:flex;flex-direction:column;flex:1;min-width:0}
+.library-album.is-open{display:block;grid-column:1/-1}
+.library-album.is-open .album-layout{display:grid;grid-template-columns:minmax(156px,230px) minmax(0,1fr);gap:12px;align-items:start}
+.thumb.album-thumb{position:relative}
+.album-collage{display:grid;grid-template-columns:1.25fr 1fr;grid-template-rows:1fr 1fr;gap:2px;aspect-ratio:16/9;overflow:hidden;background:var(--stage)}
+.album-collage-item{display:block;min-width:0;min-height:0;overflow:hidden;background:var(--bg);position:relative}
+.album-collage-item>.thumb-blank{width:100%;height:100%;aspect-ratio:auto;border-radius:0}
+.album-collage-item>img{width:100%;height:100%;object-fit:cover;display:block}
+.album-collage-item.is-main{grid-row:1/3}
+.album-collage-item:only-child{grid-row:1/3;grid-column:1/3}
+.album-collage-item:nth-child(2):last-child{grid-row:1/3}
+.album-count-badge{position:absolute;left:6px;bottom:6px;z-index:1;display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;
+  background:oklch(0 0 0 / 72%);color:oklch(0.97 0 0);font-size:10.5px;font-weight:650;line-height:1.7}
+.pick:has(input:indeterminate){background:var(--primary);border-color:var(--primary);color:oklch(0.99 0 0)}
+.pick:has(input:indeterminate) .pick-mark{opacity:1}
+.pick-dash{display:block;width:10px;height:2px;border-radius:2px;background:currentColor}
+.album-members{min-width:0;padding:12px;border-radius:10px;background:var(--surface-2,var(--surface));border:1px solid var(--line)}
+.album-members-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+.album-members-head small{color:var(--ink-3);font-size:11px}
+.album-members ul{list-style:none;margin:0;padding:0;display:grid}
+.album-member{display:flex;align-items:flex-start;gap:10px;padding:8px 0;min-height:48px;border-top:1px solid var(--line);font-size:13px}
+.album-member-art{width:58px;height:36px;flex:none;background:var(--stage);display:grid;place-items:center;border-radius:4px;overflow:hidden;color:var(--ink-2)}
+.album-member-art .thumb-blank{width:100%;height:100%;aspect-ratio:auto;border-radius:0}
+.album-member-art img{width:100%;height:100%;object-fit:cover;display:block}
+.album-member-info{flex:1;min-width:0;display:grid;gap:2px}
+.album-member-info strong{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.album-member-info small{color:var(--ink-3);font-size:11px}
+.album-member-tags{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.album-member-actions{display:flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:flex-end}
+.album-member-actions .button{min-height:28px;padding:0 8px;font-size:11.5px}
+.album-member-pick{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--ink-2);cursor:pointer}
+.album-member-pick input{width:16px;height:16px;accent-color:var(--primary)}
+
 /* selection / footer */
 .library-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--line);background:var(--surface-2)}
 .hint-inline{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-3)}
@@ -615,6 +650,13 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-s
 .source-strip{margin-top:6px;font-size:12px;color:var(--ink-3);max-width:90ch}
 .thumb-blank{display:grid;place-items:center;width:100%;aspect-ratio:16/9;background:var(--bg);color:var(--line-2);line-height:1}
 .thumb-blank.small{width:58px;flex-shrink:0;border-radius:7px}
+
+@media(max-width:600px){
+  .library-album.is-open .album-layout{grid-template-columns:1fr}
+  .album-members{margin-top:10px}
+  .album-member{flex-wrap:wrap}
+  .album-member-actions{width:100%;justify-content:flex-start}
+}
 .pending-point{display:grid;position:relative;width:100%;aspect-ratio:16/9;overflow:hidden}
 .poster-art .pending-point{height:100%;aspect-ratio:auto}
 .pending-point>.thumb-blank{grid-area:1/1;height:100%;aspect-ratio:auto}

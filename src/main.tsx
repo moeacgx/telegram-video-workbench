@@ -1,12 +1,14 @@
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import type {ChangeEvent, DragEvent, KeyboardEvent, ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
-import {AlertCircle,ArrowDown,ArrowUp,Check,Film,FolderOpen,GripVertical,ImagePlus,Images,Pencil,RotateCcw,Save,Search,Send,SlidersHorizontal,Upload,X} from 'lucide-react';
+import {AlertCircle,ArrowDown,ArrowUp,Check,ChevronDown,ChevronUp,Film,FolderOpen,GripVertical,ImagePlus,Images,Pencil,RotateCcw,Save,Search,Send,SlidersHorizontal,Trash2,Upload,X} from 'lucide-react';
 import {channels,groups,itemIds,library,reorder,restore,draftKey,sampleCard,sourceById,sourceName,storageKey,time,topicName,loadTopics,frameLabel} from './model';
 import type {Card,Draft,Frame,Topic} from './model';
 import {Button,Modal} from './ui';
 import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
+import {albumCollage,albumMediaLabel,albumMessageRange,albumStatusSummary,albumVideoIds,albumVideoMembers,groupLibraryCards} from './library-album';
+import type {LibraryAlbumGroup} from './library-album';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
 import {cardThumbnail} from './asset-thumbnail-source';
 import type {LibraryCounts} from './persist';
@@ -51,6 +53,7 @@ function cardOfAsset(a:ServerAsset):Card{
     topicId:a.topicId??undefined,topicName:a.topicName??undefined,messageId:a.messageId??undefined,
     received:a.receivedAt?a.receivedAt.slice(0,10):'',still:'',
     duration:(a.media.durationMs??0)/1000,real:true,mediaKind:a.media.kind as Card['mediaKind'],
+    album:a.album?{groupId:a.album.groupId,index:a.album.index,size:a.album.size,key:a.album.key??null}:null,
     note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
 }
 const unloaded=(id:string):Card=>({id,title:`素材 ${id.slice(0,8)}`,source:'',sourceName:'未在当前列表中',kind:null,received:'',still:'',duration:0,real:true});
@@ -734,6 +737,154 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
     return time?[`${role==='source'?'采集 Worker':'Bot'} 最近心跳 ${new Date(time).toLocaleString('zh-CN')}`]:[];
   }).join(' · ');
   const toggle=(id:string)=>setPicked(picked.includes(id)?picked.filter(x=>x!==id):[...picked,id]);
+  const toggleIds=(ids:string[],next:boolean)=>setPicked([...new Set(next?[...picked,...ids]:picked.filter(id=>!ids.includes(id)))]);
+  const groups=groupLibraryCards(visible);
+  const [openAlbums,setOpenAlbums]=useState<Set<string>>(new Set());
+  const toggleAlbum=(key:string)=>setOpenAlbums(current=>{
+    const next=new Set(current);next.has(key)?next.delete(key):next.add(key);return next;
+  });
+  const singleCard=(it:Card)=>{
+    const on=picked.includes(it.id);
+    const cache=cacheState(it.id);
+    const thumb=cardThumbnail(it);
+    return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
+      <div className="card-media">
+        <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
+          aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
+          {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
+            thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
+            <span className="thumb-blank">{thumb.photo?<Images size={24}/>:<Film size={24}/>}</span>}
+          {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
+        </button>
+        <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
+        {formal&&cleanup.more(it.id,it.title)}
+        {savedIds.has(it.id)&&<span className="draft-flag">有草稿</span>}
+      </div>
+      <div className="card-body">
+        <h3 className="card-title" title={it.title}>{it.title}</h3>
+        <p className="card-meta">{it.sourceName}{it.received&&` · ${it.received}`}</p>
+        <div className="card-tags">
+          {it.kind==='group'&&<span className="tag group">{it.sourceName}</span>}
+          {it.topicId&&<span className="tag"># {topicLabel(it.source,it.topicId)||it.topicName||`话题 ${it.topicId}`}</span>}
+          {it.messageId&&<span className="tag">消息 #{it.messageId}</span>}
+          {it.note&&<span className="tag">{it.note}</span>}
+          {cache&&<span className="tag">{({ready:'已缓存',missing:'未缓存',queued:'等待下载',claimed:'下载中',failed:'缓存失败',unavailable:'缓存不可读'})[cache]}</span>}
+          <AssetTitleStatus value={it.titleSync}/>
+        </div>
+      </div>
+      <div className="card-foot">
+        <span className="card-id" title={it.id}>{it.real?it.id.slice(0,8):it.id}</span>
+        <span className="card-actions">
+          {it.mediaKind==='photo'?<small>图片相册素材</small>:
+            <Button className="small" aria-label={`编辑${it.title}`} onClick={()=>openTarget({kind:'single',id:it.id})}><Pencil size={13}/>编辑</Button>}
+        </span>
+      </div>
+    </li>;
+  };
+  const albumCard=(group:LibraryAlbumGroup)=>{
+    const members=group.cards;
+    const albumKey=group.albumKey??members[0].id;
+    const rep=members[0];
+    const open=openAlbums.has(albumKey);
+    const videos=albumVideoMembers(members);
+    const videoIds=albumVideoIds(members);
+    const photoOnly=videos.length===0;
+    const allPicked=videoIds.length>0&&videoIds.every(id=>picked.includes(id));
+    const somePicked=videoIds.some(id=>picked.includes(id));
+    const status=albumStatusSummary(members,savedIds);
+    const collage=albumCollage(members);
+    const range=albumMessageRange(members);
+    const incomplete=filtered||(rep.album?.size!=null&&rep.album.size>members.length);
+    const removeLabel=incomplete?`移除当前显示的 ${members.length} 项`:`移除此相册（${members.length} 项）`;
+    const albumCleanup={ids:members.map(item=>item.id),videoIds,removeLabel};
+    const cacheLabels:Record<string,string>={ready:'已缓存',missing:'未缓存',queued:'等待下载',claimed:'下载中',failed:'缓存失败',unavailable:'缓存不可读'};
+    return <li key={group.key} onContextMenu={formal?e=>cleanup.context(e,rep.id,albumCleanup):undefined}
+      className={`card library-album ${open?'is-open':''} ${somePicked?'is-picked':''}`}
+      data-testid="asset-card" data-id={rep.id} data-album="true" data-member-count={members.length}
+      data-source={rep.source} data-topic={rep.topicId??''} data-real={rep.real?'server':'sample'}>
+      <div className="album-layout">
+        <div className="album-main">
+          <div className="card-media">
+            <button className="thumb album-thumb" onClick={()=>toggleAlbum(albumKey)} aria-expanded={open}
+              aria-label={`${photoOnly?'查看':'展开'}相册 ${rep.title}，${members.length} 项`}>
+              <div className="album-collage">
+                {collage.map((member,index)=>{
+                  const thumb=cardThumbnail(member);
+                  return <span key={member.id} className={`album-collage-item ${index===0?'is-main':''}`}>
+                    {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
+                      thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
+                      <span className="thumb-blank">{thumb.photo?<Images size={22}/>:<Film size={22}/>}</span>}
+                  </span>;
+                })}
+              </div>
+              <span className="album-count-badge">{albumMediaLabel(members)}</span>
+            </button>
+            {!photoOnly&&<label className="pick" title={allPicked?'取消选择全部视频':'选择全部视频'}>
+              <input type="checkbox" aria-label={`选择相册 ${rep.title} 的全部 ${videoIds.length} 个视频`} checked={allPicked}
+                ref={el=>{if(el)el.indeterminate=somePicked&&!allPicked}}
+                onChange={()=>toggleIds(videoIds,!allPicked)}/>
+              <span className="pick-mark" aria-hidden="true">{allPicked?<Check size={12}/>:somePicked?<span className="pick-dash"/>:null}</span>
+            </label>}
+            {formal&&cleanup.more(rep.id,`${rep.title}（相册）`,albumCleanup)}
+            {status.hasDraft&&<span className="draft-flag">有草稿</span>}
+          </div>
+          <div className="card-body">
+            <h3 className="card-title" title={rep.title}>{rep.title}</h3>
+            <p className="card-meta">{rep.sourceName}{rep.received&&` · ${rep.received}`}</p>
+            <div className="card-tags">
+              {rep.kind==='group'&&<span className="tag group">{rep.sourceName}</span>}
+              {rep.topicId&&<span className="tag"># {topicLabel(rep.source,rep.topicId)||rep.topicName||`话题 ${rep.topicId}`}</span>}
+              {range&&<span className="tag">{range}</span>}
+              {status.pendingTitles>0&&<span className="tag">{status.pendingTitles} 条标题待同步</span>}
+              {status.reconcileTitles>0&&<span className="tag">{status.reconcileTitles} 条标题待对账</span>}
+            </div>
+          </div>
+          <div className="card-foot">
+            <span className="card-id" title={group.albumKey??rep.id}>{members.length} 项 · {rep.real?rep.id.slice(0,8):rep.id}</span>
+            <span className="card-actions">
+              {videos.length===1&&<Button className="small" aria-label={`编辑视频 ${videos[0].title}`} onClick={()=>openTarget({kind:'single',id:videos[0].id})}><Pencil size={13}/>编辑视频</Button>}
+              <Button className="small album-toggle" aria-expanded={open} onClick={()=>toggleAlbum(albumKey)}>{open?<><ChevronUp size={13}/>收起</>:<><ChevronDown size={13}/>看相册</>}</Button>
+            </span>
+          </div>
+        </div>
+        {open&&<div className="album-members" aria-label="相册成员">
+          <div className="album-members-head"><strong>相册成员</strong><small>{albumMediaLabel(members)}</small></div>
+          <ul>
+            {members.map(member=>{
+              const on=picked.includes(member.id);
+              const cache=cacheState(member.id);
+              const thumb=cardThumbnail(member);
+              const video=member.mediaKind==='video';
+              return <li key={member.id} className="album-member" data-id={member.id}>
+                <span className="album-member-art">
+                  {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId} size={16}/>:
+                    thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
+                    <span className="thumb-blank">{thumb.photo?<Images size={16}/>:<Film size={16}/>}</span>}
+                </span>
+                <div className="album-member-info">
+                  <strong title={member.title}>{member.title}</strong>
+                  <small>{member.messageId&&`#${member.messageId}`}{member.duration>0&&` · ${time(member.duration*1000)}`}{cache&&` · ${cacheLabels[cache]}`}</small>
+                  <div className="album-member-tags">
+                    {member.mediaKind==='video'&&<span className="tag">视频</span>}
+                    {member.mediaKind==='photo'&&<span className="tag">图片</span>}
+                    {member.mediaKind==='document'&&<span className="tag">文件</span>}
+                    <AssetTitleStatus value={member.titleSync}/>
+                    {savedIds.has(member.id)&&<span className="tag">有草稿</span>}
+                  </div>
+                </div>
+                <div className="album-member-actions">
+                  {video&&<label className="album-member-pick"><input type="checkbox" aria-label={`选择${member.title}`} checked={on} onChange={()=>toggle(member.id)}/><span>勾选</span></label>}
+                  {video&&<Button className="small" aria-label={`编辑${member.title}`} onClick={()=>openTarget({kind:'single',id:member.id})}><Pencil size={13}/>编辑</Button>}
+                  {formal&&<Button className="small ghost" aria-label={`清理缓存 ${member.title}`} onClick={e=>cleanup.openCleanup([member.id],e.currentTarget,'cache')}>清缓存</Button>}
+                  {formal&&<Button className="small ghost" aria-label={`移除此素材 ${member.title}`} onClick={e=>cleanup.openCleanup([member.id],e.currentTarget)}><Trash2 size={13}/>移除此素材</Button>}
+                </div>
+              </li>;
+            })}
+          </ul>
+        </div>}
+      </div>
+    </li>;
+  };
   return <>
     <div className="page-head">
       {formal&&<h1 className="library-status" tabIndex={-1}>素材库 {counts&&`(${counts.active})`}</h1>}
@@ -771,7 +922,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
           </>}
         </>}
         <span className="grow"/>
-        <span className="count" role="status">显示 {visible.length} 条 · 总计已选 {picked.length} 条</span>
+        <span className="count" role="status">显示 {groups.length} 张卡片 · 共 {visible.length} 条素材 · 已选 {picked.length} 条</span>
         {formal&&<Button className="small" disabled={!visible.some(it=>it.mediaKind!=='photo')} onClick={()=>setPicked([...new Set([...picked,...visible.filter(it=>it.mediaKind!=='photo').map(it=>it.id)])])}>全选已加载</Button>}
       </div>
 
@@ -779,49 +930,13 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
       :server&&(assetStatus==='loading'||assetStatus==='idle')?<div className="empty" role="status"><i className="spinner"/><strong>正在读取服务器登记的素材…</strong></div>
       :server&&(assetStatus==='auth_required'||assetStatus==='auth_not_configured')?<div className="empty"><AlertCircle size={20}/><strong>{assetError}</strong><Button onClick={()=>location.replace('/')}>返回登录</Button></div>
       :server&&assetStatus==='error'?<div className="empty" role="alert"><AlertCircle size={20}/><strong>素材列表没有读到</strong><span>{assetError}</span><Button className="small" onClick={retryAssets}>重试</Button></div>
-      :visible.length?<ul className="grid" data-testid="assets">{visible.map(it=>{
-        const on=picked.includes(it.id);
-        const cache=cacheState(it.id);
-        const thumb=cardThumbnail(it);
-        return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
-          <div className="card-media">
-            <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
-              aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
-              {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
-                thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
-                <span className="thumb-blank">{thumb.photo?<Images size={24}/>:<Film size={24}/>}</span>}
-              {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
-            </button>
-            <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
-            {formal&&cleanup.more(it.id,it.title)}
-            {savedIds.has(it.id)&&<span className="draft-flag">有草稿</span>}
-          </div>
-          <div className="card-body">
-            <h3 className="card-title" title={it.title}>{it.title}</h3>
-            <p className="card-meta">{it.sourceName}{it.received&&` · ${it.received}`}</p>
-            <div className="card-tags">
-              {it.kind==='group'&&<span className="tag group">{it.sourceName}</span>}
-              {it.topicId&&<span className="tag"># {topicLabel(it.source,it.topicId)||it.topicName||`话题 ${it.topicId}`}</span>}
-              {it.messageId&&<span className="tag">消息 #{it.messageId}</span>}
-              {it.note&&<span className="tag">{it.note}</span>}
-              {cache&&<span className="tag">{({ready:'已缓存',missing:'未缓存',queued:'等待下载',claimed:'下载中',failed:'缓存失败',unavailable:'缓存不可读'})[cache]}</span>}
-              <AssetTitleStatus value={it.titleSync}/>
-            </div>
-          </div>
-          <div className="card-foot">
-            <span className="card-id" title={it.id}>{it.real?it.id.slice(0,8):it.id}</span>
-              <span className="card-actions">
-              {it.mediaKind==='photo'?<small>图片相册素材</small>:
-                <Button className="small" aria-label={`编辑${it.title}`} onClick={()=>openTarget({kind:'single',id:it.id})}><Pencil size={13}/>编辑</Button>}
-            </span>
-          </div>
-        </li>})}</ul>
+      :visible.length?<ul className="grid" data-testid="assets">{groups.map(group=>group.album?albumCard(group):singleCard(group.cards[0]))}</ul>
       :server&&!filtered?<div className="empty"><Search size={20}/><strong>素材库暂无素材</strong><span>可在采集历史中选择视频或图片重新采集。</span></div>
       :<div className="empty"><Search size={20}/><strong>这个筛选下没有素材</strong><span>换一个来源、群组或话题再看；群组筛选只统计该群的素材。</span></div>}
       {server&&hasMore&&<div className="load-more"><Button disabled={assetStatus==='more'} onClick={loadMore}>{assetStatus==='more'?'正在载入…':'载入更多素材'}</Button></div>}
 
       <div className="library-foot">
-        <span className="hint-inline"><Search size={13}/>{dimension==='all'?'全部来源':dimension==='channel'?'频道':'群组 / 论坛话题'} · {visible.length} 条</span>
+        <span className="hint-inline"><Search size={13}/>{dimension==='all'?'全部来源':dimension==='channel'?'频道':'群组 / 论坛话题'} · {groups.length} 张卡片 · {visible.length} 条</span>
         <span className="grow"/>
         {hasCollection&&<Button onClick={()=>openTarget({kind:'collection'})}><FolderOpen size={14}/>打开合集草稿</Button>}
         <Button variant="primary" disabled={!picked.length} onClick={()=>openTarget({kind:'collection'},true)}><Images size={15}/>创建临时小合集</Button>
