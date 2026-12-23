@@ -8,6 +8,7 @@ import {Button,Modal} from './ui';
 import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
+import {cardThumbnail} from './asset-thumbnail-source';
 import type {LibraryCounts} from './persist';
 import {deleteServerDraft,detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
 import {readSession} from './admin-auth';
@@ -769,12 +770,14 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
       :visible.length?<ul className="grid" data-testid="assets">{visible.map(it=>{
         const on=picked.includes(it.id);
         const cache=cacheState(it.id);
+        const thumb=cardThumbnail(it);
         return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
           <div className="card-media">
             <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
               aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
-              {it.mediaKind==='photo'?<span className="thumb-blank"><Images size={24}/></span>:
-                it.real?<TelegramThumbnail assetId={it.id}/>:it.still?<img src={it.still} alt="" loading="lazy"/>:<span className="thumb-blank"><Film size={24}/></span>}
+              {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
+                thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
+                <span className="thumb-blank">{thumb.photo?<Images size={24}/>:<Film size={24}/>}</span>}
               {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
             </button>
             <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>

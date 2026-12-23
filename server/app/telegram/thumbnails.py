@@ -129,6 +129,35 @@ async def _thumbnail(tg, document):
     return None
 
 
+def _media_size(media):
+    if not isinstance(media, types.Photo):
+        return getattr(media, 'size', None)
+    sizes = []
+    for size in getattr(media, 'sizes', None) or ():
+        if isinstance(size, (types.PhotoSize, types.PhotoCachedSize)):
+            sizes.append(getattr(size, 'size', None) or len(getattr(size, 'bytes', b'')))
+        elif isinstance(size, types.PhotoSizeProgressive):
+            sizes.append(max(getattr(size, 'sizes', None) or (0,)))
+        elif isinstance(size, types.PhotoStrippedSize):
+            sizes.append(len(getattr(size, 'bytes', b'')))
+    values = [value for value in sizes if type(value) is int and value > 0]
+    return max(values, default=None)
+
+
+def _asset_media(doc, asset, verified):
+    if type(getattr(doc, 'id', None)) is not int or not doc.id:
+        raise SourceDenied
+    if asset.media.kind == 'photo':
+        if not isinstance(doc, types.Photo):
+            raise SourceDenied
+        return doc
+    if (type(getattr(doc, 'size', None)) is not int or doc.size <= 0
+            or verified.get('document_id', doc.id) != doc.id
+            or verified.get('size', doc.size) != doc.size):
+        raise SourceDenied
+    return doc
+
+
 @dataclass(frozen=True)
 class _History:
     owner: bytes
@@ -252,12 +281,7 @@ class Thumbnails:
             media = _media_key(store, target, relay, active['cleanup_revision'])
 
             async def document(tg):
-                doc = await preview_document(tg, relay, target)
-                if (type(doc.id) is not int or not doc.id or type(doc.size) is not int or doc.size <= 0
-                        or verified.get('document_id', doc.id) != doc.id
-                        or verified.get('size', doc.size) != doc.size):
-                    raise SourceDenied
-                return doc
+                return _asset_media(await preview_document(tg, relay, target), target.asset, verified)
             identity = (media, active['cleanup_revision'], target.message_id, target.source, target.collected_after,
                         target.copy_document_id, verified.get('document_id'), verified.get('size'))
             return identity, sessions, document
@@ -293,7 +317,7 @@ class Thumbnails:
                 media_key=excluded.media_key, session_key=excluded.session_key,
                 document_id=excluded.document_id, document_size=excluded.document_size,
                 digest=excluded.digest, jpeg=excluded.jpeg''',
-                (asset_id, identity[0], _key(session[0], session[1].timestamp()), doc.id, getattr(doc, 'size', None),
+                (asset_id, identity[0], _key(session[0], session[1].timestamp()), doc.id, _media_size(doc),
                  sha256(data).hexdigest(), data))
 
     async def _load(self, sessions, document):
