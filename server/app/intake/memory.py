@@ -97,35 +97,39 @@ class MemoryIntakeStore:
                       and (query.chats is None or (a.ref is not None
                            and asset_chat_key(a.ref.chat_id, a.ref.account) in query.chats))
                       and (query.topic_id is None or (a.ref is not None and a.ref.topic_id == query.topic_id))]
-            def identity(a: Asset) -> str | None:
+            parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
+            legacy = parsed_cursor is not None and parsed_cursor[0] == '2'
+
+            def group_key(a: Asset) -> str | tuple[int, str, int] | None:
                 if a.album is None or a.ref is None:
                     return None
+                if legacy:
+                    return (a.ref.chat_id, a.ref.account or '', a.album.group_id)
                 return album_identity(a.ref.chat_id, a.ref.account, a.ref.topic_id, a.album.group_id)
 
-            first: dict[str, int] = {}
-            first_born: dict[str, datetime] = {}
+            first: dict[str | tuple[int, str, int], int] = {}
+            first_born: dict[str | tuple[int, str, int], datetime] = {}
             for a in assets:
-                key = identity(a)
+                key = group_key(a)
                 if key is not None:
                     first[key] = min(first.get(key, a.ref.message_id), a.ref.message_id)
                     first_born[key] = min(first_born.get(key, self._born[a.id][1]), self._born[a.id][1])
 
-            parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
             relay_ids: dict[uuid.UUID, int] = {}
             for a in assets:
                 delivered = next((r for r in self.receipts(a.id)
                                   if r.status == 'sent' and r.lane != 'titlecopy' and r.relay), None)
                 if delivered is not None:
                     relay_ids[a.id] = delivered.relay[1]
-            album_relay: dict[str, int] = {}
+            album_relay: dict[str | tuple[int, str, int], int] = {}
             for a in assets:
-                key = identity(a)
+                key = group_key(a)
                 if key is not None and a.id in relay_ids:
                     album_relay[key] = min(album_relay.get(key, relay_ids[a.id]), relay_ids[a.id])
 
-            def key(a: Asset) -> tuple[int, int, str, int, str]:
-                key_group = identity(a)
-                album_key = key_group or ''
+            def key(a: Asset) -> tuple[int, int, str | int, int, str]:
+                key_group = group_key(a)
+                album_key: str | int = (a.album.group_id if a.album is not None else 0) if legacy else (key_group or '')
                 album_id = album_relay.get(key_group) if key_group is not None else None
                 relay_id = album_id if album_id is not None else relay_ids.get(a.id)
                 if relay_id is not None:
@@ -145,33 +149,43 @@ class MemoryIntakeStore:
             ranked = sorted(assets, key=key, reverse=True)
             if parsed_cursor is not None:
                 _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
-                bound = (int(sort_kind), int(sort_value), sort_album, int(rank), last)
+                bound = (int(sort_kind), int(sort_value), int(sort_album) if legacy else sort_album,
+                         int(rank), last)
                 ranked = [a for a in ranked if key(a) < bound]
             selected = ranked[:query.limit]
             if query.keep_albums and selected and len(ranked) > len(selected):
-                want = identity(selected[-1])
+                want = group_key(selected[-1])
                 if want is not None:
                     extra = 0
                     while len(ranked) > len(selected) and extra < MAX_ALBUM_EXTRA:
-                        if identity(ranked[len(selected)]) != want:
+                        if group_key(ranked[len(selected)]) != want:
                             break
                         selected.append(ranked[len(selected)])
                         extra += 1
             more = len(ranked) > len(selected)
             page = selected
             items = []
-            album_members: dict[str, dict[uuid.UUID, Asset]] = {}
+            album_members: dict[str | tuple[int, str, int], dict[uuid.UUID, Asset]] = {}
             for a in page:
                 mine = self.receipts(a.id)
                 sent = [r for r in mine if r.status == 'sent']
                 delivery = sent[0] if sent else (mine[-1] if mine else None)
-                group = identity(a)
+                group = group_key(a)
                 if group is not None:
                     if group not in album_members:
-                        members = sorted(
-                            (member for member in self._assets.values()
-                             if not member.trashed and identity(member) == group),
-                            key=lambda member: member.ref.message_id)
+                        if legacy:
+                            members = sorted(
+                                (member for member in self._assets.values()
+                                 if member.ref is not None and member.album is not None
+                                 and member.ref.chat_id == a.ref.chat_id
+                                 and member.album.group_id == a.album.group_id
+                                 and (member.ref.account or '') == (a.ref.account or '')),
+                                key=lambda member: member.ref.message_id)
+                        else:
+                            members = sorted(
+                                (member for member in self._assets.values()
+                                 if not member.trashed and group_key(member) == group),
+                                key=lambda member: member.ref.message_id)
                         album_members[group] = {
                             member.id: replace(member, album=replace(
                                 member.album, index=index,
@@ -182,7 +196,8 @@ class MemoryIntakeStore:
             nxt = None
             if more and page:
                 k, s, album_key, r, i = key(page[-1])
-                nxt = f'3|{k}|{s}|{album_key}|{r}|{i}'
+                version = '2' if legacy else '3'
+                nxt = f'{version}|{k}|{s}|{album_key}|{r}|{i}'
             return AssetPage(items, nxt, len(assets))
 
     @property

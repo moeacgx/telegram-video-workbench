@@ -237,6 +237,27 @@ def test_album_key_ignores_generation_and_missing_identity(world):
     assert asset_album_key(ref, None) is None
 
 
+def test_legacy_v2_cursor_continues_paging_without_duplicates(world):
+    world.collect('g-winter', msg(WINTER, 1))
+    world.collect('g-winter', *[msg(WINTER, 20 + i, album=Album(77, i, 4)) for i in (1, 2, 3, 4)])
+    world.collect('g-winter', msg(WINTER, 30))
+    first = world.client.get('/api/assets', params={'limit': 2}).json()
+    assert first['next'].startswith('3|')
+    _, kind, value, album_key, rank, last = first['next'].split('|')
+    album_id = int(album_key.rsplit(':', 1)[1]) if album_key else 0
+    legacy = f'2|{kind}|{value}|{album_id}|{rank}|{last}'
+    assert album_id == 77  # 首屏尾部落在相册成员上，覆盖旧版相册游标分支
+    seen = list(first['items'])
+    cursor = legacy
+    while cursor:
+        body = world.client.get('/api/assets', params={'limit': 2, 'cursor': cursor}).json()
+        seen += body['items']
+        cursor = body['next']
+        assert cursor is None or cursor.startswith('2|')
+    assert len(seen) == 6 and len({i['id'] for i in seen}) == 6
+    assert [i['album']['index'] for i in seen if i['album']] == [1, 2, 3, 4]
+
+
 @pytest.mark.parametrize('params, status', [
     ({'source': 'g-unknown'}, 404),
     ({'source': 'ch-north', 'topic': '5'}, 422),

@@ -191,6 +191,11 @@ def _row_album_identity(row: dict) -> str | None:
 _ASSET_COLUMNS = ('id, origin, source_chat_id, source_message_id, source_account, source_topic_id, '
                   'album_group_id, album_index, album_size, media_kind, file_name, caption, size_bytes, duration_ms')
 _ASSET_READ = _ASSET_COLUMNS + ', trashed_at, generation, source_conflict'
+_PROJECT_ALBUM_LEGACY = ('CASE WHEN a.album_group_id IS NOT NULL THEN (SELECT 1 + count(*) FROM intake_assets member '
+                         'WHERE member.source_chat_id = a.source_chat_id AND member.source_account = a.source_account '
+                         'AND member.album_group_id = a.album_group_id '
+                         'AND NOT member.retired AND member.source_message_id < a.source_message_id) END '
+                         'AS album_position')
 _PROJECT_ALBUM = ('CASE WHEN a.album_group_id IS NOT NULL THEN (SELECT 1 + count(*) FROM intake_assets member '
                   'WHERE member.source_chat_id = a.source_chat_id AND member.source_account = a.source_account '
                   'AND member.source_topic_id IS NOT DISTINCT FROM a.source_topic_id '
@@ -353,14 +358,20 @@ class PgIntakeStore:
             'SELECT count(*) AS active '
             f'FROM intake_assets a WHERE {predicate}', params).fetchone()
         parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
+        legacy = parsed_cursor is not None and parsed_cursor[0] == '2'
         kind_expr = 'CASE WHEN relay_group_id IS NOT NULL THEN 1 ELSE 0 END'
         value_expr = (
             'CASE WHEN relay_group_id IS NOT NULL THEN -relay_group_id '
             'ELSE -(extract(epoch from album_created) * 1000000)::bigint END'
         )
-        album_expr = ("CASE WHEN a.album_group_id IS NULL THEN '' ELSE "
-                      "concat(a.source_chat_id, ':', a.source_account, ':', COALESCE(a.source_topic_id, 0), ':', "
-                      'a.album_group_id) END')
+        if legacy:
+            album_expr = 'CASE WHEN a.album_group_id IS NULL THEN 0 ELSE a.album_group_id END'
+            partition = 'a.source_chat_id, a.source_account, a.album_group_id'
+        else:
+            album_expr = ("CASE WHEN a.album_group_id IS NULL THEN '' ELSE "
+                          "concat(a.source_chat_id, ':', a.source_account, ':', COALESCE(a.source_topic_id, 0), ':', "
+                          'a.album_group_id) END')
+            partition = 'a.source_chat_id, a.source_account, a.source_topic_id, a.album_group_id'
         rank_expr = (
             'CASE WHEN relay_group_id IS NOT NULL THEN -COALESCE(delivery_relay_id, relay_group_id) '
             'WHEN a.album_group_id IS NOT NULL THEN -COALESCE(a.source_message_id, 0) ELSE 0 END'
@@ -369,17 +380,18 @@ class PgIntakeStore:
         if parsed_cursor is not None:
             _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
             after = 'WHERE (sort_kind, sort_value, sort_album, rank, id) < (%s, %s, %s, %s, %s)'
-            params += [int(sort_kind), int(sort_value), sort_album, int(rank), uuid.UUID(last)]
+            params += [int(sort_kind), int(sort_value), int(sort_album) if legacy else sort_album,
+                       int(rank), uuid.UUID(last)]
         base_query = (
             f'SELECT a.{_ASSET_READ.replace(", ", ", a.")}, a.created_at, '
             '  delivery.relay_message_id AS delivery_relay_id, '
             '  CASE WHEN a.album_group_id IS NULL THEN delivery.relay_message_id '
             '       ELSE min(delivery.relay_message_id) OVER '
-            '            (PARTITION BY a.source_chat_id, a.source_account, a.source_topic_id, a.album_group_id) '
+            f'            (PARTITION BY {partition}) '
             '       END AS relay_group_id, '
             '  CASE WHEN a.album_group_id IS NULL THEN a.created_at '
             '       ELSE min(a.created_at) OVER '
-            '            (PARTITION BY a.source_chat_id, a.source_account, a.source_topic_id, a.album_group_id) '
+            f'            (PARTITION BY {partition}) '
             '       END AS album_created '
             'FROM intake_assets a '
             'LEFT JOIN LATERAL ('
@@ -398,8 +410,9 @@ class PgIntakeStore:
             ') computed'
         )
         requested = query.limit + 1 + (MAX_ALBUM_EXTRA if query.keep_albums else 0)
+        project_album = _PROJECT_ALBUM_LEGACY if legacy else _PROJECT_ALBUM
         rows = self.conn.execute(
-            f'SELECT a.*, {_PROJECT_ALBUM} FROM ('
+            f'SELECT a.*, {project_album} FROM ('
             f'  SELECT * FROM ({sort_query}) page {after} '
             '  ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC LIMIT %s'
             ') a ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC',
@@ -428,7 +441,8 @@ class PgIntakeStore:
         nxt = None
         if more and rows:
             last = rows[-1]
-            nxt = f'3|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
+            version = '2' if legacy else '3'
+            nxt = f'{version}|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
         return AssetPage(items, nxt, counts['active'])
 
     # -- 写入 --
@@ -782,11 +796,13 @@ class PgIntakeStore:
 
 def _parse_cursor(cursor: str) -> tuple[str, str, str, str, str, str]:
     parts = cursor.split('|')
-    if len(parts) != 6 or parts[0] != '3':
+    if len(parts) != 6 or parts[0] not in ('2', '3'):
         raise ValueError('分页游标无效')
     try:
         int(parts[1])
         int(parts[2])
+        if parts[0] == '2':
+            int(parts[3])
         int(parts[4])
         uuid.UUID(parts[5])
     except ValueError:
