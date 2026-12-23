@@ -491,8 +491,10 @@ class JobService:
                 raise ValueError('历史版本缺少可写入的冻结原片身份，只能读回对账。')
             if (replay or put_replay) and self.require_verified_site_preflight:
                 preflight = states.get((claim.key, _s('site_preflight')))
+                dispositions = (('absent', 'managed_draft', 'managed_album') if is_album(snapshot)
+                                else ('absent', 'managed_draft'))
                 if (not _done(preflight) or preflight.receipt.data.get('read_contract') != SITE_PREFLIGHT_CONTRACT
-                        or preflight.receipt.data['disposition'] not in ('absent', 'managed_draft')):
+                        or preflight.receipt.data.get('disposition') not in dispositions):
                     raise ValueError('条件媒体重放前须按当前站点合同重新核验来源。')
             if (claim.step.kind == 'publish' and (claim.action == 'execute' or site_replay)
                     and self.require_publication_approval and not is_album(snapshot)

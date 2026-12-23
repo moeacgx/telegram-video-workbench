@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from io import BytesIO
@@ -20,8 +21,8 @@ from app.drafts import (
 )
 from app.publish_capability import PublishAccess, PublishCapability, PublishTarget
 from app.publish_executor import PublishExecutor
-from app.publish_jobs import FrozenAlbumSnapshot, JobService, Settings as FreezeSettings, SnapshotKey, StepKey, StepState
-from app.publish_jobs.service import _graph
+from app.publish_jobs import FrozenAlbumSnapshot, JobService, Receipt, Settings as FreezeSettings, SnapshotKey, StepKey, StepState
+from app.publish_jobs.service import SITE_PREFLIGHT_CONTRACT, _graph
 from app.publish_jobs.snapshot import freeze, freeze_album, resolve_album_images, snapshot_images
 from app.publish_media import PublishMedia
 from app.publish_runtime import missing_album_config, missing_config
@@ -55,6 +56,10 @@ def album_origins(draft):
                                   original_sha256=sha256(photo_bytes(i)).hexdigest(),
                                   original_size=len(photo_bytes(i)), source_photo_id=i)
             for i, photo in enumerate(draft.photos)}
+
+
+def image_revision(attachment: UUID, quality: int = 82) -> str:
+    return sha256(f'{attachment}:{quality}:webp-1'.encode()).hexdigest()[:20]
 
 
 def album_settings(**overrides):
@@ -107,27 +112,38 @@ def test_album_freeze_places_cover_webp_and_img_keys_in_one_work_folder():
     assert snapshot.source_key == f'workbench-album-{draft.id}'
     assert snapshot.person_ids == ('person-1',) and snapshot.description == '一组雪景'
     assert snapshot.published_at == '2099-12-25T02:00:00Z' and snapshot.force_noindex is True
-    folder = f'albums/{draft.id}/v3'
+    folder = f'albums/{draft.id}'
+    cover_revision = image_revision(uid(951))
     assert snapshot.cover_index == 1 and snapshot.cover.role == 'cover'
-    assert snapshot.cover.object_key == f'{folder}/cover.webp'
-    assert snapshot.cover.url == f'https://img.example.test/{folder}/cover.webp'
+    assert snapshot.cover.object_key == f'{folder}/c-{cover_revision[:8]}/cover.webp'
+    assert snapshot.cover.url == f'https://img.example.test/{folder}/c-{cover_revision[:8]}/cover.webp'
     others = [img for i, img in enumerate(snapshot.images) if i != 1]
     assert len(others) == 2
+    expected_revisions = {uid(900): image_revision(uid(950)), uid(902): image_revision(uid(952))}
     for image in others:
-        assert image.object_key == f'{folder}/img-{image.image_id}-{image.upload_name.split("-")[-1]}'
-        assert image.object_key.endswith('.webp') and image.role == 'shot'
-    # 换封面后旧封面的 key 变为 img-*，新封面固定为同目录 cover.webp。
+        assert image.object_key == f'{folder}/img-{image.image_id}-{expected_revisions[image.image_id]}.webp'
+        assert image.object_key.endswith('.webp') and image.role == 'shot' and image.upload_directory == folder
+    # 仅改标题/博主不改变任何图片对象键；未变图片保持稳定内容键，封面仍叫 cover.webp。
+    same = freeze_album(SnapshotKey(site='site', work_id=draft.id, version=4), draft,
+                        album_settings(), album_origins(draft))
+    assert [img.object_key for img in same.images] == [img.object_key for img in snapshot.images]
+    renamed = draft.model_copy(update={'title': '改标题的相册', 'metadata': {'personIds': ['person-2']}})
+    renamed_snapshot = freeze_album(SnapshotKey(site='site', work_id=draft.id, version=5), renamed,
+                                    album_settings(), album_origins(draft))
+    assert [img.object_key for img in renamed_snapshot.images] == [img.object_key for img in snapshot.images]
+    # 换封面使用新封面自身内容修订子目录，不会提前覆写线上旧封面。
     moved = draft.model_copy(update={'coverIndex': 0})
     changed = freeze_album(SnapshotKey(site='site', work_id=draft.id, version=4), moved,
                            album_settings(), album_origins(draft))
-    assert changed.cover.object_key == f'albums/{draft.id}/v4/cover.webp'
+    assert changed.cover.object_key == f'{folder}/c-{image_revision(uid(950))[:8]}/cover.webp'
     assert changed.cover.image_id == uid(900)
-    assert changed.gallery[0].object_key.startswith(f'albums/{draft.id}/v4/img-{uid(901)}-')
+    assert changed.gallery[0].object_key == f'{folder}/img-{uid(901)}-{image_revision(uid(951))}.webp'
+    assert snapshot.cover.object_key not in {img.object_key for img in changed.images}
     custom = freeze_album(SnapshotKey(site='site', work_id=draft.id, version=3), draft,
                           album_settings(cover=Route(mode='r2', directory='custom', path='images/posts', quality=82)),
                           album_origins(draft))
-    assert custom.cover.object_key == f'images/posts/w-{draft.id}/v3/cover.webp'
-    assert all(image.object_key.startswith(f'images/posts/w-{draft.id}/v3/') for image in custom.images)
+    assert custom.cover.object_key == f'images/posts/w-{draft.id}/c-{cover_revision[:8]}/cover.webp'
+    assert all(image.object_key.startswith(f'images/posts/w-{draft.id}/') for image in custom.images)
 
 
 def test_album_freeze_requires_people_r2_route_and_photo_origins():
@@ -324,7 +340,8 @@ def test_album_publication_publishes_once_and_verifies_readback(monkeypatch):
     assert body['title'] == '冬日相册' and body['description'] == '一组雪景'
     assert body['personIds'] == ['person-1'] and body['coverIndex'] == 1
     assert body['images'] == [img.object_key for img in snapshot.images]
-    assert body['images'][1] == f'albums/{draft.id}/v1/cover.webp'
+    assert body['images'][1] == snapshot.cover.object_key
+    assert re.fullmatch(rf'albums/{draft.id}/c-[0-9a-f]{{8}}/cover\.webp', snapshot.cover.object_key)
     assert body['publishedAt'] == '2099-12-25T02:00:00Z' and body['forceNoindex'] is True
     assert 'categories' not in body and 'tags' not in body
     publish = next(part for part in status.states if part.state.step.kind == 'publish')
@@ -493,8 +510,8 @@ def test_album_preflight_wires_cover_webp_and_requires_r2(monkeypatch):
     assert preflight['canQueue'] is True and preflight['blockers'] == []
     cover = next(image for image in preflight['images'] if image['id'] == 'cover')
     assert cover['position'] is None and cover['mode'] == 'r2'
-    assert cover['objectKey'] == f'albums/{draft.id}/v1/cover.webp'
-    assert any(image['objectKey'].startswith(f'albums/{draft.id}/v1/img-{uid(900)}-') and
+    assert re.fullmatch(rf'albums/{draft.id}/c-[0-9a-f]{{8}}/cover\.webp', cover['objectKey'])
+    assert any(image['objectKey'].startswith(f'albums/{draft.id}/img-{uid(900)}-') and
                image['objectKey'].endswith('.webp') for image in preflight['images'])
     assert preflight['mediaEffects']['siteDraft'] is False and preflight['mediaEffects']['bunnyUpload'] is False
     assert preflight['mediaEffects']['publicRequiresApproval'] is False
@@ -528,6 +545,63 @@ def test_scheduled_publish_time_mismatch_remains_unknown(monkeypatch):
     assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
     assert jobs.status(snapshot.key).by_step(publish_step).state.status == 'unknown'
     assert transport.detail_calls == 0
+
+
+def test_scheduled_future_reconcile_of_existing_album_stays_unknown(monkeypatch):
+    transport = AlbumSiteTransport()
+    transport.lose_after_store = True
+    executor, jobs, _, snapshot, _ = album_executor(monkeypatch, transport)
+    transport.albums[snapshot.source_key] = {
+        'record': {'id': 'album-1', 'sourceKey': snapshot.source_key, 'status': 'published',
+                   'publishedAt': '2099-01-01T00:00:00.000Z', 'imageCount': 1},
+        'body': {},
+    }
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    preflight = jobs.status(snapshot.key).by_step(StepKey(kind='site_preflight'))
+    assert preflight.state.receipt.data['disposition'] == 'managed_album'
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    drain(executor, snapshot.key)
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    assert jobs.status(snapshot.key).published is False
+    assert transport.detail_calls == 0
+
+
+def test_scheduled_future_direct_post_of_existing_album_succeeds(monkeypatch):
+    transport = AlbumSiteTransport()
+    executor, jobs, _, snapshot, _ = album_executor(monkeypatch, transport)
+    transport.albums[snapshot.source_key] = {
+        'record': {'id': 'album-1', 'sourceKey': snapshot.source_key, 'status': 'published',
+                   'publishedAt': '2099-01-01T00:00:00.000Z', 'imageCount': 1},
+        'body': {},
+    }
+    drain(executor, snapshot.key)
+    preflight = jobs.status(snapshot.key).by_step(StepKey(kind='site_preflight'))
+    assert preflight.state.receipt.data['disposition'] == 'managed_album'
+    assert jobs.status(snapshot.key).published is True
+    assert transport.detail_calls == 0
+
+
+def test_managed_album_allows_album_image_put_replay_recovery():
+    draft = album_draft(photos=2, cover_index=1)
+    store = AlbumStore()
+    jobs = JobService(store, store, require_publication_approval=True, require_verified_originals=True,
+                      require_verified_site_preflight=True)
+    snapshot = jobs.confirm('site.example.test', 1, draft, {}, album_settings(image_defaults_revision=0),
+                            photo_origins=album_origins(draft))
+    store.put(snapshot.key, StepState(step=StepKey(kind='site_preflight'), status='succeeded',
+                                      receipt=Receipt(data={'disposition': 'managed_album',
+                                                            'site_work_id': 'album-old',
+                                                            'read_contract': SITE_PREFLIGHT_CONTRACT})))
+    image_step = StepKey(kind='image', subject='cover')
+    store.put(snapshot.key, StepState(step=image_step, status='unknown', attempts=1,
+                                      checkpoint={'phase': 'r2_put'}))
+    jobs.request_recovery(snapshot.key, image_step)
+    claim = jobs.claim(snapshot.key, image_step, lease_seconds=60)
+    assert claim.checkpoint.get('put_requested') is True
+    jobs.checkpoint(claim, {'put_replayed': True})
+    state = jobs.status(snapshot.key).by_step(image_step).state
+    assert state.checkpoint.get('put_replayed') is True
 
 
 def test_album_reconcile_requires_full_people_set(monkeypatch):

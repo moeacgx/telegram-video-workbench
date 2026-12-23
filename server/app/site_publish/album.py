@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from urllib.parse import quote, urlsplit
 
+from ..publish_jobs import StepKey
 from ..publish_jobs.service import SITE_PREFLIGHT_CONTRACT, SITE_WRITE_PHASES, request_digest
 from ..publish_media import MediaResult
 from .draft import DraftOutcomeUnknown, SitePublishInputError, _https, _identifier
@@ -126,7 +127,7 @@ class AlbumPublication:
             if planned is None or actual is None or actual != planned:
                 raise DraftOutcomeUnknown('站点相册定时公开时间与冻结版本不符。')
 
-    def _published(self, snapshot, album_id):
+    def _published(self, snapshot, album_id, *, reconcile=False, preflight_disposition=None):
         row = self._read_source(snapshot)
         if (row is None or _identifier(row.get('id')) != album_id or row.get('status') != 'published'
                 or row.get('imageCount') != len(snapshot.images)):
@@ -139,6 +140,9 @@ class AlbumPublication:
             # 定时公开尚未到期时公开详情接口不可读；脚本接口已核对来源键、ID、图片数与计划时间。
             if planned is None:
                 raise DraftOutcomeUnknown('站点相册定时公开时间与冻结版本不符。')
+            if reconcile and preflight_disposition != 'absent':
+                # 此前已有同来源相册时，未来排期无法证明新版内容已经写入，不能把旧排期当新版成功。
+                raise DraftOutcomeUnknown('此前已有同来源相册，定时公开无法证明新版内容已写入，保持待对账。')
         else:
             self._verify_detail(snapshot, self._detail(album_id), album_id)
         url = self.site.origin + '/album/' + quote(album_id, safe='')
@@ -154,7 +158,7 @@ class AlbumPublication:
         album_id = self._publish_result(snapshot, result)
         return self._published(snapshot, album_id)
 
-    def _reconcile(self, snapshot, claim, save, body, digest):
+    def _reconcile(self, snapshot, claim, save, body, digest, receipts):
         phase = claim.checkpoint.get('phase') == SITE_WRITE_PHASES['publish']
         replayable = (phase and claim.checkpoint.get('request_digest') == digest
                       and replay_authorized(claim))
@@ -175,7 +179,10 @@ class AlbumPublication:
                 return MediaResult('absent', reason='站点请求尚未派发且相册不存在。')
             return MediaResult('unknown', reason='站点暂未返回该相册，稍后继续对账。')
         try:
-            return self._published(snapshot, _identifier(row.get('id')))
+            preflight = receipts.get(StepKey(kind='site_preflight'))
+            disposition = preflight.data.get('disposition') if preflight is not None else None
+            return self._published(snapshot, _identifier(row.get('id')), reconcile=True,
+                                   preflight_disposition=disposition)
         except DraftOutcomeUnknown as exc:
             return MediaResult('unknown', reason=str(exc))
 
@@ -190,5 +197,5 @@ class AlbumPublication:
         body = album_body(snapshot)
         digest = request_digest(snapshot, claim.step, body)
         if claim.action == 'reconcile':
-            return self._reconcile(snapshot, claim, save, body, digest)
+            return self._reconcile(snapshot, claim, save, body, digest, receipts)
         return self._write(snapshot, claim, save)

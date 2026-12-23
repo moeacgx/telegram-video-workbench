@@ -103,9 +103,9 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                   'siteDraft': not album, 'siteDownloads': use_originals,
                                   'publicRequiresApproval': not album}}
 
-    def plan(repo, conn, draft, config, current, version):
+    def plan(repo, conn, draft, config, current):
         if draft.mode == 'album':
-            return album_plan(conn, draft, config, current, version)
+            return album_plan(conn, draft, config, current)
         images, targets, reasons, pending = [], [], [], []
         originals = {}
         try:
@@ -152,7 +152,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         route_blockers = current.image_blockers(tuple(targets), (cover, gallery))
         return originals, images, route_blockers, reasons, pending
 
-    def album_plan(conn, draft, config, current, version):
+    def album_plan(conn, draft, config, current):
         images, targets, reasons, pending = [], [], [], []
         origins = {}
         try:
@@ -180,7 +180,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         if draft.photos and cover_index >= len(draft.photos):
             reasons.append('封面索引超出图片列表范围。')
         if draft.photos:
-            for index, (image, problem) in enumerate(resolve_album_images(draft, config, version)):
+            for index, (image, problem) in enumerate(resolve_album_images(draft, config)):
                 if problem is not None:
                     images.append(problem)
                     reasons.append(problem['blocker'])
@@ -469,7 +469,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         return preview_result(current, [], has_episodes=bool(draft.episodes), use_originals=False,
                                               defaults_revision=revision,
                                               route_blockers=[str(exc)], album=album)
-                    _, images, route_blockers, reasons, pending = plan(repo, conn, draft, config, current, version)
+                    _, images, route_blockers, reasons, pending = plan(repo, conn, draft, config, current)
                     return preview_result(current, images, has_episodes=bool(draft.episodes),
                                           use_originals=bool(config.download_bucket),
                                           defaults_revision=revision, route_blockers=route_blockers, draft_blockers=reasons,
@@ -544,7 +544,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 except ValueError as exc:
                     raise HTTPException(409,str(exc)) from None
                 if album:
-                    _, _, blockers, reasons, pending = plan(repo, conn, draft, config, current, version)
+                    _, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
                     if blockers:
                         raise HTTPException(503, ' '.join(blockers))
                     if reasons or pending:
@@ -596,7 +596,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         r2_resolver.require_delivery_mode(config, True if album else bool(intent and intent['make_public']))
                         if not album and any(not frame.image or (prepared is not None and frame.source not in ('upload', 'photo') and not frame.originId) for frame in draft.frames):
                             raise ValueError('仍有待截帧时间点，请提交后台处理。')
-                        originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current, version)
+                        originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
                         if blockers:
                             raise HTTPException(503, ' '.join(blockers))
                         if reasons or pending:

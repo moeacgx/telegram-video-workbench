@@ -422,9 +422,9 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
                          'position': position, 'mode': route.mode, 'blocker': str(exc)}
 
 
-def resolve_album_images(draft: Draft, settings: Settings, version: int):
+def resolve_album_images(draft: Draft, settings: Settings):
     """解析相册每张图片的公开 R2 路由；相册固定使用封面去向且必须在同一目录。"""
-    root = f'albums/{draft.id}/v{version}'
+    root = f'albums/{draft.id}'
     route = draft.routes.cover if draft.routes and draft.routes.cover else settings.cover
     cover_index = draft.coverIndex if draft.coverIndex is not None else 0
     for index, photo in enumerate(draft.photos):
@@ -438,13 +438,16 @@ def resolve_album_images(draft: Draft, settings: Settings, version: int):
             att_id = attachment_id(photo.image)
             extension = photo.image.rsplit('.', 1)[1]
             follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
-            if follow:
-                prefix = fixed_directory(root)
-            else:
-                prefix = fixed_directory(f'{image_directory(route, draft.id, root, None, follow_work=False)}/v{version}')
+            prefix = (fixed_directory(root) if follow
+                      else fixed_directory(image_directory(route, draft.id, root, None, follow_work=False)))
             quality = route.quality or 82
             revision = sha256(f'{att_id}:{quality}:webp-1'.encode()).hexdigest()[:20]
-            upload_name = 'cover.webp' if role == 'cover' else f'img-{photo.id}-{revision}.webp'
+            if role == 'cover':
+                upload_directory = f'{prefix}/c-{revision[:8]}'
+                upload_name = 'cover.webp'
+            else:
+                upload_directory = prefix
+                upload_name = f'img-{photo.id}-{revision}.webp'
             target = settings.image_targets.get('cover')
             if target is not None:
                 if target.purpose != 'image_write' or target.access != 'public':
@@ -456,14 +459,14 @@ def resolve_album_images(draft: Draft, settings: Settings, version: int):
                 if not bucket or bucket == settings.download_bucket:
                     raise ValueError('请选择独立且可公开读取的 R2 图片桶。')
                 domain = image_domain(settings.image_domain)
-            key = f'{prefix}/{upload_name}'
+            key = f'{upload_directory}/{upload_name}'
             url = f'https://{domain}/' + quote(key, safe='/')
             if len(key.encode()) > 1024 or len(url) > 2048:
                 raise ValueError('R2 图片路径过长。')
             yield FrozenImage(role=role, image_id=photo.id, attachment_id=att_id, extension='webp',
                               position=None if role == 'cover' else index + 1, name=photo.name, mode='r2',
                               directory='work' if follow else 'custom', path_template=route.path,
-                              webp_quality=quality, upload_directory=prefix, upload_name=upload_name,
+                              webp_quality=quality, upload_directory=upload_directory, upload_name=upload_name,
                               bucket=bucket, domain=domain, object_key=key, url=url, storage=target,
                               asset_id=photo.asset), None
         except ValueError as exc:
@@ -494,7 +497,7 @@ def freeze_album(key: SnapshotKey, draft: Draft, settings: Settings,
         raise ValueError('相册最多选择 50 位博主。')
     origins = photo_origins or {}
     images = []
-    for photo, (image, problem) in zip(draft.photos, resolve_album_images(draft, settings, key.version), strict=True):
+    for photo, (image, problem) in zip(draft.photos, resolve_album_images(draft, settings), strict=True):
         if problem is not None:
             raise ValueError(problem['blocker'])
         origin = origins.get(photo.id)
@@ -509,7 +512,7 @@ def freeze_album(key: SnapshotKey, draft: Draft, settings: Settings,
     return FrozenAlbumSnapshot(
         key=key, title=title, description=description, person_ids=tuple(dict.fromkeys(person_ids)),
         published_at=draft.publishedAt, force_noindex=bool(draft.forceNoindex), images=tuple(images),
-        cover_index=cover_index, work_root=f'albums/{key.work_id}/v{key.version}',
+        cover_index=cover_index, work_root=f'albums/{key.work_id}',
         image_account=target.account if target else settings.image_account,
         image_bucket=(r2_bucket(settings.image_bucket) if settings.image_bucket else (cover.bucket if target else None)),
         image_domain=(settings.image_domain if settings.image_domain else (cover.domain if target else None)),
