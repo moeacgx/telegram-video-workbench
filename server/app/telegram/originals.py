@@ -114,7 +114,7 @@ def _target(store, registry, relay, asset_id, verified, *, preview):
     require_distinct_relay(registry, relay)
     if verified is not None and verified.get('relay', relay_channel(relay)) != relay_channel(relay):
         raise CacheConflict('原片核验记录与当前中转频道不符。')
-    if asset.media.kind != 'video':
+    if asset.media.kind not in (('video', 'photo') if preview else ('video',)):
         raise CacheRejected('只有已登记的视频可以进入原片缓存。')
     # 发送回执可归并同一条频道观察。核验后始终沿用已记录的消息位置。
     pinned = verified.get('message_id') if verified else None
@@ -198,6 +198,15 @@ def _source_preview(store, registry, asset, receipts):
     return OriginalTarget(asset, ref.message_id, source.account, source, row['created_at'], document_id)
 
 
+def _message_photo(message):
+    media = getattr(message, 'media', None)
+    if media is not None:
+        photo = getattr(media, 'photo', None) if isinstance(media, types.MessageMediaPhoto) else None
+        return photo if isinstance(photo, types.Photo) else None
+    # Synthetic fixtures may not carry Telethon media wrappers.
+    return None if getattr(message, 'web_preview', None) else getattr(message, 'photo', None)
+
+
 async def preview_document(tg, relay, target, *, bot=False):
     source = target.source
     if source is None:
@@ -220,6 +229,15 @@ async def preview_document(tg, relay, target, *, bot=False):
     # 旧素材未保存源 document_id，采集任务开始后发生过编辑就不能证明仍为同一文档。
     if msg.edit_date and msg.edit_date >= target.collected_after.replace(microsecond=0):
         raise CacheConflict('来源消息在采集后发生过编辑，无法核实原始视频。')
+    if asset.media.kind == 'photo':
+        doc = _message_photo(msg)
+        size = getattr(getattr(msg, 'file', None), 'size', None)
+        if (not doc or type(doc.id) is not int or not doc.id
+                or target.copy_document_id not in (None, doc.id)
+                or msg.grouped_id != (asset.album.group_id if asset.album else None)
+                or (asset.media.size_bytes not in (None, 0) and size != asset.media.size_bytes)):
+            raise CacheConflict('来源图片的标识、大小或相册成员与登记不符。')
+        return doc
     doc = msg.document
     duration = getattr(msg.file, 'duration', None)
     if (not doc or not doc.id or target.copy_document_id not in (None, doc.id)
@@ -283,6 +301,18 @@ async def relay_document(tg, relay, target, *, bot=False):
         raise RelayLocatorMissing('中转消息不可读或与已确认回执不符。')
     if media_rejection(message, peer):
         raise ProtectedOriginal('中转视频受内容保护或定时销毁限制。')
+    if target.asset.media.kind == 'photo':
+        photo = _message_photo(message)
+        forwarded = getattr(message, 'fwd_from', None) or getattr(message, 'reply_to', None)
+        if (photo is None or type(photo.id) is not int or not photo.id
+                or getattr(photo, 'access_hash', None) is None
+                or (target.copy_document_id is not None
+                    and (photo.id != target.copy_document_id or forwarded))):
+            raise CacheRejected('中转图片的类型或标识与登记不符。')
+        size = getattr(getattr(message, 'file', None), 'size', None)
+        if target.asset.media.size_bytes not in (None, 0) and size != target.asset.media.size_bytes:
+            raise CacheRejected('中转图片的类型或字节数与登记不符。')
+        return photo
     document = getattr(message, 'document', None)
     if target.copy_document_id is not None and (getattr(document, 'id', None) != target.copy_document_id
                                                 or message.fwd_from or message.reply_to):

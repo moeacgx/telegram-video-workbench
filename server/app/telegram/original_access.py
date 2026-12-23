@@ -141,6 +141,8 @@ def translate_failures(bot, account=None, db=None):
 
 @asynccontextmanager
 async def read_telegram(relay, target, verified, channel, open_account, *, offset=None, blocks=None, db=None):
+    if target.asset.media.kind != 'video':
+        raise CacheRejected('只有已登记的视频可以预览。')
     bot = channel == 'bot'
     async with AsyncExitStack() as stack:
         with translate_failures(bot, channel, db):

@@ -8,6 +8,7 @@ import {Button,Modal} from './ui';
 import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
+import {cardThumbnail} from './asset-thumbnail-source';
 import type {LibraryCounts} from './persist';
 import {deleteServerDraft,detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
 import {readSession} from './admin-auth';
@@ -335,6 +336,12 @@ function App(){
   const assetStatus=currentAssets?.status??'idle';
   const assetNext=currentAssets?.next??null;
   const assetError=currentAssets?.error??'';
+  const clearRestrictedAssets=()=>{
+    clearTelegramThumbnails();
+    setKnown(new Map());
+    setAssetIds([]);
+    setPicked([]);
+  };
   const remember=(items:ServerAsset[],request:number,onlyMissing=false)=>setKnown(previous=>{
     const next=new Map(previous);
     for(const asset of items){
@@ -371,7 +378,10 @@ function App(){
       if(controller.signal.aborted)return;
       if(page.status==='ok'){
         remember(page.items,request);setAssetIds(page.items.map(item=>item.id));setAssetView({key:assetKey,next:page.next,status:'ready',error:'',counts:page.counts});
-      }else setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+      }else{
+        if(page.status==='auth_required'||page.status==='auth_not_configured')clearRestrictedAssets();
+        setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+      }
     });
     return ()=>controller.abort();
   },[signedIn,filterKey,assetKey,page]);
@@ -387,7 +397,10 @@ function App(){
     if(page.status==='ok'){
       remember(page.items,request);setAssetIds(ids=>[...new Set([...ids,...page.items.map(item=>item.id)])]);
       setAssetView({key:assetKey,next:page.next,status:'ready',error:'',counts:page.counts});
-    }else setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+    }else{
+      if(page.status==='auth_required'||page.status==='auth_not_configured')clearRestrictedAssets();
+      setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+    }
   };
 
   useEffect(()=>{if(!target||!draft)return;const key=targetKey(target);setDrafts(m=>m[key]===draft?m:{...m,[key]:draft})},[draft,target]);
@@ -769,12 +782,14 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
       :visible.length?<ul className="grid" data-testid="assets">{visible.map(it=>{
         const on=picked.includes(it.id);
         const cache=cacheState(it.id);
+        const thumb=cardThumbnail(it);
         return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
           <div className="card-media">
             <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
               aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
-              {it.mediaKind==='photo'?<span className="thumb-blank"><Images size={24}/></span>:
-                it.real?<TelegramThumbnail assetId={it.id}/>:it.still?<img src={it.still} alt="" loading="lazy"/>:<span className="thumb-blank"><Film size={24}/></span>}
+              {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
+                thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
+                <span className="thumb-blank">{thumb.photo?<Images size={24}/>:<Film size={24}/>}</span>}
               {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
             </button>
             <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>

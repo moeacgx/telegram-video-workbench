@@ -119,6 +119,7 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
         first&&last&&Number(first)>Number(last)))throw Error('请填写从小到大的有效消息范围。');
       const result=await sourceApi.save({account,peer:chosen.peer,name:chosen.name,revision:editing?.revision??0,topic:chosen.forum?topic:undefined,
         relay:target.peer,applicationRevision:chosen.applicationRevision!});
+      clearTelegramThumbnails();
       setOpened(false);reload(n=>n+1);props.reloadSources();
       if(collect){
         const q=new URLSearchParams({source:result.id,account});
