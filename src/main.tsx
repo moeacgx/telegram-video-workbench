@@ -336,6 +336,12 @@ function App(){
   const assetStatus=currentAssets?.status??'idle';
   const assetNext=currentAssets?.next??null;
   const assetError=currentAssets?.error??'';
+  const clearRestrictedAssets=()=>{
+    clearTelegramThumbnails();
+    setKnown(new Map());
+    setAssetIds([]);
+    setPicked([]);
+  };
   const remember=(items:ServerAsset[],request:number,onlyMissing=false)=>setKnown(previous=>{
     const next=new Map(previous);
     for(const asset of items){
@@ -372,7 +378,10 @@ function App(){
       if(controller.signal.aborted)return;
       if(page.status==='ok'){
         remember(page.items,request);setAssetIds(page.items.map(item=>item.id));setAssetView({key:assetKey,next:page.next,status:'ready',error:'',counts:page.counts});
-      }else setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+      }else{
+        if(page.status==='auth_required'||page.status==='auth_not_configured')clearRestrictedAssets();
+        setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+      }
     });
     return ()=>controller.abort();
   },[signedIn,filterKey,assetKey,page]);
@@ -388,7 +397,10 @@ function App(){
     if(page.status==='ok'){
       remember(page.items,request);setAssetIds(ids=>[...new Set([...ids,...page.items.map(item=>item.id)])]);
       setAssetView({key:assetKey,next:page.next,status:'ready',error:'',counts:page.counts});
-    }else setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+    }else{
+      if(page.status==='auth_required'||page.status==='auth_not_configured')clearRestrictedAssets();
+      setAssetView({key:assetKey,next:null,status:page.status,error:page.message});
+    }
   };
 
   useEffect(()=>{if(!target||!draft)return;const key=targetKey(target);setDrafts(m=>m[key]===draft?m:{...m,[key]:draft})},[draft,target]);

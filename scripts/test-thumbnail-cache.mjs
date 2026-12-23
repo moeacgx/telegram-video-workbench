@@ -42,6 +42,28 @@ test('缓存超过上限时淘汰最旧的未使用条目，保留活跃条目',
   assert.equal(entries.has('/api/telegram/thumbnails/assets/0'), false);
 });
 
+test('滚出视口释放订阅后，超过上限的旧条目可被正常淘汰', () => {
+  clear();
+  const key = '/api/telegram/thumbnails/assets/released';
+  const released = createThumbnailEntry();
+  released.url = 'blob:released';
+  entries.set(key, released);
+  const update = () => {};
+  released.users.add(update);
+  releaseThumbnail(key, released, update);
+  assert.equal(entries.get(key), released);
+  assert.equal(released.users.size, 0);
+  for (let i = 0; i < MAX_CACHED_THUMBNAILS; i++) {
+    const active = createThumbnailEntry();
+    active.url = `blob:active-${i}`;
+    active.users.add(() => {});
+    entries.set(`/api/telegram/thumbnails/assets/active-${i}`, active);
+  }
+  trimThumbnails();
+  assert.equal(entries.has(key), false);
+  assert.equal(entries.size, MAX_CACHED_THUMBNAILS);
+});
+
 test('最近使用的条目不会被先淘汰，清空缓存时撤销 blob 并移除条目', () => {
   clear();
   const key = '/api/telegram/thumbnails/assets/recent';

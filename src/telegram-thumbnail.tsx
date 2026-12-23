@@ -165,10 +165,9 @@ export function useTelegramPoster(assetId?: string,trace?:PlaybackTrace) {
 export function TelegramThumbnail(props: Target & {className?: string; size?: number}) {
   const ref = useRef<HTMLSpanElement>(null);
   const target = path(props);
-  const cached = target ? entries.get(target)?.url : undefined;
   const [visible, setVisible] = useState(false);
   const [failed, setFailed] = useState<string>();
-  const url = useImage(visible || cached ? target : '');
+  const url = useImage(visible ? target : '');
   useEffect(() => {
     if (!ref.current || typeof IntersectionObserver === 'undefined') {
       setVisible(true);
