@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -41,6 +41,7 @@ from .telegram.original_access import ChannelChoice, OriginalAccess, PgChannelCh
 from .telegram.originals import configured_account, original_target, preview_target, relay_channel
 from .telegram.runtime import authorized_user, enabled
 from .telegram.worker_api import intake_worker_status, worker_router
+from .telegram.listen import listen_router
 from .telegram.thumbnails import Thumbnails
 from .telegram_sources_api import sources_router, SourceStore
 from .connection_settings import RequestSettings, ServiceStore, connection_router, effective
@@ -214,13 +215,15 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
         return str(origin.id), attachment_url(attachment['id'], attachment['media_type'])
 
     if topics is None:
-        topics = TopicService(read=lambda source: read_telegram_topics(source, lambda account: authorized_user(db, account)))
+        topics = TopicService(read=lambda source: read_telegram_topics(
+            source, lambda account: authorized_user(db, account), db=db))
 
     source_store = SourceStore(db)
     if persistent:
         telegram_application.loader=lambda:telegram_application.load(db)
     app.include_router(sources_router(db, sources, auth.require, source_store,
                                       invalidate=lambda: topics.clear() if topics is not None else None))
+    app.include_router(listen_router(db, sources, auth.require))
     services=ServiceStore(db)
     active=RequestSettings(settings)
     app.include_router(connection_router(services,auth.require,settings))
@@ -364,6 +367,31 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
         return payload(slot, *saved)
+
+    @app.delete('/api/drafts/{slot}', status_code=204)
+    def delete_draft(slot: str, request: Request, draft_id: uuid.UUID = Query(alias='draftId'),
+                     version: int = Query(ge=1)):
+        require_operator(request)
+        valid_slot(slot)
+        with db() as conn:
+            try:
+                with conn.transaction():
+                    row = conn.execute('SELECT id, version FROM drafts WHERE slot = %s FOR UPDATE NOWAIT', (slot,)).fetchone()
+                    if row is None:
+                        raise HTTPException(404, '没有这份草稿')
+                    if row['id'] != draft_id or row['version'] != version:
+                        raise HTTPException(409, '草稿已变化，请重新打开后再删除。')
+                    used = conn.execute(
+                        'SELECT EXISTS (SELECT 1 FROM publish_preparations WHERE work_id = %s) '
+                        'OR EXISTS (SELECT 1 FROM publish_jobs WHERE work_id = %s) AS used',
+                        (row['id'], row['id']),
+                    ).fetchone()['used']
+                    if used:
+                        raise HTTPException(409, '这份草稿已有发布任务或记录，不能删除。')
+                    conn.execute('DELETE FROM drafts WHERE id = %s', (row['id'],))
+            except psycopg.errors.LockNotAvailable:
+                raise HTTPException(409, '草稿正在保存或处理中，请稍后重试。') from None
+        return Response(status_code=204)
 
     # ---- assets: listing, operator session, fields, and preview by asset UUID.
     store_kind = 'memory' if stores is not None else 'postgres'

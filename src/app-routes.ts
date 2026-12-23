@@ -9,7 +9,7 @@ export const titles={
 export type PageId=keyof typeof titles;
 export function rememberPage(previous:Partial<Record<PageId,string>>,hash:string){
   const {page,query}=resolveRoute(hash);
-  const allowed=['batch','source','dimension','topic','q','slot','work','version','site','received','state','first','last','start','end',...(page==='sources'?['account']:[]),...(page==='tasks'?['returnScope','recovery']:[])];
+  const allowed=['batch','source','dimension','topic','q','slot','work','version','site','received','state','first','last','start','end','at',...(page==='sources'?['account']:[]),...(page==='tasks'?['returnScope','recovery']:[])];
   const saved=new URLSearchParams([...query].filter(([key])=>allowed.includes(key)));
   return {...previous,[page]:saved.toString()};
 }

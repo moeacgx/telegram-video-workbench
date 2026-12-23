@@ -31,6 +31,7 @@ MAX_PAGES = 20
 CACHE_TTL_SECONDS = 300
 SOURCES_VAR = 'WVB_SOURCES'
 SOURCES_FILE_VAR = 'WVB_SOURCES_FILE'
+ORDINARY_CHAT_OFFSET = 1 << 62
 
 
 class SourceConfigError(RuntimeError):
@@ -58,6 +59,44 @@ class Source:
     @property
     def group_id(self) -> int:
         return self.peer
+
+
+def ordinary_group(kind: str, forum: bool, peer: int | str | None) -> bool:
+    """Telegram basic groups have per-account message ID spaces."""
+    try:
+        value = int(peer) if peer is not None else 0
+    except (TypeError, ValueError):
+        return False
+    if kind != 'group' or forum or value >= 0:
+        return False
+    from telethon import types, utils
+    _, peer_type = utils.resolve_id(value)
+    return peer_type is types.PeerChat
+
+
+def is_ordinary_group(source: Source) -> bool:
+    return ordinary_group(source.kind, source.forum, source.peer)
+
+
+def raw_peer_id(peer: int) -> int:
+    value = int(peer)
+    if value >= 0:
+        return value
+    if value <= -1_000_000_000_001:
+        return -value - 1_000_000_000_000
+    return -value
+
+
+def source_chat_key(kind: str, forum: bool, peer: int | str) -> int:
+    """Canonical chat identity: ordinary groups use their own ID namespace."""
+    value = int(peer)
+    raw = raw_peer_id(value)
+    return raw + ORDINARY_CHAT_OFFSET if ordinary_group(kind, forum, value) else raw
+
+
+def asset_chat_key(chat_id: int, account: str | None) -> int:
+    raw = int(chat_id)
+    return raw + ORDINARY_CHAT_OFFSET if account else raw
 
 
 @dataclass(frozen=True)
@@ -281,10 +320,20 @@ def _source_from_json(raw: object, index: int) -> Source:
         allow_copy = raw.get('allowCopy', False)
         if not isinstance(allow_copy, bool):
             raise SourceConfigError(f'来源 {raw.get("id")!r} 的 allowCopy 须为 true 或 false')
+        forum = bool(raw.get('forum', False))
+        peer = int(raw['peer'])
+        if kind == 'group' and not forum and peer > 0:
+            # A positive integer cannot distinguish a basic group (types.Chat)
+            # from a non-forum supergroup (types.Channel). Both trade message
+            # IDs differently, so ordinary groups must use their negative
+            # marked ID (`-<chat_id>`) explicitly in deployment config.
+            raise SourceConfigError(
+                f'来源 {raw.get("id")!r} 的群组 peer 须使用负数标记 ID'
+                '（普通群 -群ID，超级群 -100…），不能使用正整数原始 ID')
         source = Source(
             id=str(raw['id']), kind=kind, name=str(raw.get('name') or raw['id']),
-            peer=int(raw['peer']), account=(str(raw['account']) if raw.get('account') else None),
-            forum=bool(raw.get('forum', False)), allow_copy_media=allow_copy,
+            peer=peer, account=(str(raw['account']) if raw.get('account') else None),
+            forum=forum, allow_copy_media=allow_copy,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise SourceConfigError(f'来源配置第 {index + 1} 项不完整：{exc}') from None
@@ -318,6 +367,15 @@ def load_sources(env: Mapping[str, str] | None = None, *, base: Path | None = No
     ids = [s.id for s in sources]
     if len(set(ids)) != len(ids):
         raise SourceConfigError('来源 ID 重复')
+    ordinary_accounts: dict[int, str] = {}
+    for source in sources:
+        if is_ordinary_group(source):
+            chat = source.peer if source.peer > 0 else -source.peer
+            account = source.account or ''
+            previous = ordinary_accounts.get(chat)
+            if previous is not None and previous != account:
+                raise SourceConfigError('同一普通群只能绑定一个读取账号')
+            ordinary_accounts[chat] = account
     return sources
 
 
@@ -327,11 +385,10 @@ class SourceRegistry:
         self._sources = {s.id: s for s in sources}
 
     def refresh(self, rows):
-        from .intake import raw_chat_id
         sources = {s.id:s for s in self.fixed}
-        peers = {raw_chat_id(s.peer) for s in self.fixed}
+        peers = {source_chat_key(s.kind, s.forum, s.peer) for s in self.fixed}
         for source, _ in rows:
-            if raw_chat_id(source.peer) not in peers:
+            if source_chat_key(source.kind, source.forum, source.peer) not in peers:
                 sources.setdefault(source.id, source)
         self._sources = sources
 
@@ -399,10 +456,16 @@ class TelethonTopicFetcher:
         return Page(topics, next_cursor)
 
 
-async def read_telegram_topics(source, user):
+async def read_telegram_topics(source, user, *, db=None):
     from fastapi import HTTPException
     from telethon import errors
 
+    if db is not None:
+        from .telegram.listen import flood_wait_remaining
+        remaining = flood_wait_remaining(source.account, db=db)
+        if remaining > 0:
+            raise RateLimited('该账号正在等待 Telegram 限流恢复，请稍后重试。',
+                              retry_after=max(1, int(remaining) + 1))
     try:
         async with asyncio.timeout(25), user(source.account) as tg:
             group = await resolve_source(tg, source)
@@ -414,7 +477,15 @@ async def read_telegram_topics(source, user):
     except SourceDenied as exc:
         raise NoPermission(str(exc)) from None
     except errors.FloodWaitError as exc:
+        if db is not None:
+            from .telegram.listen import record_flood_wait
+            record_flood_wait(source.account, exc.seconds, db=db)
         raise RateLimited(f'读取话题被限流，请等待 {exc.seconds} 秒后重试。', retry_after=exc.seconds) from None
+    except RateLimited as exc:
+        if db is not None and source.account:
+            from .telegram.listen import record_flood_wait
+            record_flood_wait(source.account, exc.retry_after or 0, db=db)
+        raise
     except AccountBusy as exc:
         raise TopicError(str(exc)) from None
     except (HTTPException, errors.RPCError, TimeoutError, OSError):

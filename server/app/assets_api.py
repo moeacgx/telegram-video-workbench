@@ -42,7 +42,7 @@ from .field_rules.catalog import (
     check_date,
 )
 from .frames import NoFrameError, frame_jpeg
-from .intake import Asset, IntakeStore, PgIntakeStore, raw_chat_id
+from .intake import Asset, IntakeStore, PgIntakeStore
 from .intake.store import AssetQuery, ListedAsset
 from .media_preview import COMPATIBILITY_PATH, PreviewMedia, create_preview_router
 from .media_preview.compatibility import CompatibilityPreviews
@@ -51,7 +51,7 @@ from .media_preview.original import (OriginalContent, OriginalDamaged, OriginalE
 from .media_preview.retention import ORIGINAL_CACHE_BYTES, PROXY_CACHE_BYTES, cache_quota
 from .telegram.jobs import PgOriginalJobs
 from .telegram.inbox import PgInbox
-from .topics import Source, SourceRegistry
+from .topics import Source, SourceRegistry, asset_chat_key, source_chat_key
 
 COOKIE = 'wvb_operator'
 AUTH_HEADER = 'X-WVB-Auth'
@@ -246,16 +246,19 @@ class SourceIndex:
         self.registry = registry
 
     def of(self, asset: Asset) -> Source | None:
-        if not asset.ref:return None
-        candidates=[s for s in self.registry.all() if raw_chat_id(s.peer)==asset.ref.chat_id and
+        if asset.source_conflict or not asset.ref:return None
+        key = asset_chat_key(asset.ref.chat_id, asset.ref.account)
+        candidates=[s for s in self.registry.all() if source_chat_key(s.kind,s.forum,s.peer)==key and
                     (s.topic_id in (None,'all') or s.topic_id==str(asset.ref.topic_id))]
         return next((s for s in candidates if s.topic_id==str(asset.ref.topic_id)),candidates[0] if candidates else None)
 
     def chats(self, kind: str) -> tuple[int, ...]:
-        return tuple(raw_chat_id(s.peer) for s in self.registry.all() if s.kind == kind)
+        return tuple(source_chat_key(s.kind,s.forum,s.peer) for s in self.registry.all() if s.kind == kind)
 
     def unreadable(self, asset: Asset) -> str | None:
         """来源采集依赖来源授权。私聊和中转投片通过各自的入口授权。"""
+        if asset.source_conflict:
+            return '这条素材的历史来源聊天类型存在冲突，请先在素材库核实并移除后再处理。'
         if asset.origin == 'source' and self.of(asset) is None:
             return '这条素材的来源已不在服务端授权配置中，不能读取原片。'
         return None
@@ -278,6 +281,9 @@ def asset_json(item: ListedAsset, sources: SourceIndex, title: TitleState | None
         'sourceKind': source.kind if source else None,
         'groupId': str(a.ref.chat_id) if a.ref else None,
         'topicId': str(a.ref.topic_id) if a.ref and a.ref.topic_id else None,
+        'topicName': (source.topic_name if source and source.topic_id not in (None, 'all')
+                      and a.ref and str(source.topic_id) == str(a.ref.topic_id) else None),
+        'messageId': a.ref.message_id if a.ref else None,
         'album': {'groupId': str(a.album.group_id), 'index': a.album.index, 'size': a.album.size} if a.album else None,
         'media': {'kind': a.media.kind, 'fileName': a.media.file_name, 'sizeBytes': a.media.size_bytes,
                   'durationMs': a.media.duration_ms, 'caption': a.media.caption},
@@ -706,7 +712,7 @@ def create_assets_router(w: AssetsWiring) -> APIRouter:
                 raise HTTPException(422, f'来源 {source} 不是{"频道" if dimension == "channel" else "群组"}')
             if topic and found.kind != 'group':
                 raise HTTPException(422, '频道没有论坛话题')
-            chats = (raw_chat_id(found.peer),)
+            chats = (source_chat_key(found.kind, found.forum, found.peer),)
         elif topic:
             raise HTTPException(422, '按话题筛选必须先选定所属的群')
         elif dimension != 'all':

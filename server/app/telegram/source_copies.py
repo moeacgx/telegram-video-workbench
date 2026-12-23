@@ -73,6 +73,9 @@ async def send_copies(client, relay, members):
     try:
         return await _receipts(client, peer, members, media, updates)
     except Exception as exc:
+        if type(exc).__name__ == 'FloodWaitError':
+            exc.post_send = True
+            raise
         return [Sent('unknown', error=f'独立副本回执核对失败：{type(exc).__name__}', ticket=ticket)
                 for ticket, _ in members]
 

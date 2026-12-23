@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Iterable, Sequence
 
@@ -27,6 +28,10 @@ class NotAuthorized(PermissionError):
 
 class IntakeUnavailable(RuntimeError):
     """需要的传输适配器没有注入。"""
+
+
+class BatchYield(RuntimeError):
+    """Yield a long collection after a complete batch so the worker can reschedule."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +108,12 @@ class IntakeService:
         try:
             found = await lookup(receipt)
         except Exception as exc:  # noqa: BLE001 — 核对失败仍是未知，记下原因，不重发
+            if type(exc).__name__ == 'FloodWaitError':
+                # Reconcile only read the relay after a send. Preserve the
+                # receipt as retryable instead of treating this as a pre-send
+                # auto-listen deferral that could drop an already started send.
+                exc.post_send = True
+                raise
             if receipt.status == 'unknown' or receipt.attempt_started:
                 return self.store.settle(receipt.id, 'unknown', error=f'核对失败：{type(exc).__name__}: {exc}')
             return receipt
@@ -126,6 +137,9 @@ class IntakeService:
             claimed = self.store.claim(receipt.id)
             if claimed is not None:
                 return claimed, True
+            other = self.store.other_delivery(receipt.asset_id, exclude=receipt.id)
+            if other is not None:
+                return other, False
             receipt = self.store.receipt(receipt.key) or receipt
         return receipt, False
 
@@ -138,6 +152,8 @@ class IntakeService:
         for message in messages:
             if message.ref.chat_id != policy.chat_id:
                 raise NotAuthorized(f'消息 {message.ref} 不属于授权来源 {policy.chat_id}')
+            if policy.ordinary_group and message.ref.account != policy.account:
+                raise NotAuthorized(f'消息 {message.ref} 不属于当前来源账号')
             if policy.kind == 'channel' and message.ref.topic_id is not None:
                 raise ValueError(f'频道消息 {message.ref} 不能带话题')
             if policy.topic_id is not None and message.ref.topic_id != policy.topic_id:
@@ -148,6 +164,8 @@ class IntakeService:
         try:
             answers = list(await self.source.forward(account, refs))
         except Exception as exc:  # noqa: BLE001 — 认得出的拒绝按类记，其余都是结果未知
+            if type(exc).__name__ == 'FloodWaitError':
+                raise
             return [failed(exc)] * len(refs)
         if len(answers) != len(refs) or not all(isinstance(a, Sent) for a in answers):
             note = f'适配器返回 {len(answers)} 条结果，请求了 {len(refs)} 条：无法逐成员对应'
@@ -159,8 +177,9 @@ class IntakeService:
         asset = self.store.asset(forward.asset_id)
         if decision != 'resend':
             return Result(asset, forward, duplicate=False, decision=decision)
+        generation = asset.generation if asset is not None else 0
         reg = self.store.register(NewAsset(origin='source', media=message.media, ref=message.ref, album=message.album),
-                                  'resend', resend_key(message.ref))
+                                  'resend', resend_key(message.ref, generation))
         receipt, own = await self._prepare(
             reg.receipt, reg.fresh, lambda r: self.source.lookup(account, message.ref, r))
         marker = self.resend_marker(message.ref) if own and self.resend_marker else None
@@ -169,6 +188,13 @@ class IntakeService:
         try:
             sent = await self.source.resend(account, message.ref, message.media)
         except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ == 'FloodWaitError':
+                try:
+                    self.store.settle(receipt.id, 'absent',
+                                      error=f'Telegram 限流，请等待 {getattr(exc, "seconds", 0)} 秒。')
+                except Exception:
+                    pass
+                raise
             sent = failed(exc)
         receipt = self._settle(receipt, sent)
         # 补发只做一次：补发本身再报「形式不支持」也不会再补。
@@ -176,7 +202,8 @@ class IntakeService:
                       decision=decide(sent.outcome, allow_copy_media=policy.allow_copy_media, already_resent=True))
 
     async def collect(self, policy: SourcePolicy, messages: Sequence[SourceMessage], *,
-                       on_result: Callable[[Result], None] | None = None, copies=None) -> list[Result]:
+                       on_result: Callable[[Result], None] | None = None, copies=None,
+                       should_yield: Callable[[], bool] | None = None) -> list[Result]:
         """采集一批授权来源消息。返回结果按实际处理顺序（相册按成员序号）。"""
         account = self._authorize(policy, messages)
         batches = _batches(messages)
@@ -189,11 +216,19 @@ class IntakeService:
                 return self.store.register_copy(new, copies[m.ref.message_id])
             return self.store.register(new, 'forward', forward_key(m.ref), reuse_delivered=True)
 
-        regs = {(m.ref.chat_id, m.ref.message_id): register(m) for batch in batches for m in batch}
-        results: list[Result] = []
+        regs = {}
+        registered = 0
         for batch in batches:
+            for m in batch:
+                regs[(m.ref.chat_id, m.ref.message_id)] = register(m)
+                registered += 1
+                if registered % 25 == 0:
+                    await asyncio.sleep(0)
+        results: list[Result] = []
+        for batch_index, batch in enumerate(batches):
             done: dict[tuple[int, int], Result] = {}
             to_send: list[tuple[SourceMessage, Receipt]] = []
+            progressed = False
             for m in batch:
                 reg = regs[(m.ref.chat_id, m.ref.message_id)]
                 if m.ref.message_id in copies:
@@ -201,12 +236,19 @@ class IntakeService:
                     receipt = reg.receipt
                     if receipt.attempt_started and receipt.status in ('pending', 'unknown'):
                         receipt = await self.reconcile(receipt.key, policy=policy)
+                    if receipt.status == 'absent':
+                        plan = copies[m.ref.message_id]
+                        claimed = self.store.claim(receipt.id, generation=int(plan['generation']),
+                                                   asset_id=reg.asset.id)
+                        if claimed is not None:
+                            receipt = claimed
                     if receipt.status == 'pending' and not receipt.attempt_started:
                         to_send.append((m, receipt))
                     else:
                         done[(m.ref.chat_id, m.ref.message_id)] = Result(reg.asset, receipt, duplicate=True)
                     continue
-                if reg.asset.trashed or reg.receipt.key != forward_key(m.ref):  # 已经经由私聊或频道送达/在途，不再转发一份
+                if (reg.asset.trashed
+                        or reg.receipt.key != forward_key(m.ref, reg.asset.generation)):  # 已经经由私聊或频道送达/在途，不再转发一份
                     done[(m.ref.chat_id, m.ref.message_id)] = Result(reg.asset, reg.receipt, duplicate=True)
                     continue
                 receipt, own = await self._prepare(
@@ -226,6 +268,7 @@ class IntakeService:
                     done[key] = Result(regs[key].asset, receipt, duplicate=True)
                 to_send = []
             if to_send:
+                progressed = True
                 tickets = None
                 prepare = getattr(self.source, 'prepare_forward', None)
                 if prepare is not None:
@@ -233,6 +276,13 @@ class IntakeService:
                         markers = await prepare(account, [m.ref for m, _ in to_send])
                         tickets = {receipt.id: markers[m.ref] for m, receipt in to_send}
                     except Exception as exc:
+                        if type(exc).__name__ == 'FloodWaitError':
+                            if on_result is not None:
+                                for m, receipt in to_send:
+                                    key = (m.ref.chat_id, m.ref.message_id)
+                                    current = self.store.receipt(receipt.key) or receipt
+                                    on_result(Result(regs[key].asset, current, duplicate=False))
+                            raise
                         for m, receipt in to_send:
                             key = (m.ref.chat_id, m.ref.message_id)
                             settled = self._settle(receipt, failed(exc))
@@ -249,7 +299,26 @@ class IntakeService:
                     else:
                         current = self.store.receipt(receipt.key) or receipt
                         done[key] = Result(regs[key].asset, current, duplicate=True)
-                answers = await self._forward(account, [m.ref for m, _ in sending]) if sending else []
+                try:
+                    answers = await self._forward(account, [m.ref for m, _ in sending]) if sending else []
+                except Exception as exc:
+                    if type(exc).__name__ == 'FloodWaitError':
+                        if getattr(exc, 'post_send', False):
+                            if on_result is not None:
+                                for m, receipt in sending:
+                                    key = (m.ref.chat_id, m.ref.message_id)
+                                    current = self.store.receipt(receipt.key) or receipt
+                                    on_result(Result(regs[key].asset, current, duplicate=False))
+                            raise
+                        delay = getattr(exc, 'seconds', 0)
+                        for _, receipt in sending:
+                            try:
+                                self.store.settle(receipt.id, 'absent',
+                                                  error=f'Telegram 限流，请等待 {delay} 秒。')
+                            except Exception:
+                                pass
+                        raise
+                    raise
                 for (m, receipt), sent in zip(sending, answers):
                     settled = self._settle(receipt, sent)
                     asset = regs[(m.ref.chat_id, m.ref.message_id)].asset
@@ -267,12 +336,15 @@ class IntakeService:
                 done.update({(result.asset.ref.chat_id, result.asset.ref.message_id): result for result in resent})
             for m in batch:
                 result = done[(m.ref.chat_id, m.ref.message_id)]
-                if len(batch) == 1 and not result.asset.generation and not result.asset.trashed and ((result.receipt.lane == 'forward' and result.receipt.status == 'unsupported_form')
+                if len(batch) == 1 and not result.asset.trashed and ((result.receipt.lane == 'forward' and result.receipt.status == 'unsupported_form')
                                         or result.receipt.lane == 'resend'):
                     result = await self._resend(account, policy, m, result.receipt)
                 results.append(result)
                 if on_result is not None:
                     on_result(result)
+            if (progressed and should_yield is not None and batch_index + 1 < len(batches)
+                    and should_yield()):
+                raise BatchYield()
         return results
 
     async def _resend_album(self, account: str, batch: Sequence[SourceMessage]) -> list[Result]:
@@ -298,6 +370,14 @@ class IntakeService:
             if len(answers) != len(batch) or not all(isinstance(answer, Sent) for answer in answers):
                 answers = [Sent('unknown', error='补发相册回执无法逐成员对应。')] * len(batch)
         except Exception as exc:
+            if type(exc).__name__ == 'FloodWaitError':
+                for _, _, receipt, _ in pending:
+                    try:
+                        self.store.settle(receipt.id, 'absent',
+                                          error=f'Telegram 限流，请等待 {getattr(exc, "seconds", 0)} 秒。')
+                    except Exception:
+                        pass
+                raise
             answers = [failed(exc)] * len(batch)
         return [Result(asset, self._settle(receipt, sent), duplicate=False,
                        decision=decide(sent.outcome, allow_copy_media=True, already_resent=True))

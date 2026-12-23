@@ -43,6 +43,8 @@ export function TelegramAccountsPage({onAccountsChanged=()=>{}}:{onAccountsChang
   }
   const linked=!!target&&(target.sources.length>0||target.defaultAccount);
   const queued=target?.jobs.filter(job=>!job.active).length??0;
+  const deferred=target?.deferred??0;
+  const pending=queued+deferred;
   return <div className="route-form telegram-accounts-page">
     <div className="telegram-accounts-toolbar"><h2>Telegram 账号</h2><div className="telegram-form-actions">
       <TelegramLogin key={revision} autoOpen={revision===0&&initialAutoOpen} onSignedIn={()=>{onAccountsChanged();refresh()}}/>
@@ -78,13 +80,15 @@ export function TelegramAccountsPage({onAccountsChanged=()=>{}}:{onAccountsChang
         {target.sources.length>0&&<div><strong>关联来源</strong><ul>{target.sources.map(source=><li key={source.id}>{source.name}{source.fixed?'（由部署管理）':''}</li>)}</ul><a href="#/sources">先改绑来源</a></div>}
         {target.defaultAccount&&<p>此账号是中转默认读取用户。解除后不自动换号；中转历史核对暂停，依赖此账号的原片可能暂不可读。</p>}
         {target.jobs.length>0&&<p>有 {queued} 项待处理或待核对、{target.jobs.length-queued} 项执行中任务。<a href="#/tasks">查看任务</a></p>}
+        {deferred>0&&<p>有 {deferred} 条延迟监听消息等待补采；停止后不再自动投递，但监听游标已越过这些消息。</p>}
+        {!!target.listenReset?.length&&<div><strong>将重置的监听设置</strong><ul>{target.listenReset.map(item=><li key={`${item.chat}-${item.topic}`}>{item.chatName||`聊天 ${item.chat}`} · {item.topic===0?'全群监听':`话题 ${item.topic}`}：{item.mode==='on'?'开启':item.mode==='off'?'关闭':'继承'}{item.resetTo&&item.resetTo!==item.mode?` → ${item.resetTo==='off'?'关闭':'继承'}`:''}</li>)}</ul><small>这些监听开关和监听进度会随账号移除被清除，手动采集记录会保留；确认前若设置变化，需要重新读取账号。</small></div>}
         {target.blockers.map(blocker=><p key={blocker.message} role="status">{blocker.message} <a href={blocker.href} onClick={()=>{if(blocker.href.includes('settings=original')){setSecondary(true);setTarget(null)}}}>{blocker.label}</a></p>)}
         {linked&&!target.blockers.length&&<label className="telegram-removal-choice"><input type="checkbox" checked={detach} disabled={removing} onChange={e=>setDetach(e.target.checked)}/>确认解除网页来源绑定及默认读取选择，保留来源定义，稍后可重新登录或改绑</label>}
-        {!!queued&&!target.blockers.length&&<label className="telegram-removal-choice"><input type="checkbox" checked={stopQueued} disabled={removing} onChange={e=>setStopQueued(e.target.checked)}/>停止该账号未完成任务，不再自动投递；保留任务结果和回执，未知结果仍需核对</label>}
+        {!!pending&&!target.blockers.length&&<label className="telegram-removal-choice"><input type="checkbox" checked={stopQueued} disabled={removing} onChange={e=>setStopQueued(e.target.checked)}/>停止该账号未完成任务和延迟监听补采，不再自动投递；保留任务结果和回执，未知结果仍需核对</label>}
         {removeError&&<p role="alert">{removeError} <a href="#/settings/telegram">应用设置</a></p>}
         <div className="telegram-form-actions"><Button disabled={removing} onClick={()=>setTarget(null)}>取消</Button>
           <Button disabled={removing||loading} onClick={()=>{setTarget(null);refresh()}}>重读关联</Button>
-          <Button className="telegram-account-delete" disabled={removing||!!target.blockers.length||(linked&&!detach)||(!!queued&&!stopQueued)} onClick={()=>void remove()}>{removing?'正在移除…':'确认移除'}</Button></div>
+          <Button className="telegram-account-delete" disabled={removing||!!target.blockers.length||(linked&&!detach)||(!!pending&&!stopQueued)} onClick={()=>void remove()}>{removing?'正在移除…':'确认移除'}</Button></div>
       </div>}
     </Modal>
   </div>;

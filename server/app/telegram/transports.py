@@ -4,7 +4,7 @@ from pathlib import Path
 
 from telethon import types, utils
 
-from ..intake.model import Lookup, Sent
+from ..intake.model import Lookup, Sent, same_chat_identity
 from ..intake.transport import classify
 from .protection import CONTENT_PROTECTED, media_rejection
 from .runtime import source_topic
@@ -99,6 +99,8 @@ class TelethonSourceTransport:
             members = [self.copies.pop(ref) for ref in refs]
             return await send_copies(self.client, self.relay, members)
         except Exception as exc:
+            if type(exc).__name__ == 'FloodWaitError':
+                raise
             return [failure(exc) for _ in refs]
 
     async def resend_batch(self, account, members):
@@ -145,6 +147,8 @@ class TelethonSourceTransport:
                     return [Sent('unknown', error='补发相册送达结果不完整，需逐条核对。', ticket=marker) for marker in markers]
                 return [Sent('sent', message.id) for message in sent]
         except Exception as exc:
+            if type(exc).__name__ == 'FloodWaitError':
+                raise
             result = failure(exc)
             return [Sent(result.outcome, error=result.error, ticket=marker) for marker in markers]
 
@@ -172,6 +176,8 @@ class TelethonSourceTransport:
                     return Sent('unknown', error='补发副本未取得独立消息的媒体回执。', ticket=marker)
                 return Sent('sent', sent.id)
         except Exception as exc:
+            if type(exc).__name__ == 'FloodWaitError':
+                raise
             failed = failure(exc)
             return Sent(failed.outcome, error=failed.error, ticket=marker)
 
@@ -181,7 +187,8 @@ class TelethonSourceTransport:
             raise LookupError('未开始投递，不能认领其他中转消息。')
         if receipt.lane == 'forward' and receipt.ticket:
             identity = copy_identity(receipt.ticket)
-            if not identity or identity[:2] != (ref.chat_id, ref.message_id):
+            if (not identity or identity[1] != ref.message_id
+                    or not same_chat_identity(identity[0], ref.chat_id, ref.account)):
                 raise LookupError('独立副本回执身份无效。')
             hits = []
             async for message in self.client.iter_messages(self.relay, search=receipt.ticket, limit=50):

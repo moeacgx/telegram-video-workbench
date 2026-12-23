@@ -2,18 +2,33 @@ import {useState,useEffect,useRef,type ComponentProps} from 'react';
 import {Plus,Search,Check,ArrowRight,Users,Radio} from 'lucide-react';
 import {TelegramIntake} from '../telegram-intake';
 import {Button,Modal} from '../ui';
-import {sourceApi,accountLabel,type DialogChoice,type ManagedSource} from '../telegram-intake-api';
+import {sourceApi,accountLabel,listenChangedEvent,type DialogChoice,type ManagedSource,type ListenProgress,type ListenMode} from '../telegram-intake-api';
 import {writeRoute} from '../app-routes';
 import {readAccounts,type TelegramAccount,type AccountSource} from '../telegram-accounts-api';
 import {clearTelegramThumbnails} from '../telegram-thumbnail';
 import './telegram-source-browser.css';
 
-const peerKey=(peer:string)=>peer.replace(/^-100/,'').replace(/^-/,'');
+const ordinaryOffset=4611686018427387904n;
+const peerKey=(peer:string,kind?:string,forum?:boolean)=>{
+  try{
+    const value=BigInt(peer);
+    if(kind==='group'&&!forum&&value<0n&&value>=-1000000000000n)return (ordinaryOffset-value).toString();
+    if(value>=0n)return value.toString();
+    if(value<=-1000000000001n)return (-value-1000000000000n).toString();
+    return (-value).toString();
+  }catch{
+    return peer.replace(/^-/,'');
+  }
+};
 type DirectoryEntry={dialog:DialogChoice;bindings:AccountSource[]};
 
 export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
   const [settings,setSettings]=useState<Awaited<ReturnType<typeof sourceApi.settings>>>();
   const [rows,setRows]=useState<ManagedSource[]>([]),[error,setError]=useState(''),[revision,reload]=useState(0);
+  const [listen,setListen]=useState<Record<string,ListenProgress>>({});
+  const [listenChats,setListenChats]=useState<Record<string,{groupListen:boolean;overrides:number}>>({});
+  const [listenProblem,setListenProblem]=useState('');
+  const [listenState,setListenState]=useState<'loading'|'ready'|'error'>('loading');
   const [filter,setFilter]=useState('all'),[search,setSearch]=useState('');
   const [accounts,setAccounts]=useState<TelegramAccount[]>([]),[loading,setLoading]=useState(true);
   const routeAccount=props.query.get('account');
@@ -25,13 +40,38 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
   const [saving,setSaving]=useState(false);
   const [mode,setMode]=useState('history'),[first,setFirst]=useState(''),[last,setLast]=useState('');
   const request=useRef<AbortController|null>(null);
+  const listenRequest=useRef(0);
   useEffect(()=>{
     const controller=new AbortController();setLoading(true);setError('');
-    Promise.all([sourceApi.settings(controller.signal),sourceApi.list(controller.signal),readAccounts(controller.signal)]).then(([s,r,a])=>{if(!controller.signal.aborted){setSettings(s);setRows(r);setAccounts(a.accounts)}})
+    Promise.all([sourceApi.settings(controller.signal),sourceApi.list(controller.signal),readAccounts(controller.signal)])
+      .then(([s,r,a])=>{if(!controller.signal.aborted){setSettings(s);setRows(r);setAccounts(a.accounts)}})
       .catch(e=>{if(!controller.signal.aborted)setError(e.message)})
       .finally(()=>{if(!controller.signal.aborted)setLoading(false)});
     return()=>controller.abort();
   },[revision,props.sources]);
+  async function loadListen(signal?:AbortSignal){
+    const sequence=++listenRequest.current;
+    try{
+      const value=await sourceApi.listenOverview(signal);
+      if(signal?.aborted||sequence!==listenRequest.current)return;
+      setListen(value.sources??{});setListenChats(value.chats??{});setListenState('ready');setListenProblem('');
+    }catch(e){
+      if(signal?.aborted||sequence!==listenRequest.current)return;
+      setListenState('error');setListenProblem(`监听状态读取失败：${(e as Error).message}`);
+    }
+  }
+  useEffect(()=>{const controller=new AbortController();void loadListen(controller.signal);return()=>controller.abort()},[revision]);
+  useEffect(()=>{
+    if(typeof window==='undefined')return;
+    const handler=()=>void loadListen();
+    window.addEventListener(listenChangedEvent,handler);
+    return()=>window.removeEventListener(listenChangedEvent,handler);
+  },[]);
+  useEffect(()=>{
+    if(typeof window==='undefined')return;
+    const timer=window.setInterval(()=>{if(!document.hidden)void loadListen()},15000);
+    return()=>window.clearInterval(timer);
+  },[]);
   const sourceOwner=accounts.find(a=>a.sources.some(s=>s.id===props.initialSource))?.account;
   const browseAccount=routeAccount??sourceOwner??settings?.accounts[0]??'';
   const validAccount=!!settings?.accounts.includes(browseAccount)&&accounts.some(a=>a.account===browseAccount);
@@ -49,6 +89,13 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
     try{const value=await read(controller.signal);if(!controller.signal.aborted)apply(value)}
     catch(e){if(!controller.signal.aborted)setProblem((e as Error).message)}
     finally{if(request.current===controller){request.current=null;setBusy(false)}}
+  }
+  async function listenChange(action:()=>Promise<unknown>){
+    if(busy)return;
+    setBusy(true);setListenProblem('');
+    try{await action()}
+    catch(e){const message=(e as Error).message;await loadListen();setListenProblem(message)}
+    finally{setBusy(false)}
   }
   function loadChoices(a:string){void run(signal=>sourceApi.find(a,'',signal),values=>{setChoices(values);setTargets(values.filter(v=>v.kind==='channel'))})}
   function begin(row?:ManagedSource,candidate?:DialogChoice){
@@ -83,8 +130,10 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
   for(const binding of bindings){
     const managed=rows.find(row=>row.id===binding.id),source=props.sources.find(row=>row.id===binding.id);
     const peer=binding.peer??managed?.peer??source?.peer??binding.id;
-    const key=peerKey(peer);
-    const entry:DirectoryEntry=entries.get(key)??{dialog:{peer,name:binding.name,kind:binding.kind??managed?.kind??source?.kind??'',forum:managed?.forum??false},bindings:[]};
+    const kind=binding.kind??managed?.kind??source?.kind??'';
+    const forum=managed?.forum??source?.topics==='forum';
+    const key=peerKey(peer,kind,forum);
+    const entry:DirectoryEntry=entries.get(key)??{dialog:{peer,name:binding.name,kind,forum},bindings:[]};
     entry.bindings.push(binding);entries.set(key,entry);
   }
   const list=[...entries.values()].filter(({dialog,bindings:linked})=>(filter==='all'||dialog.kind===filter)&&
@@ -101,15 +150,62 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
     {error&&<p role="alert">账号或来源设置读取失败。{error} <Button onClick={()=>reload(n=>n+1)}>重读设置</Button> <a href="#/telegram/accounts">管理账号</a></p>}
     {settings&&!settings.accounts.length&&<p>先 <a href="#/telegram/accounts">登录个人 Telegram 账号</a>，再选择读取来源。</p>}
     {!loading&&!error&&browseAccount&&!validAccount&&<p role="status">所选账号已不可用，请切换到已登录账号，或到<a href="#/telegram/accounts">账号管理</a>重新登录。</p>}
+    {listenProblem&&<p role="alert" className="source-listen-error">{listenProblem} {listenState==='error'&&<Button className="small" onClick={()=>void loadListen()}>重试读取监听</Button>}</p>}
     <section className="source-directory" aria-label="固定采集来源" aria-busy={loading}>
       <div className="source-toolbar"><div className="segments" aria-label="来源类型">{[['all','全部'],['channel','频道'],['group','群组']].map(([id,name])=><Button key={id} variant="ghost" aria-pressed={filter===id} onClick={()=>setFilter(id)}>{name}</Button>)}</div>
         <label className="source-search"><Search size={16} aria-hidden="true"/><input type="search" aria-label="搜索来源与话题" placeholder="搜索名称、话题或用户名" value={search} onChange={e=>setSearch(e.target.value)}/></label>
       </div>
-      {!loading&&!error&&validAccount&&list.map(({dialog,bindings:linked})=><article className="source-row" key={peerKey(dialog.peer)}>
+      {!loading&&!error&&validAccount&&list.map(({dialog,bindings:linked})=>{
+        const linkedProgress=linked.map(binding=>listen[binding.id]).filter((value):value is ListenProgress=>!!value);
+        const chatState=listenChats[linkedProgress[0]?.chat??'']??listenChats[peerKey(dialog.peer,dialog.kind,dialog.forum)];
+        const groupOn=chatState?.groupListen??linkedProgress.some(value=>value.groupListen);
+        const overrides=chatState?.overrides??linked.filter(binding=>{
+          const row=rows.find(value=>value.id===binding.id&&value.account===browseAccount);
+          const topic=binding.topic??row?.topic??'';
+          return /^\d+$/.test(topic)&&['on','off'].includes(listen[binding.id]?.listenMode??'');
+        }).length;
+        function locate(binding:AccountSource,topic:string,messageId:number){
+          if(!messageId)return;
+          const query=new URLSearchParams({account:browseAccount,source:binding.id,last:String(messageId),at:String(messageId)});
+          if(topic&&topic!=='all')query.set('topic',topic);
+          writeRoute('sources',query);
+          requestAnimationFrame(()=>document.querySelector('.intake-history-results')?.scrollIntoView({block:'start'}));
+        }
+        return <article className="source-row" key={peerKey(dialog.peer,dialog.kind,dialog.forum)}>
         <div className="source-identity"><span className="source-avatar">{dialog.kind==='channel'?<Radio size={19} aria-hidden="true"/>:<Users size={19} aria-hidden="true"/>}</span><div><strong>{dialog.name}</strong><small>{dialog.kind==='channel'?'频道':'群组'} · {dialog.username?'@'+dialog.username:dialog.peer}</small></div></div>
-        <div className="source-route"><ArrowRight size={16} aria-hidden="true"/><div><strong>固定采集来源 · {linked.length} 项</strong><small>{settings?.relayName||settings?.relay||'中转尚未读取'}</small></div></div>
-        <div className="source-binding-actions">{linked.map(binding=>{const row=rows.find(value=>value.id===binding.id&&value.account===browseAccount);return <div key={binding.id}><small>{binding.topicName||(binding.topic==='all'?'群内全部话题':binding.topic?`话题 ${binding.topic}`:'未指定话题')} · {binding.fixed?'部署管理':binding.id}</small><div className="actions">{row&&!binding.fixed&&<Button variant="ghost" onClick={()=>begin(row)}>设置</Button>}<Button disabled={!scopedSources.some(source=>source.id===binding.id)} onClick={()=>openHistory(binding)}>采集</Button></div></div>})}</div>
-      </article>)}
+        <div className="source-route"><ArrowRight size={16} aria-hidden="true"/><div><strong>固定采集来源 · {linked.length} 项</strong><small>{settings?.relayName||settings?.relay||'中转尚未读取'}</small>
+          <div className="source-listen-global"><span>{dialog.kind==='group'?'群组':'频道'}全局监听：<b>{listenState==='ready'?(groupOn?'已开启':'已关闭'):'状态未知'}</b></span>
+            <Button className="small" disabled={busy||!linkedProgress.length||listenState!=='ready'} aria-pressed={groupOn} onClick={()=>void listenChange(()=>sourceApi.setGroupListen(dialog.peer,!groupOn,browseAccount))}>{groupOn?'关闭全局监听':'开启全局监听'}</Button>
+            {overrides>0&&<Button className="small" disabled={busy||listenState!=='ready'} onClick={()=>void listenChange(()=>sourceApi.followGroup(dialog.peer,browseAccount))}>全部话题跟随群组 ({overrides})</Button>}
+          </div>
+        </div></div>
+        <div className="source-binding-actions">{linked.map(binding=>{
+          const row=rows.find(value=>value.id===binding.id&&value.account===browseAccount);
+          const topic=binding.topic??row?.topic??'';
+          const topicName=binding.topicName||row?.topicName||(topic==='all'?'群内全部话题':topic?`话题 ${topic}`:'未指定话题');
+          const numericTopic=/^(\d+)$/.test(topic)?Number(topic):null;
+          const progress=listen[binding.id];
+          return <div key={binding.id} className="source-binding">
+            <small><b>{topicName}</b> · {binding.fixed?'部署管理':binding.id}</small>
+            {progress&&<div className="source-cursors">
+              <span>上次采集点：{progress.collectCursor>0?<Button className="small" variant="ghost" onClick={()=>locate(binding,topic,progress.collectCursor)}>#{progress.collectCursor} · 定位</Button>:'暂无'}</span>
+              <span>监听采集点：{!progress.listenInherited&&progress.listenCursor>0?<Button className="small" variant="ghost" onClick={()=>locate(binding,topic,progress.listenCursor)}>#{progress.listenCursor} · 定位</Button>:progress.effectiveListen?(progress.listenInherited?'由群监听覆盖':'等待首次监听'):'暂无'}</span>
+            </div>}
+            <div className="actions">
+              {row&&!binding.fixed&&<Button variant="ghost" onClick={()=>begin(row)}>设置</Button>}
+              <Button disabled={!scopedSources.some(source=>source.id===binding.id)} onClick={()=>openHistory(binding)}>采集</Button>
+              {numericTopic&&progress?<label className="source-listen-mode">话题监听
+                <select aria-label={`${topicName}监听设置`} value={progress.listenMode} disabled={busy||listenState!=='ready'} onChange={event=>void listenChange(()=>sourceApi.setTopicListen(dialog.peer,numericTopic,event.target.value as ListenMode,browseAccount))}>
+                  <option value="inherit">跟随群组（{progress.groupListen?'开启':'关闭'}）</option>
+                  <option value="on">单独开启</option>
+                  <option value="off">单独关闭</option>
+                </select>
+              </label>:listenState!=='ready'?<small>监听状态未知</small>:progress&&<small>监听：{progress.effectiveListen?'已开启':'未开启'}</small>}
+            </div>
+            {progress?.listenError&&<small className="source-listen-error" role="alert">监听错误：{progress.listenError}</small>}
+          </div>;
+        })}</div>
+      </article>})}
       {loading?<p className="source-empty" role="status">正在读取账号与绑定来源…</p>:!error&&validAccount&&<>
         {!list.length&&<p className="source-empty">{search.trim()||filter!=='all'?'没有符合条件的固定采集来源。':'还没有固定采集来源。点击“添加来源”后，才会读取此账号的频道与群组。'}</p>}
         <p className="source-directory-status" role="status">{accountLabel(browseAccount,accounts)} · 固定采集来源 {bindings.length} 项</p>
@@ -141,6 +237,6 @@ export function SourcesPage(props:ComponentProps<typeof TelegramIntake>){
         {step===1?<Button variant="primary" disabled={!topicValid||busy} onClick={()=>setStep(2)}>下一步：选目标</Button>:step===2?<><Button disabled={!target||target.peer===chosen?.peer||busy} onClick={()=>void save()}>仅保存来源</Button><Button variant="primary" disabled={!target||target.peer===chosen?.peer||busy} onClick={()=>setStep(3)}>下一步：采集</Button></>:<Button variant="primary" disabled={busy} onClick={()=>void save(true)}>保存并读取历史</Button>}
       </div>
     </Modal>
-    {canShowHistory&&<><Button onClick={()=>writeRoute('sources',new URLSearchParams({account:browseAccount}))}>返回频道与群组列表</Button><TelegramIntake key={browseAccount} {...props} sources={scopedSources} workerReady={props.workerReady&&!!settings?.relay}/></>}
+    {canShowHistory&&<><Button onClick={()=>writeRoute('sources',new URLSearchParams({account:browseAccount}))}>返回频道与群组列表</Button><TelegramIntake key={browseAccount} {...props} account={browseAccount} sources={scopedSources} workerReady={props.workerReady&&!!settings?.relay}/></>}
   </div>;
 }

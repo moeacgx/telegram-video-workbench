@@ -271,6 +271,14 @@ def test_sources_are_read_from_the_servers_own_configuration():
     assert sources[1].can_have_topics is False
 
 
+def test_positive_non_forum_group_peers_are_rejected_as_ambiguous():
+    with pytest.raises(SourceConfigError):
+        load_sources({'WVB_SOURCES': '[{"id":"g","kind":"group","peer":123}]'})
+    assert load_sources({'WVB_SOURCES': '[{"id":"g","kind":"group","peer":-123}]'})[0].peer == -123
+    forum = load_sources({'WVB_SOURCES': '[{"id":"f","kind":"group","peer":123,"forum":true}]'})
+    assert forum[0].peer == 123
+
+
 def test_no_configuration_means_no_sources_and_no_reading():
     assert load_sources({}) == []
 

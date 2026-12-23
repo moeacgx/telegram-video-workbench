@@ -12,10 +12,19 @@ def test_incremental_cursor_uses_verified_receipt_topic(monkeypatch):
     monkeypatch.setenv('WVB_TELEGRAM_ENABLED','1')
     job=dict(id=uuid4(),source_id='group',account='user:7',source_peer=12,state='finished',message_ids=[100,500],
              results=[dict(status='sent',messageId=n,receipt=str(uuid4())) for n in (100,500)])
-    verified=[dict(receipt=item['receipt'],source_message_id=item['messageId'],source_topic_id=i)
-              for i,item in enumerate(job['results'],1)]
+    verified={item['messageId']:i for i,item in enumerate(job['results'],1)}
     def execute(query,params):
-        return [job] if 'telegram_intake_jobs' in query else verified
+        if 'SELECT id,source_id,account,source_peer FROM telegram_intake_jobs' in query:
+            return [dict(id=job['id'],source_id='group',account='user:7',source_peer=12)]
+        if 'WITH recent AS' in query:
+            topic=params[3]
+            if topic is not None and any(value is None for value in verified.values()):
+                return SimpleNamespace(fetchone=lambda: {'jobs':1,'valid':1,'items':2,'verified_items':2,
+                                                         'matched':2,'last':None,'missing_topic':1})
+            last=max((mid for mid,value in verified.items() if topic is None or value==topic),default=None)
+            return SimpleNamespace(fetchone=lambda: {'jobs':1,'valid':1,'items':2,'verified_items':2,
+                                                     'matched':2,'last':last,'missing_topic':0})
+        raise AssertionError(query)
     app=FastAPI()
     registry=SourceRegistry([Source('group','group','forum',12,'user:7',True)])
     app.include_router(worker_router(lambda:nullcontext(SimpleNamespace(execute=execute)),registry,operator=lambda _:None))
@@ -24,7 +33,7 @@ def test_incremental_cursor_uses_verified_receipt_topic(monkeypatch):
     assert client.get(route+'1').json()['lastSent']==100
     assert client.get(route+'2').json()['lastSent']==500
     assert client.get(route+'3').json()['lastSent'] is None
-    verified[1]['source_topic_id']=None
+    verified[500]=None
     assert client.get(route+'1').json()['lastSent'] is None
     assert client.get(route+'0').status_code==422
 

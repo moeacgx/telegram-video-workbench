@@ -100,7 +100,7 @@ def test_only_clear_rejections_are_classified_and_everything_else_is_unknown(exc
 # ---- 来源授权沿用服务端来源配置 ---------------------------------------------------------
 
 def test_policy_comes_from_the_configured_source_and_copying_defaults_to_no():
-    group = Source(id='g-winter', kind='group', name='冬日外景', peer=-1007001, account='user:7200000001', forum=True)
+    group = Source(id='g-winter', kind='group', name='冬日外景', peer=-1000000007001, account='user:7200000001', forum=True)
     policy = policy_for(group, topic_id=5)
     assert (policy.chat_id, policy.account, policy.kind, policy.topic_id) == (7001, 'user:7200000001', 'group', 5)
     assert policy.allow_copy_media is False  # 来源配置没写 allowCopy 就不允许下载补发

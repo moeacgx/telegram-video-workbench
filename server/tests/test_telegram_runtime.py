@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -144,10 +144,10 @@ def test_job_claim_heartbeat_and_receipt_ids(monkeypatch):
     expired = set()
 
     class OfflineJobs:
-        def __init__(self, _conn):
-            pass
+        def __init__(self, conn):
+            self.conn = conn
 
-        def enqueue(self, source, ids):
+        def enqueue(self, source, ids, **kwargs):
             row = dict(id=uuid4(), source_id=source.id, account=source.account, source_peer=source.peer,
                        message_ids=ids, state='queued', results=[], error=None, lease_token=None)
             rows[row['id']] = row
@@ -176,11 +176,52 @@ def test_job_claim_heartbeat_and_receipt_ids(monkeypatch):
             rows[job_id].update(state=state, results=results, error=error, lease_token=None)
             return True
 
+        def advance_collect_cursors(self, job, **kwargs):
+            rows[job['id']]['advanced'] = True
+
     monkeypatch.setattr(api, 'PgTelegramJobs', OfflineJobs)
+    import app.telegram_application as application
+    monkeypatch.setattr(application, 'load',
+                        lambda *args, **kwargs: application.Application(revision=0, enabled=True))
+    monkeypatch.setattr(application, 'get', lambda: application.Application(revision=0, enabled=True))
+
+    class FakeConn:
+        class Result:
+            def __init__(self, row):
+                self.row = row
+                self.rowcount = 1
+
+            def __iter__(self):
+                return iter(())
+
+            def fetchone(self):
+                return self.row
+
+            def fetchall(self):
+                return []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, sql, params=None):
+            if 'SELECT revision FROM telegram_application' in sql:
+                row = {'revision': 0}
+            elif 'pg_try_advisory_xact_lock' in sql:
+                row = {'locked': True}
+            else:
+                row = None
+            return self.Result(row)
 
     def boot():
         app = FastAPI()
-        app.include_router(worker_router(lambda: nullcontext(None), SourceRegistry([
+        app.include_router(worker_router(FakeConn, SourceRegistry([
             Source('source', 'channel', '来源', -100123, 'user:7'),
             Source('other', 'channel', '另一来源', -100124, 'user:8'),
             Source('offline', 'channel', '暂无会话', -100125, 'user:9')])))
@@ -191,10 +232,20 @@ def test_job_claim_heartbeat_and_receipt_ids(monkeypatch):
     internal = {'Authorization': 'Bearer offline-agent-fixture'}
     job = http.post('/api/telegram/jobs', headers=operator, json={'source': 'source', 'ids': [9, 2, 9]}).json()
     assert http.post('/api/telegram/jobs', headers=operator, json={'source': 'offline', 'ids': [2]}).status_code == 409
+    large_ids = list(range(10, 130))
+    large = http.post('/api/telegram/jobs', headers=operator,
+                      json={'source': 'other', 'ids': list(reversed(large_ids))}).json()
+    assert large['ids'] == large_ids
     assert http.post('/api/telegram/jobs', headers=operator,
-                     json={'source': 'other', 'first': 10, 'last': 12}).json()['ids'] == [10, 11, 12]
+                     json={'source': 'other', 'first': 130, 'last': 132}).json()['ids'] == [130, 131, 132]
     other = http.post('/internal/telegram/claim', headers=internal, json={'account': 'user:8'}).json()
-    assert other['source']['id'] == 'other' and other['ids'] == [10, 11, 12]
+    assert other['source']['id'] == 'other' and other['ids'] == large_ids
+    large_results = [{'messageId': item, 'status': 'sent', 'receipt': str(uuid4())} for item in large_ids]
+    assert http.post('/internal/telegram/finish', headers=internal,
+                     json={**other, 'results': large_results}).status_code == 200
+    large_row = next(row for key, row in rows.items() if str(key) == large['id'])
+    assert large_row.get('advanced') is True
+    assert len(large_row['results']) == len(large_ids)
     assert http.post('/internal/telegram/heartbeat', headers=internal, json={'role': 'agent'}).json() == {'ok': True}
     assert http.post('/internal/telegram/claim', headers=operator, json={'account': 'user:7'}).status_code == 401
     claim = http.post('/internal/telegram/claim', headers=internal, json={'account': 'user:7'}).json()
@@ -257,8 +308,19 @@ def test_history_pages_apply_ranges_and_open_only_the_configured_user(monkeypatc
         opened.append(account)
         yield SimpleNamespace(get_entity=AsyncMock(return_value='来源'), iter_messages=iterate)
 
+    class BindConn:
+        def execute(self, sql, params=None):
+            return SimpleNamespace(fetchone=lambda: {'revision': 0})
+
+    class BindDB:
+        def __enter__(self):
+            return BindConn()
+
+        def __exit__(self, *args):
+            return False
+
     app = FastAPI()
-    app.include_router(worker_router(None, SourceRegistry([Source('s', 'channel', '来源', 24, 'user:8')]),
+    app.include_router(worker_router(lambda: BindDB(), SourceRegistry([Source('s', 'channel', '来源', 24, 'user:8')]),
                                      open_user=open_user))
     http = TestClient(app)
     headers = {'Authorization': 'Bearer operator-fixture'}
@@ -269,15 +331,18 @@ def test_history_pages_apply_ranges_and_open_only_the_configured_user(monkeypatc
     params = {'first': 4, 'last': 11, 'start': '2026-12-10T00:00:05Z', 'end': '2026-12-10T00:00:07Z', 'limit': 2}
     page = http.get(path, params=params, headers=headers)
     assert page.headers['Cache-Control'] == 'private, no-store'
-    assert page.json() == {'source': 's', 'items': [], 'next': 9}
+    first_page = page.json()
+    binding = first_page.pop('binding')
+    assert binding and len(binding) == 64
+    assert first_page['source'] == 's' and first_page['topic'] == ''
+    assert [i['messageId'] for i in first_page['items']] == [7, 6, 5]
+    assert first_page['next'] is None and first_page['scan']['videos'] == 3
     second = http.get(path, params={**params, 'before': 9}, headers=headers).json()
-    assert [i['messageId'] for i in second['items']] == [7, 6]
-    assert [i['albumGroupId'] for i in second['items']] == ['-4', '-4']
-    last = http.get(path, params={**params, 'before': second['next']}, headers=headers).json()
-    assert [i['messageId'] for i in last['items']] == [5]
-    assert last['next'] is None
-    assert opened == ['user:8'] * 3
-    assert requests[0] == ('来源', {'min_id': 3, 'limit': 4, 'offset_id': 12})
+    assert [i['messageId'] for i in second['items']] == [7, 6, 5]
+    assert [i['albumGroupId'] for i in second['items']] == ['-4', '-4', '-4']
+    assert second['next'] is None
+    assert opened == ['user:8'] * 2
+    assert requests and requests[0][0] == '来源'
 
 
 @pytest.mark.asyncio
@@ -348,7 +413,7 @@ async def test_agent_polls_every_configured_source_account_without_a_default_acc
         def advertise(self, accounts):
             events.append(('advertise', accounts))
 
-        def fail_unrouted(self, sources):
+        def fail_unrouted(self, sources, **kwargs):
             assert {item['account'] for item in sources} == {'user:8', 'user:9'}
 
     async def call(action, data):

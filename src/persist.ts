@@ -120,6 +120,13 @@ export async function saveServerDraft(slot:Slot,draft:Draft,baseVersion:number|n
   return {draft:body.draft,version:body.version,savedAt:body.savedAt};
 }
 
+export async function deleteServerDraft(slot:Slot,draftId:string,version:number):Promise<void>{
+  const params=new URLSearchParams({draftId,version:String(version)});
+  const res=await request(`/api/drafts/${encodeURIComponent(slot)}?${params}`,{method:'DELETE'});
+  if(res.status===404)return;
+  if(!res.ok)throw new SaveError(`删除草稿失败：${(await detail(res)).text}`,res.status);
+}
+
 /* ---------------- sources & forum topics ---------------- */
 /** What the server lets the client know about a source: identity and whether topics can be read. */
 export type ServerSource={id:string;kind:'channel'|'group';name:string;topics:'forum'|'none';account:'ready'|'missing';topicId?:string|null;topicName?:string|null;peer?:string};
@@ -136,7 +143,8 @@ export async function listSources():Promise<ServerSource[]>{
   if(!res.ok)throw new SaveError(`读取来源配置失败：${(await detail(res)).text}`,res.status);
   const body=await res.json();
   if(!Array.isArray(body.sources))throw new SaveError('服务器未返回有效的授权来源列表。',res.status);
-  return body.sources.map((s:ServerSource)=>({id:String(s.id),kind:s.kind,name:String(s.name),topics:s.topics,account:s.account}));
+  return body.sources.map((s:ServerSource)=>({id:String(s.id),kind:s.kind,name:String(s.name),topics:s.topics,
+    account:s.account,topicId:s.topicId??null,topicName:s.topicName??null,peer:s.peer}));
 }
 
 export async function loadServerTopics(sourceId:string,refresh=false,signal?:AbortSignal):Promise<TopicFetch>{
@@ -162,6 +170,7 @@ export type ServerAsset={
   id:string;origin:'source'|'bot_dm'|'relay';title:string;
   titleSync?:import('./asset-title-state').AssetTitleSync|null;
   sourceId:string|null;sourceName:string|null;sourceKind:'channel'|'group'|null;groupId:string|null;topicId:string|null;
+  topicName:string|null;messageId:number|null;
   album:{groupId:string;index:number;size:number|null}|null;
   media:{kind:string;fileName:string|null;sizeBytes:number|null;durationMs:number|null;caption:string|null};
   receivedAt:string|null;

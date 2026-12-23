@@ -117,6 +117,150 @@ async def authorized_user(db, account):
             await tg.disconnect()
 
 
+class ReusableUserSession:
+    """Authorized user connection reused across a burst of claimed tasks.
+
+    The account lock is held for the entire lifetime of the Telegram transport,
+    so no other operation can open a second connection or remove the session.
+    The worker claims its next job under this same holder identity.
+    """
+
+    def __init__(self, db, account):
+        self.db = db
+        self.account = account
+        self.telegram_id = user_id(account)
+        self.conn = None
+        self._conn_context = None
+        self.tg = None
+        self.saved_at = None
+        self.lock_held = False
+        self.blocked = False
+        self.backend_pid = None
+
+    def _open_connection(self):
+        if self.conn is None:
+            context = self.db()
+            self.conn = context.__enter__()
+            self._conn_context = context
+            self.backend_pid = int(
+                self.conn.execute('SELECT pg_backend_pid() AS pid').fetchone()['pid'])
+        return self.conn
+
+    def _acquire_lock(self):
+        if self.lock_held:
+            return
+        conn = self._open_connection()
+        lock = 'wvb-telegram-session:' + self.account
+        if not conn.execute(
+                'SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS locked',
+                (lock,)).fetchone()['locked']:
+            record('busy')
+            raise AccountBusy('Telegram 账号正在执行其他操作，请稍后重试。')
+        self.lock_held = True
+        record('acquired')
+
+    def _release_lock(self):
+        if self.conn is None or not self.lock_held:
+            return
+        self.lock_held = False
+        try:
+            self.conn.execute(
+                'SELECT pg_advisory_unlock(hashtextextended(%s, 0))',
+                ('wvb-telegram-session:' + self.account,))
+        except Exception:
+            pass
+
+    def _observe(self, status):
+        if self.conn is None or self.saved_at is None:
+            return
+        self.conn.execute(
+            'UPDATE account_sessions SET session_status=%s,session_checked_at=now() '
+            'WHERE account_key=%s AND updated_at=%s',
+            (status, self.account, self.saved_at))
+
+    async def _disconnect(self):
+        tg = self.tg
+        self.tg = None
+        if tg is not None:
+            try:
+                await tg.disconnect()
+            except Exception:
+                pass
+
+    async def __aenter__(self):
+        if self.telegram_id is None:
+            raise AccountUnavailable('来源需要绑定已登录的 Telegram 用户账号。')
+        try:
+            self._acquire_lock()
+            current = self.conn.execute(
+                'SELECT updated_at FROM account_sessions WHERE account_key=%s',
+                (self.account,)).fetchone()
+            if not current:
+                raise AccountUnavailable('该来源绑定的 Telegram 账号尚未登录。')
+            if self.tg is not None and (
+                    current['updated_at'] != self.saved_at or not self.tg.is_connected()):
+                await self._disconnect()
+                self.saved_at = None
+            if self.tg is None:
+                self.saved_at = current['updated_at']
+                try:
+                    session = load_session(self.conn, SessionCipher.from_env(), 'user', self.telegram_id)
+                    if not session:
+                        raise AccountUnavailable('该来源绑定的 Telegram 账号尚未登录。')
+                    self.tg = client(session)
+                except (SessionDataError, SessionKeyError, ValueError):
+                    raise AccountUnavailable('Telegram 会话无法读取，请检查配置或重新登录。') from None
+                try:
+                    await asyncio.wait_for(self.tg.connect(), 15)
+                    me = await asyncio.wait_for(self.tg.get_me(), 15)
+                    if not me or me.bot or me.id != self.telegram_id:
+                        self._observe('invalid')
+                        raise AccountLoginRequired('该来源绑定的 Telegram 用户会话无效，请重新登录。')
+                    self._observe('authorized')
+                except SESSION_INVALID_ERRORS:
+                    self._observe('invalid')
+                    await self._disconnect()
+                    raise AccountLoginRequired('Telegram 用户会话已失效，请重新登录。') from None
+            return self.tg
+        except BaseException:
+            self.blocked = True
+            await self.close()
+            raise
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is not None and issubclass(exc_type, SESSION_INVALID_ERRORS):
+            try:
+                self._observe('invalid')
+                await self._disconnect()
+                self.blocked = True
+            finally:
+                self._release_lock()
+            raise AccountLoginRequired('Telegram 用户会话已失效，请重新登录。') from None
+        if exc_type is not None and issubclass(
+                exc_type, (AccountBusy, AccountLoginRequired, AccountUnavailable)):
+            self.blocked = True
+        if self.tg is not None and not self.tg.is_connected():
+            try:
+                await self._disconnect()
+            finally:
+                self._release_lock()
+        return False
+
+    async def close(self):
+        await self._disconnect()
+        self._release_lock()
+        context = self._conn_context
+        self._conn_context = None
+        self.conn = None
+        self.lock_held = False
+        self.backend_pid = None
+        if context is not None:
+            try:
+                context.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
 @asynccontextmanager
 async def authorized_bot(db, token, telegram_id, *, before_connect=None):
     with db() as conn:

@@ -88,7 +88,7 @@ export function itemOf(id:string):Item{
 export const mediaOf=(id:string)=>media[itemOf(id).media];
 
 /** An empty still means no thumbnail, never a sample picture. */
-export type Card={id:string;title:string;source:string;sourceName:string;kind:SourceKind|null;topicId?:string;
+export type Card={id:string;title:string;source:string;sourceName:string;kind:SourceKind|null;topicId?:string;topicName?:string;messageId?:number;
   received:string;still:string;duration:number;real:boolean;note?:string;
   mediaKind?:'video'|'photo'|'document';
   titleSync?:import('./asset-title-state').AssetTitleSync;sourceText?:string|null};

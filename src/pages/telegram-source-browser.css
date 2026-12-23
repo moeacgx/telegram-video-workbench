@@ -14,6 +14,13 @@
 .source-directory-status{padding:0 20px 16px;color:var(--ink-2);overflow-wrap:anywhere}
 .source-binding-actions{display:grid;gap:8px;min-width:0}
 .source-binding-actions small{display:block;overflow-wrap:anywhere;color:var(--ink-2)}
+.source-binding{display:grid;gap:5px;min-width:0}
+.source-listen-global{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px}
+.source-listen-global .button,.source-cursors .button{min-height:32px;height:auto;padding:2px 8px}
+.source-cursors{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:12px;color:var(--ink-2)}
+.source-listen-mode{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-2);min-width:0}
+.source-listen-mode select{min-height:32px;min-width:0;max-width:100%}
+.source-listen-error{color:#b42318}
 .source-page .source-row strong{overflow-wrap:anywhere}
 .telegram-bindings-dialog .button,.source-page .source-account-heading .button{min-height:44px;height:auto}
 .telegram-bindings-dialog :focus-visible,.source-page .source-account-switch :focus-visible,.telegram-binding-link:focus-visible{outline:2px solid var(--ink-2);outline-offset:3px}

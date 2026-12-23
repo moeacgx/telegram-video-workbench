@@ -13,6 +13,7 @@ from typing import Protocol
 
 import psycopg
 
+from ..topics import ORDINARY_CHAT_OFFSET
 from .model import (
     Album, Asset, BotRef, Lane, Media, NewAsset, Receipt, Registered, RelayEvent, SourceRef, Status, relay_key, forward_key, resend_key,
 )
@@ -27,6 +28,7 @@ MAX_PAGE = 200
 @dataclass(frozen=True)
 class AssetQuery:
     """素材分页查询。chats 为 None 表示不按来源筛；空元组表示筛选范围里没有来源（结果为空）。
+    chats 保存含聊天类型的规范来源键（普通群使用独立偏移量）。
     topic_id 只在 chats 给定时有意义：话题 ID 只在它所属的群里唯一。"""
 
     chats: tuple[int, ...] | None = None
@@ -78,8 +80,14 @@ class IntakeStore(Protocol):
                error: str | None = None, ticket: str | None = None) -> Receipt:
         """给回执结案。已送达的回执不会被之后的失败或未知结果改写。"""
 
-    def claim(self, receipt_id: uuid.UUID) -> Receipt | None:
+    def settle_unstarted(self, receipt_id: uuid.UUID, status: Status, *, error: str | None = None) -> Receipt | None:
+        """Atomically settle a receipt only while it is confirmed never started."""
+
+    def claim(self, receipt_id: uuid.UUID, *, generation=None, asset_id=None) -> Receipt | None:
         """原子领取确认未送达或从未开始的来源投递。"""
+
+    def other_delivery(self, asset_id: uuid.UUID, *, exclude: uuid.UUID | None = None) -> Receipt | None:
+        """Another delivered or in-flight receipt for the same asset, if any."""
 
     def start_delivery(self, receipt_ids: list[uuid.UUID], *, ticket: str | None = None,
                        atomic: bool = False, tickets: dict[uuid.UUID, str] | None = None) -> set[uuid.UUID]:
@@ -103,7 +111,7 @@ class IntakeStore(Protocol):
 
     def asset(self, asset_id: uuid.UUID) -> Asset | None: ...
 
-    def album(self, chat_id: int, group_id: int) -> list[Asset]:
+    def album(self, chat_id: int, group_id: int, account: str | None = None) -> list[Asset]:
         """按相册序号排好的成员，不按到达顺序。"""
 
     def list_assets(self, query: AssetQuery) -> AssetPage:
@@ -115,7 +123,8 @@ class IntakeStore(Protocol):
 def asset_from_row(row: dict, bot: BotRef | None = None) -> Asset:
     ref = None
     if row['source_chat_id'] is not None:
-        ref = SourceRef(row['source_chat_id'], row['source_message_id'], row['source_topic_id'])
+        ref = SourceRef(row['source_chat_id'], row['source_message_id'], row['source_topic_id'],
+                        account=row.get('source_account') or None)
     album = None
     if row['album_group_id'] is not None:
         position = row.get('album_position', row['album_index'])
@@ -124,7 +133,8 @@ def asset_from_row(row: dict, bot: BotRef | None = None) -> Asset:
     media = Media(kind=row['media_kind'], file_name=row['file_name'], size_bytes=row['size_bytes'],
                   duration_ms=row['duration_ms'], caption=row['caption'])
     return Asset(id=row['id'], origin=row['origin'], media=media, ref=ref, bot=bot, album=album,
-                 trashed=row.get('trashed_at') is not None, generation=row.get('generation', 0))
+                 trashed=row.get('trashed_at') is not None, generation=row.get('generation', 0),
+                 source_conflict=bool(row.get('source_conflict')))
 
 
 def receipt_from_row(row: dict) -> Receipt:
@@ -155,17 +165,24 @@ def _clip(text: str | None) -> str | None:
     return None if text is None else text[:500]
 
 
-_ASSET_COLUMNS = ('id, origin, source_chat_id, source_message_id, source_topic_id, album_group_id, album_index, '
-                  'album_size, media_kind, file_name, caption, size_bytes, duration_ms')
-_ASSET_READ = _ASSET_COLUMNS + ', trashed_at, generation'
+_ASSET_COLUMNS = ('id, origin, source_chat_id, source_message_id, source_account, source_topic_id, '
+                  'album_group_id, album_index, album_size, media_kind, file_name, caption, size_bytes, duration_ms')
+_ASSET_READ = _ASSET_COLUMNS + ', trashed_at, generation, source_conflict'
 _PROJECT_ALBUM = ('CASE WHEN a.album_group_id IS NOT NULL THEN (SELECT 1 + count(*) FROM intake_assets member '
-                  'WHERE member.source_chat_id = a.source_chat_id AND member.album_group_id = a.album_group_id '
+                  'WHERE member.source_chat_id = a.source_chat_id AND member.source_account = a.source_account '
+                  'AND member.album_group_id = a.album_group_id '
                   'AND NOT member.retired AND member.source_message_id < a.source_message_id) END AS album_position')
 _RECEIPT_COLUMNS = 'id, asset_id, lane, dedupe_key, status, relay_chat_id, relay_message_id, ticket, error, attempt_started'
 
 
-def collection_key(chat_id: int, message_id: int) -> str:
-    return f'wvb-collection-source:{chat_id}:{message_id}'
+def collection_key(chat_id: int, message_id: int | None = None) -> str:
+    # One chat-level source guard avoids one advisory lock per selected message,
+    # which would exhaust PostgreSQL's limited shared-lock table on large batches.
+    return f'wvb-collection-source:{chat_id}'
+
+
+def delivery_key(chat_id: int) -> str:
+    return f'wvb-collection-delivery:{int(chat_id)}'
 
 
 class PgIntakeStore:
@@ -194,12 +211,48 @@ class PgIntakeStore:
             (lanes, ticket)).fetchone()
         return None if row is None else receipt_from_row(row)
 
+    def receipts_by_keys(self, keys) -> dict[str, Receipt]:
+        wanted = sorted(set(keys))
+        if not wanted:
+            return {}
+        rows = self.conn.execute(
+            f'SELECT {_RECEIPT_COLUMNS} FROM intake_receipts WHERE dedupe_key = ANY(%s)',
+            (wanted,)).fetchall()
+        return {row['dedupe_key']: receipt_from_row(row) for row in rows}
+
+    def current_deliveries(self, refs) -> dict[tuple[int, int, str], Receipt | None]:
+        """Batch form of current_delivery, keeping the same per-message keys."""
+        refs = list(refs)
+        if not refs:
+            return {}
+        groups: dict[tuple[int, str], list] = {}
+        for ref in refs:
+            groups.setdefault((ref.chat_id, ref.account or ''), []).append(ref)
+        result: dict[tuple[int, int, str], Receipt | None] = {}
+        for (chat, account), members in groups.items():
+            message_ids = sorted({ref.message_id for ref in members})
+            rows = self.conn.execute(
+                'SELECT source_message_id, generation FROM intake_assets '
+                'WHERE source_chat_id=%s AND source_account=%s AND NOT retired '
+                'AND source_message_id = ANY(%s)', (chat, account, message_ids)).fetchall()
+            generations = {int(row['source_message_id']): int(row['generation'] or 0) for row in rows}
+            candidates = {}
+            for ref in members:
+                generation = generations.get(ref.message_id, 0)
+                if generation:
+                    candidates[ref.message_id] = [resend_key(ref, generation),
+                                                  forward_key(ref, generation)]
+                else:
+                    candidates[ref.message_id] = [resend_key(ref), forward_key(ref)]
+            receipts = self.receipts_by_keys(
+                key for keys in candidates.values() for key in keys)
+            for ref in members:
+                result[(ref.chat_id, ref.message_id, ref.account or '')] = next(
+                    (receipts[key] for key in candidates[ref.message_id] if key in receipts), None)
+        return result
+
     def current_delivery(self, ref):
-        row = self.conn.execute('SELECT generation FROM intake_assets WHERE source_chat_id=%s '
-                                'AND source_message_id=%s AND NOT retired', (ref.chat_id, ref.message_id)).fetchone()
-        if row and row['generation']:
-            return self.receipt(forward_key(ref, row['generation']))
-        return self.receipt(resend_key(ref)) or self.receipt(forward_key(ref))
+        return self.current_deliveries([ref]).get((ref.chat_id, ref.message_id, ref.account or ''))
 
     def mark_old_bot_deliveries_unknown(self, bot_id: int) -> None:
         self.conn.execute(
@@ -221,11 +274,24 @@ class PgIntakeStore:
             f'RETURNING {_RECEIPT_COLUMNS}', (uuid.uuid4(), asset_id, key, ticket)).fetchone()
         return receipt_from_row(row)
 
-    def album(self, chat_id: int, group_id: int) -> list[Asset]:
+    def album(self, chat_id: int, group_id: int, account: str | None = None) -> list[Asset]:
         rows = self.conn.execute(
             f'SELECT {_ASSET_READ}, {_PROJECT_ALBUM} FROM intake_assets a '
-            'WHERE source_chat_id = %s AND album_group_id = %s AND NOT retired ORDER BY source_message_id', (chat_id, group_id))
+            'WHERE source_chat_id = %s AND album_group_id = %s AND source_account = %s AND NOT retired '
+            'ORDER BY source_message_id', (chat_id, group_id, account or ''))
         return [asset_from_row(r) for r in rows]
+
+    def album_groups(self, chat_id: int, account: str | None, message_ids) -> dict[int, int]:
+        wanted = sorted({int(value) for value in message_ids})
+        if not wanted:
+            return {}
+        rows = self.conn.execute(
+            'SELECT DISTINCT ON (source_message_id) source_message_id, album_group_id '
+            'FROM intake_assets WHERE source_chat_id = %s AND source_account = %s '
+            'AND NOT retired AND source_message_id = ANY(%s) AND album_group_id IS NOT NULL '
+            'ORDER BY source_message_id, generation DESC',
+            (chat_id, account or '', wanted)).fetchall()
+        return {int(row['source_message_id']): int(row['album_group_id']) for row in rows}
 
     def list_assets(self, query: AssetQuery) -> AssetPage:
         if query.chats is not None and not query.chats:
@@ -241,7 +307,9 @@ class PgIntakeStore:
             where.append("strpos(lower(concat_ws(' ',a.file_name,a.caption,(SELECT title FROM asset_titles WHERE asset_id=a.id))),lower(%s))>0")
             params.append(query.search)
         if query.chats is not None:
-            where.append('a.source_chat_id = ANY(%s)')
+            where.append(
+                '(CASE WHEN a.source_account <>\'\' THEN a.source_chat_id + '
+                f'{int(ORDINARY_CHAT_OFFSET)} ELSE a.source_chat_id END) = ANY(%s)')
             params.append(list(query.chats))
         if query.topic_id is not None:
             where.append('a.source_topic_id = %s')
@@ -252,21 +320,50 @@ class PgIntakeStore:
         counts = self.conn.execute(
             'SELECT count(*) AS active '
             f'FROM intake_assets a WHERE {predicate}', params).fetchone()
+        parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
+        publication = query.chats is not None and len(query.chats) == 1
+        if publication:
+            accounts = [row['source_account'] for row in self.conn.execute(
+                f'SELECT DISTINCT a.source_account FROM intake_assets a WHERE {predicate}',
+                params).fetchall()]
+            publication = len(accounts) <= 1
+        if parsed_cursor is not None:
+            publication = parsed_cursor[0] == '1'
+        if publication:
+            kind_expr = 'CASE WHEN a.source_message_id IS NULL THEN 0 ELSE 1 END'
+            value_expr = (
+                'CASE WHEN a.source_message_id IS NULL '
+                'THEN (extract(epoch from a.created_at) * 1000000)::bigint '
+                'WHEN a.album_group_id IS NULL THEN a.source_message_id '
+                'ELSE min(a.source_message_id) OVER '
+                '     (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id) END'
+            )
+        else:
+            kind_expr = '0'
+            value_expr = (
+                'CASE WHEN a.album_group_id IS NULL '
+                'THEN (extract(epoch from a.created_at) * 1000000)::bigint '
+                'ELSE (extract(epoch from min(a.created_at) OVER '
+                '     (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id)) * 1000000)::bigint END'
+            )
+        album_expr = 'CASE WHEN a.album_group_id IS NULL THEN 0 ELSE a.album_group_id END'
         after = ''
-        if query.cursor is not None:
-            sort_at, rank, last = _parse_cursor(query.cursor)
-            after = 'WHERE (sort_at, rank, id) < (%s, %s, %s)'
-            params += [datetime.fromisoformat(sort_at), int(rank), uuid.UUID(last)]
+        if parsed_cursor is not None:
+            _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
+            after = 'WHERE (sort_kind, sort_value, sort_album, rank, id) < (%s, %s, %s, %s, %s)'
+            params += [int(sort_kind), int(sort_value), int(sort_album), int(rank), uuid.UUID(last)]
         rows = self.conn.execute(
             f'SELECT a.*, {_PROJECT_ALBUM} FROM (SELECT * FROM ('
             f'  SELECT a.{_ASSET_READ.replace(", ", ", a.")}, a.created_at, '
-            '    CASE WHEN a.album_group_id IS NULL THEN a.created_at '
-            '         ELSE min(a.created_at) OVER (PARTITION BY a.source_chat_id, a.album_group_id) END AS sort_at, '
+            f'    {kind_expr} AS sort_kind, '
+            f'    {value_expr} AS sort_value, '
+            f'    {album_expr} AS sort_album, '
             '    CASE WHEN a.album_group_id IS NULL THEN 0 ELSE -a.source_message_id END AS rank '
             '  FROM intake_assets a'
             f'  {"WHERE " + " AND ".join(where) if where else ""}'
             f') page {after} '
-            'ORDER BY sort_at DESC, rank DESC, id DESC LIMIT %s) a ORDER BY sort_at DESC, rank DESC, id DESC',
+            'ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC LIMIT %s) a '
+            'ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC',
             (*params, query.limit + 1)).fetchall()
         more = len(rows) > query.limit
         rows = rows[:query.limit]
@@ -282,14 +379,33 @@ class PgIntakeStore:
         nxt = None
         if more and rows:
             last = rows[-1]
-            nxt = f'{last["sort_at"].isoformat()}|{last["rank"]}|{last["id"]}'
+            nxt = f'{"1" if publication else "0"}|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
         return AssetPage(items, nxt, counts['active'])
 
     # -- 写入 --
     def _by_source(self, ref: SourceRef) -> dict | None:
-        return self.conn.execute(
+        row = self.conn.execute(
             f'SELECT {_ASSET_READ} FROM intake_assets WHERE source_chat_id = %s AND source_message_id = %s '
-            'AND NOT retired FOR UPDATE', (ref.chat_id, ref.message_id)).fetchone()
+            'AND source_account = %s AND NOT retired FOR UPDATE',
+            (ref.chat_id, ref.message_id, ref.account or '')).fetchone()
+        if row is not None and row.get('source_conflict') and row['trashed_at'] is None:
+            raise IntakeConflict('该消息的历史来源聊天类型存在冲突，请先在素材库核实并移除后再重采。')
+        if row is None and ref.account:
+            row = self.conn.execute(
+                f'SELECT {_ASSET_READ} FROM intake_assets WHERE source_chat_id = %s AND source_message_id = %s '
+                "AND source_account = 'user:0' AND NOT retired FOR UPDATE",
+                (ref.chat_id, ref.message_id)).fetchone()
+            if row is not None and row['trashed_at'] is None:
+                raise IntakeConflict('该消息的历史来源账号归属不明确，请先在素材库核实并移除后再重采。')
+        if row is None:
+            row = self.conn.execute(
+                f'SELECT {_ASSET_READ} FROM intake_assets '
+                'WHERE (source_chat_id = %s OR %s = ANY(source_conflict_chats)) '
+                'AND source_message_id = %s AND source_conflict AND NOT retired FOR UPDATE',
+                (ref.chat_id, ref.chat_id, ref.message_id)).fetchone()
+            if row is not None and row['trashed_at'] is None:
+                raise IntakeConflict('该消息的历史来源聊天类型存在冲突，请先在素材库核实并移除后再重采。')
+        return row
 
     def _by_bot(self, bot: BotRef) -> dict | None:
         return self.conn.execute(
@@ -322,18 +438,30 @@ class PgIntakeStore:
             (caption, file_name, topic, album.group_id if album else None, album.index if album else None,
              album.size if album else None, row['id'])).fetchone()
 
-    def _insert_asset(self, new: NewAsset, generation=0) -> dict:
+    def _next_generation(self, ref: SourceRef) -> int:
+        row = self.conn.execute(
+            'SELECT max(generation) AS generation FROM intake_assets '
+            'WHERE source_chat_id=%s AND source_message_id=%s AND source_account=%s',
+            (ref.chat_id, ref.message_id, ref.account or '')).fetchone()
+        current = row['generation'] if row is not None else None
+        return int(current) + 1 if current is not None else 0
+
+    def _insert_asset(self, new: NewAsset, generation=0, *, reserved=None) -> dict:
+        if reserved is None:
+            reserved = bool(generation)
         ref, album, media = new.ref, new.album, new.media
         row = self.conn.execute(
             f'INSERT INTO intake_assets ({_ASSET_COLUMNS}, generation, trashed_at) '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END) '
-            'ON CONFLICT (source_chat_id, source_message_id) WHERE source_chat_id IS NOT NULL AND NOT retired DO NOTHING '
+            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END) '
+            'ON CONFLICT DO NOTHING '
             f'RETURNING {_ASSET_READ}',
             (uuid.uuid4(), new.origin,
-             ref.chat_id if ref else None, ref.message_id if ref else None, ref.topic_id if ref else None,
+             ref.chat_id if ref else None, ref.message_id if ref else None, (ref.account or '') if ref else '',
+             ref.topic_id if ref else None,
              album.group_id if album else None, album.index if album else None, album.size if album else None,
-             media.kind, media.file_name, media.caption, media.size_bytes, media.duration_ms, generation, bool(generation))).fetchone()
-        if row is None and generation:
+             media.kind, media.file_name, media.caption, media.size_bytes, media.duration_ms,
+             generation, bool(reserved))).fetchone()
+        if row is None and reserved:
             raise IntakeConflict('重采代次冲突，未发送。')
         if row is None:  # 并发登记了同一条来源消息
             row = self._fill(self._by_source(ref), new)
@@ -354,7 +482,11 @@ class PgIntakeStore:
         if row is None and new.ref is not None:
             row = self._by_source(new.ref)
         created = row is None
-        row = self._insert_asset(new) if created else self._fill(row, new)
+        if created:
+            generation = self._next_generation(new.ref) if new.ref is not None else 0
+            row = self._insert_asset(new, generation, reserved=False)
+        else:
+            row = self._fill(row, new)
         if new.bot is not None:
             self._link_bot(row['id'], new.bot)
         return row, created
@@ -376,11 +508,14 @@ class PgIntakeStore:
                     return Registered(asset_from_row(previous), receipt, created=False, fresh=False)
                 raise IntakeConflict('重采回执与素材代次不符。')
             if (not previous or str(previous['id']) != plan['id'] or previous['generation'] + 1 != generation
-                    or not self.conn.execute('UPDATE intake_assets SET retired=true WHERE id=%s AND NOT retired '
-                                             'AND trashed_at IS NOT NULL AND cleanup_revision=%s',
+                    or not self.conn.execute(
+                        'UPDATE intake_assets SET retired=true, source_account = CASE '
+                        "WHEN source_conflict AND source_account = '' THEN 'conflict:' || id::text "
+                        'ELSE source_account END WHERE id=%s AND NOT retired '
+                        'AND trashed_at IS NOT NULL AND cleanup_revision=%s',
                                              (previous['id'], plan['revision'])).rowcount):
                 raise IntakeConflict('已移除素材的版本已变化。')
-            asset = asset_from_row(self._insert_asset(new, generation))
+            asset = asset_from_row(self._insert_asset(new, generation, reserved=True))
             receipt = self.conn.execute(
                 "INSERT INTO intake_receipts(id,asset_id,lane,dedupe_key,status) VALUES (%s,%s,'forward',%s,'pending') "
                 f'RETURNING {_RECEIPT_COLUMNS}', (uuid.uuid4(), asset.id, key)).fetchone()
@@ -393,6 +528,14 @@ class PgIntakeStore:
             "ORDER BY (status = 'sent') DESC, created_at LIMIT 1",
             (asset_id, ['sent', *OPEN])).fetchone()
 
+    def other_delivery(self, asset_id: uuid.UUID, *, exclude: uuid.UUID | None = None) -> Receipt | None:
+        row = self.conn.execute(
+            f'SELECT {_RECEIPT_COLUMNS} FROM intake_receipts WHERE asset_id = %s AND status = ANY(%s) '
+            "AND (%s::uuid IS NULL OR id <> %s) "
+            "ORDER BY (status = 'sent') DESC, CASE WHEN attempt_started THEN 0 ELSE 1 END, created_at LIMIT 1",
+            (asset_id, ['sent', *OPEN], exclude, exclude)).fetchone()
+        return None if row is None else receipt_from_row(row)
+
     def register(self, new: NewAsset, lane: Lane, key: str, *, reuse_delivered: bool = False) -> Registered:
         with self.conn.transaction():
             if new.bot is not None:
@@ -403,10 +546,30 @@ class PgIntakeStore:
             row, created = self._find_or_insert(new)
             asset = asset_from_row(row, new.bot)
             if asset.generation and lane in ('forward', 'resend'):
+                if lane == 'resend' and not asset.trashed:
+                    receipt_key = resend_key(asset.ref, asset.generation)
+                    receipt = self.receipt(receipt_key)
+                    if receipt is not None:
+                        if receipt.asset_id != asset.id:
+                            raise IntakeConflict('当前代次缺少投递记录。')
+                        return Registered(asset, receipt, created, fresh=False)
+                    receipt = self.conn.execute(
+                        'INSERT INTO intake_receipts (id, asset_id, lane, dedupe_key, status) '
+                        "VALUES (%s, %s, 'resend', %s, 'pending') "
+                        f'RETURNING {_RECEIPT_COLUMNS}',
+                        (uuid.uuid4(), asset.id, receipt_key)).fetchone()
+                    return Registered(asset, receipt_from_row(receipt), created, fresh=True)
                 receipt = self.receipt(forward_key(asset.ref, asset.generation))
-                if not receipt or receipt.asset_id != asset.id:
-                    raise IntakeConflict('当前代次缺少投递记录。')
-                return Registered(asset, receipt, created=False, fresh=False)
+                if receipt is not None and receipt.asset_id == asset.id:
+                    return Registered(asset, receipt, created, fresh=False)
+                if lane == 'forward' and created and receipt is None:
+                    receipt = self.conn.execute(
+                        'INSERT INTO intake_receipts (id, asset_id, lane, dedupe_key, status) '
+                        "VALUES (%s, %s, 'forward', %s, 'pending') "
+                        f'RETURNING {_RECEIPT_COLUMNS}',
+                        (uuid.uuid4(), asset.id, forward_key(asset.ref, asset.generation))).fetchone()
+                    return Registered(asset, receipt_from_row(receipt), created, fresh=True)
+                raise IntakeConflict('当前代次缺少投递记录。')
             existing = self.conn.execute(
                 f'SELECT {_RECEIPT_COLUMNS} FROM intake_receipts WHERE dedupe_key = %s FOR UPDATE', (key,)).fetchone()
             if existing is not None:
@@ -455,34 +618,57 @@ class PgIntakeStore:
                 return keep
             if relay is not None:
                 self._take_relay(current, relay)
-                if current.lane == 'forward' and current.key.count(':') == 4:
+                asset_meta = self.conn.execute(
+                    'SELECT generation, trashed_at FROM intake_assets WHERE id=%s', (current.asset_id,)).fetchone()
+                if (current.lane == 'forward' and asset_meta and asset_meta['generation']
+                        and asset_meta['trashed_at'] is not None):
                     # Before the 0034 delivery trigger, in the same transaction. Once removed
                     # or reserved again, cleanup_revision is never zero on this row again.
                     if not current.attempt_started or not current.ticket:
                         raise IntakeConflict('重采缺少已启动的独立副本凭据。')
                     self.conn.execute('UPDATE intake_assets SET trashed_at=NULL WHERE id=%s AND NOT retired '
                                       'AND generation=%s AND cleanup_revision=0 AND trashed_at IS NOT NULL',
-                                      (current.asset_id, int(current.key.split(':')[3])))
+                                      (current.asset_id, int(current.key.split(':')[-2])))
             row = self.conn.execute(
                 'UPDATE intake_receipts SET status = %s, relay_chat_id = %s, relay_message_id = %s, '
-                '  error = %s, ticket = COALESCE(%s, ticket), updated_at = now() '
+                "  error = %s, ticket = COALESCE(%s, ticket), "
+                "  attempt_started = CASE WHEN %s = 'absent' THEN false ELSE attempt_started END, updated_at = now() "
                 f'WHERE id = %s RETURNING {_RECEIPT_COLUMNS}',
                 (status, relay[0] if relay else None, relay[1] if relay else None, _clip(error), ticket,
-                 receipt_id)).fetchone()
+                 status, receipt_id)).fetchone()
             return receipt_from_row(row)
 
-    def claim(self, receipt_id: uuid.UUID) -> Receipt | None:
+    def settle_unstarted(self, receipt_id: uuid.UUID, status: Status, *, error: str | None = None) -> Receipt | None:
         with self.conn.transaction():
-            asset = self.conn.execute('SELECT a.trashed_at FROM intake_receipts r JOIN intake_assets a '
+            row = self.conn.execute(
+                "UPDATE intake_receipts SET status = %s, attempt_started = false, ticket = NULL, "
+                'relay_chat_id = NULL, relay_message_id = NULL, error = %s, updated_at = now() '
+                "WHERE id = %s AND status = 'pending' AND NOT attempt_started "
+                'AND ticket IS NULL AND relay_chat_id IS NULL AND relay_message_id IS NULL '
+                f'RETURNING {_RECEIPT_COLUMNS}',
+                (status, None if error is None else error[:500], receipt_id)).fetchone()
+        return None if row is None else receipt_from_row(row)
+
+    def claim(self, receipt_id: uuid.UUID, *, generation=None, asset_id=None) -> Receipt | None:
+        with self.conn.transaction():
+            asset = self.conn.execute('SELECT a.id, a.trashed_at, a.generation, a.retired '
+                                      'FROM intake_receipts r JOIN intake_assets a '
                                       'ON a.id = r.asset_id WHERE r.id = %s FOR UPDATE OF a', (receipt_id,)).fetchone()
-            if not asset or asset['trashed_at'] is not None:
+            if not asset or asset['retired']:
+                return None
+            allowed_trashed = (generation is not None and asset_id is not None
+                               and int(asset['generation']) == int(generation)
+                               and str(asset['id']) == str(asset_id))
+            if asset['trashed_at'] is not None and not allowed_trashed:
                 return None
             row = self.conn.execute(
                 "UPDATE intake_receipts SET status = 'pending', attempt_started = false, error = NULL, ticket = NULL, updated_at = now() "
                 "WHERE id = %s AND (status = 'absent' OR (lane = 'forward' AND status = 'unknown' "
-                "AND NOT attempt_started AND ticket IS NULL AND relay_message_id IS NULL "
+                "AND NOT attempt_started AND ticket IS NULL AND relay_message_id IS NULL)) "
                 "AND NOT EXISTS (SELECT 1 FROM intake_receipts other WHERE other.asset_id = intake_receipts.asset_id "
-                "AND other.id <> intake_receipts.id AND other.status IN ('sent', 'pending', 'unknown')))) "
+                "AND other.id <> intake_receipts.id AND other.status IN ('sent', 'pending', 'unknown') "
+                "AND NOT (other.lane = 'forward' AND other.status = 'unknown' AND NOT other.attempt_started "
+                "AND other.ticket IS NULL AND other.relay_message_id IS NULL)) "
                 f"RETURNING {_RECEIPT_COLUMNS}", (receipt_id,)).fetchone()
         return None if row is None else receipt_from_row(row)
 
@@ -545,17 +731,19 @@ class PgIntakeStore:
                           (f'intake-relay:{relay[0]}:{relay[1]}',))
 
 
-def _parse_cursor(cursor: str) -> tuple[str, str, str]:
+def _parse_cursor(cursor: str) -> tuple[str, str, str, str, str, str]:
     parts = cursor.split('|')
-    if len(parts) != 3:
+    if len(parts) != 6 or parts[0] not in ('0', '1'):
         raise ValueError('分页游标无效')
     try:
-        datetime.fromisoformat(parts[0]) if ':' in parts[0] else int(parts[0])
         int(parts[1])
-        uuid.UUID(parts[2])
+        int(parts[2])
+        int(parts[3])
+        int(parts[4])
+        uuid.UUID(parts[5])
     except ValueError:
         raise ValueError('分页游标无效') from None
-    return parts[0], parts[1], parts[2]
+    return parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
 
 
 def observed_asset(event: RelayEvent) -> NewAsset:

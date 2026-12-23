@@ -57,7 +57,7 @@ class TitleBot:
                 or asset.media.size_bytes not in (None, 0, getattr(document, 'size', None))):
             raise ValueError('中转消息已失联、媒体已变更或与回执不符。')
         if asset.ref is not None and (ref := forwarded_source(message)) is not None and (
-            (ref.chat_id, ref.message_id) != (asset.ref.chat_id, asset.ref.message_id)
+            ref.chat_id != asset.ref.chat_id or ref.message_id != asset.ref.message_id
         ):
             raise ValueError('中转消息的转发来源与已登记素材不符。')
         return message
@@ -85,7 +85,9 @@ class TitleBot:
                     raise ValueError('工作台的中转或来源授权已变更。')
                 peer = await self._peer()
                 identity = copy_identity(receipt.ticket)
-                if identity and (asset.ref is None or identity[:2] != (asset.ref.chat_id, asset.ref.message_id)):
+                from ..intake import same_chat_identity
+                if identity and (asset.ref is None or identity[1] != asset.ref.message_id
+                                 or not same_chat_identity(identity[0], asset.ref.chat_id, asset.ref.account)):
                     raise ValueError('工作副本回执的来源与素材不符。')
                 message = await self._message(peer, receipt.relay[1], asset,
                                               document_id=identity[3] if identity else None)
@@ -192,4 +194,3 @@ class TitleBot:
             pass
         # 只读核对无法证明未送达。保留原尝试，避免迟到的旧编辑覆盖新标题。
         self.flow.finish(asset.id, attempt, unknown=True, error='尚未核对到这次操作的回执，可再次核对。')
-

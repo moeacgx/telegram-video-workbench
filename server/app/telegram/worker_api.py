@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -12,12 +13,13 @@ from urllib.request import ProxyHandler, Request as HttpRequest, build_opener
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, ValidationError
-from telethon import errors
+from telethon import errors, types
 
 from ..assets_api import CacheDirLocator
 from ..intake import Media, PgIntakeStore, raw_chat_id
 from ..media_preview.original import OriginalDamaged, OriginalEvidenceConflict, OriginalUnverified
 from ..site_metadata import NoRedirect
+from ..topics import is_ordinary_group
 from .history import MAX_MESSAGE_ID, HistoryAlbumBoundaryError, history_page, valid_history_dates
 from .inbox import PgInbox
 from .jobs import PgOriginalJobs, PgTelegramJobs, RECHECK_SECONDS, record_worker_presence, worker_presence
@@ -29,6 +31,7 @@ from .runtime import AccountBusy, AccountUnavailable, SOURCE_READ_DENIED, Source
 
 WORKER_TOKEN_KEYS = {'agent': 'WVB_TELEGRAM_AGENT_INTERNAL_TOKEN', 'bot': 'WVB_TELEGRAM_BOT_INTERNAL_TOKEN'}
 AGENT_ACTIONS = frozenset({'claim', 'renew', 'finish'})
+MAX_RANGE_MESSAGES = 1000
 
 
 def worker_token(role):
@@ -83,17 +86,54 @@ def intake_worker_status(db, sources, *, managed=False):
 
 
 def media_for(message):
-    if message.photo:
-        size = getattr(getattr(message, 'file', None), 'size', None)
-        return Media('photo', None, size, caption=message.raw_text or None)
-    if not message.document:
+    media = getattr(message, 'media', None)
+    # Telethon's convenience photo/document properties also expose web preview
+    # media and service actions such as ChatEditPhoto. Those are not copyable
+    # source media, even though `.photo`/`.document` look non-empty.
+    if getattr(message, 'action', None) is not None or getattr(message, 'web_preview', None) is not None:
         return None
-    name = getattr(message.file, 'name', None)
-    duration = getattr(message.file, 'duration', None)
-    video = message.video or (getattr(message.document, 'mime_type', '') or '').startswith('video/')
+    if isinstance(media, types.MessageMediaWebPage):
+        return None
+    if isinstance(media, types.MessageMediaPhoto):
+        if not isinstance(getattr(media, 'photo', None), types.Photo):
+            return None
+        is_photo = True
+    elif isinstance(media, types.MessageMediaDocument):
+        if not isinstance(getattr(media, 'document', None), types.Document):
+            return None
+        is_photo = False
+    else:
+        # Synthetic fixtures do not carry Telethon media types; keep their
+        # duck-typed photo/document handling without accepting previews above.
+        is_photo = bool(getattr(message, 'photo', None))
+        if not is_photo and not getattr(message, 'document', None):
+            return None
+    if is_photo:
+        size = getattr(getattr(message, 'file', None), 'size', None)
+        return Media('photo', None, size, caption=getattr(message, 'raw_text', None) or None)
+    document = getattr(message, 'document', None)
+    file = getattr(message, 'file', None)
+    name = getattr(file, 'name', None)
+    duration = getattr(file, 'duration', None)
+    video = getattr(message, 'video', None) or (getattr(document, 'mime_type', '') or '').startswith('video/')
     return Media('video' if video else 'document', name[:300] if name else None,
-                 message.document.size, duration_ms=round(duration * 1000) if duration is not None else None,
-                 caption=message.raw_text or None)
+                 getattr(document, 'size', None),
+                 duration_ms=round(duration * 1000) if duration is not None else None,
+                 caption=getattr(message, 'raw_text', None) or None)
+
+
+def source_binding_token(conn, source, *, fixed=False) -> str:
+    row = conn.execute(
+        'SELECT revision,peer,account,forum,kind,topic_id FROM console_sources WHERE id=%s',
+        (source.id,)).fetchone()
+    if row is not None and not fixed and (
+            row['peer'] != source.peer or row['account'] != (source.account or '')
+            or bool(row['forum']) != bool(source.forum) or row['kind'] != source.kind
+            or row['topic_id'] != source.topic_id):
+        raise HTTPException(409, '来源绑定已变化，请重新读取来源历史。')
+    value = [source.id, source.kind, str(source.peer), source.account or '', bool(source.forum),
+             source.topic_id, row['revision'] if row else None]
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 async def call(action, data, *, role='agent'):
@@ -152,7 +192,8 @@ class IntakeScope(BaseModel):
 class Job(BaseModel):
     source: str
     proof: str | None = Field(None, pattern=r'^[0-9]{10}:[0-9a-f]{64}$')
-    ids: list[int] | None = Field(default=None, min_length=1, max_length=100)
+    binding: str | None = Field(None, pattern=r'^[0-9a-f]{64}$')
+    ids: list[int] | None = Field(default=None, min_length=1)
     first: int | None = Field(default=None, ge=1, le=MAX_MESSAGE_ID)
     last: int | None = Field(default=None, ge=1, le=MAX_MESSAGE_ID)
     scope: IntakeScope | None = None
@@ -172,54 +213,111 @@ class ItemResult(BaseModel):
 
 
 class Finish(Lease):
-    results: list[ItemResult] = Field(default_factory=list, max_length=100)
+    results: list[ItemResult] = Field(default_factory=list)
     error: str | None = Field(default=None, max_length=500)
     retryable: bool = False
-    retryAfter: int = Field(default=RECHECK_SECONDS, ge=RECHECK_SECONDS, le=2**31-1)
+    retryAfter: int = Field(default=RECHECK_SECONDS, ge=1, le=2**31-1)
+    deferAuto: bool = False
 
 
-def verified_cursor(conn, source, jobs, topic):
+def verified_cursor(conn, source, topic):
     # A successful send alone does not establish the forum topic. Match each
     # delivery against its registered source message before advancing.
     if source.can_have_topics and topic is None:
         return None
-    expected = {}
-    for job in jobs:
-        if job['state'] != 'finished':
-            return None
-        ids = set(job['message_ids'])
-        for item in job['results']:
-            if item.get('status') != 'sent' or not item.get('receipt') or item.get('messageId') not in ids:
-                return None
-            ids.remove(item['messageId'])
-            expected[item['receipt']] = item['messageId']
-        if ids:
-            return None
-    if not expected:
+    recent = """
+        WITH recent AS (
+          SELECT id,state,account,source_peer,message_ids,results
+          FROM telegram_intake_jobs
+          WHERE source_id=%s AND COALESCE(source_snapshot->>'auto_listen','false') <> 'true'
+          ORDER BY created_at DESC, id DESC LIMIT 100
+        ), selected AS (
+          SELECT * FROM recent WHERE account=%s AND source_peer=%s
+        )
+    """
+    row = conn.execute(recent + """,
+        stats AS (
+          SELECT count(*) AS jobs,
+                 count(*) FILTER (
+                   WHERE r.state='finished'
+                     AND jsonb_array_length(r.results)=jsonb_array_length(r.message_ids)
+                     AND jsonb_array_length(r.results)=(
+                       SELECT count(DISTINCT i->>'messageId') FROM jsonb_array_elements(r.results) i)
+                     AND jsonb_array_length(r.results)=(
+                       SELECT count(DISTINCT i->>'receipt') FROM jsonb_array_elements(r.results) i)
+                     AND NOT EXISTS (
+                       SELECT i->>'messageId' FROM jsonb_array_elements(r.results) i
+                       EXCEPT
+                       SELECT m FROM jsonb_array_elements_text(r.message_ids) m)
+                     AND NOT EXISTS (
+                       SELECT m FROM jsonb_array_elements_text(r.message_ids) m
+                       EXCEPT
+                       SELECT i->>'messageId' FROM jsonb_array_elements(r.results) i)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(r.results) i
+                     WHERE i->>'status' IS DISTINCT FROM 'sent'
+                       OR COALESCE(i->>'receipt','')=''
+                       OR COALESCE(i->>'receipt','') !~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                       OR COALESCE(i->>'messageId','') !~ '^[0-9]+$')
+                 ) AS valid,
+                 COALESCE(sum(jsonb_array_length(r.results)),0) AS items
+          FROM selected r
+        ),
+        verified AS (
+          SELECT count(*) AS verified_items,
+                 count(a.id) AS matched,
+                 max((i->>'messageId')::bigint) FILTER (
+                   WHERE a.id IS NOT NULL AND (%s::bigint IS NULL OR a.source_topic_id=%s::bigint)
+                 ) AS last,
+                 count(*) FILTER (
+                   WHERE a.id IS NOT NULL AND %s::bigint IS NOT NULL
+                     AND COALESCE(a.source_topic_id,0) = 0
+                 ) AS missing_topic
+          FROM selected s
+          CROSS JOIN LATERAL jsonb_array_elements(s.results) i
+          LEFT JOIN intake_receipts rc
+            ON rc.id = CASE
+                 WHEN COALESCE(i->>'receipt','') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                 THEN (i->>'receipt')::uuid
+               END
+           AND rc.status = 'sent'
+          LEFT JOIN intake_assets a
+            ON a.id = rc.asset_id AND a.source_chat_id = %s AND a.source_account = %s
+           AND a.source_message_id = (i->>'messageId')::bigint
+           AND NOT a.source_conflict
+        )
+        SELECT jobs, valid, items, verified_items, matched, last, missing_topic
+        FROM stats CROSS JOIN verified
+    """, (source.id, source.account, source.peer, topic, topic, topic,
+          raw_chat_id(source.peer), source.account if is_ordinary_group(source) else '')).fetchone()
+    if row['jobs'] <= 0 or row['valid'] != row['jobs'] or row['items'] <= 0:
         return None
-    verified = conn.execute("""SELECT r.id::text AS receipt, a.source_message_id, a.source_topic_id
-        FROM intake_receipts r JOIN intake_assets a ON a.id = r.asset_id
-        WHERE r.id = ANY(%s::uuid[]) AND r.status = 'sent' AND a.source_chat_id = %s""",
-        (list(expected), raw_chat_id(source.peer)))
-    last = None
-    for row in verified:
-        message = expected.pop(row['receipt'], None)
-        if not message or row['source_message_id'] != message or (topic and not row['source_topic_id']):
-            return None
-        if topic is None or row['source_topic_id'] == topic:
-            last = max(last or 0, message)
-    return None if expected else last
+    if (row['matched'] != row['verified_items'] or row['missing_topic'] > 0
+            or row['verified_items'] != row['items']):
+        return None
+    return row['last']
 
 
 def job_body(job, *, source=None):
     results = job['results']
     body = {'id': job['id'], 'source': job['source_id'], 'ids': job['message_ids'], 'state': job['state'],
             'results': results, 'receipts': [item['receipt'] for item in results if item.get('receipt')],
-            'error': job['error']}
-    body['scope'] = (job.get('source_snapshot') or {}).get('intake_scope')
+            'error': job['error'], 'autoListen': bool((job.get('source_snapshot') or {}).get('auto_listen'))}
+    stored = job.get('source_snapshot') or {}
+    scope = stored.get('intake_scope')
+    if stored.get('auto_listen') and int(stored.get('listen_topic') or 0) > 0:
+        scope = {**(scope or {}), 'topic': int(stored['listen_topic'])}
+    body['scope'] = scope
     body['paused'] = job.get('paused_ids', [])
     if source is not None:
-        body.update(source=job.get('source_snapshot') or asdict(source), lease=job['lease_token'])
+        snapshot = asdict(source)
+        snapshot['allow_copy_media'] = (bool(stored.get('allow_copy_media'))
+                                        and bool(source.allow_copy_media))
+        for key in ('recollect', 'intake_scope', 'auto_listen', 'listen_topic',
+                    'listen_group_epoch', 'listen_topic_epoch'):
+            if key in stored:
+                snapshot[key] = stored[key]
+        body.update(source=snapshot, lease=job['lease_token'])
     return body
 
 
@@ -340,6 +438,13 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         response.headers['Cache-Control'] = 'private, no-store'
         if not valid_history_dates(start, end) or (first is not None and last is not None and first > last):
             raise HTTPException(422, '日期范围须包含时区且顺序有效，消息范围须从小到大。')
+        with db() as conn:
+            binding = source_binding_token(conn, source, fixed=source in registry.fixed)
+        from .listen import flood_wait_remaining, record_flood_wait
+        remaining = flood_wait_remaining(source.account, db=db)
+        if remaining > 0:
+            raise HTTPException(429, '该账号正在等待 Telegram 限流恢复，请稍后重试。',
+                                headers={'Retry-After': str(max(1, int(remaining) + 1))})
         try:
             async with asyncio.timeout(25), open_user(db, source.account) as tg:
                 page = await history_page(tg, source, read_media=media_for, limit=limit,
@@ -352,6 +457,10 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
                     for item in page['items']:
                         item['removed'] = rows.get(item['messageId'], {}).get('removed', False)
                 await asyncio.to_thread(annotate)
+            with db() as conn:
+                if source_binding_token(conn, source, fixed=source in registry.fixed) != binding:
+                    raise HTTPException(409, '来源绑定已变化，请重新读取历史。')
+            page['binding'] = binding
             return page
         except AccountUnavailable as exc:
             raise HTTPException(409, str(exc)) from None
@@ -360,6 +469,7 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         except (SourceDenied, *SOURCE_READ_DENIED):
             raise HTTPException(403, '当前账号没有读取该来源的权限。') from None
         except errors.FloodWaitError as exc:
+            record_flood_wait(source.account, exc.seconds, db=db)
             raise HTTPException(429, '读取历史被 Telegram 限流。', headers={'Retry-After': str(exc.seconds)}) from None
         except HistoryAlbumBoundaryError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -383,10 +493,12 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         source = source_for(body.source)
         if body.ids and body.first is None and body.last is None and all(0 < i <= MAX_MESSAGE_ID for i in body.ids):
             ids = sorted(set(body.ids))
-        elif body.ids is None and body.first is not None and body.last is not None and 0 <= body.last - body.first < 100:
+        elif body.ids is None and body.first is not None and body.last is not None and body.first <= body.last:
+            if body.last - body.first >= MAX_RANGE_MESSAGES:
+                raise HTTPException(422, f'连续消息范围一次最多 {MAX_RANGE_MESSAGES} 条消息，请直接提交明确选择的消息 ID 列表。')
             ids = list(range(body.first, body.last + 1))
         else:
-            raise HTTPException(422, '请选择消息列表，或提交最多含 100 个消息 ID 的连续范围。')
+            raise HTTPException(422, '请提交明确选择的消息 ID 列表，或有效的连续消息范围。')
         scope = body.scope
         if scope:
             if not valid_history_dates(scope.start, scope.end) or (scope.first and scope.last and scope.first > scope.last):
@@ -404,8 +516,29 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
             live=load(lambda:nullcontext(conn))
             if live.revision!=get().revision:
                 raise HTTPException(409,'应用或中转目标已变化，请重新读取来源。')
-            return submit(PgTelegramJobs(conn), source, ids, scope.model_dump(mode='json') if scope else None,
-                          live, preview=preview, proof=body.proof, sign=sign_selection)
+            scope_data = scope.model_dump(mode='json') if scope else None
+            if body.proof:
+                from hashlib import sha256
+                used = conn.execute('SELECT id FROM telegram_intake_jobs WHERE confirmation_hash=%s',
+                                    (sha256(body.proof.encode()).hexdigest(),)).fetchone()
+                if used is not None:
+                    existing = PgTelegramJobs(conn).get(used['id'])
+                    if existing is None or (
+                            existing['source_id'], existing['account'], existing['source_peer'],
+                            existing['message_ids'], (existing.get('source_snapshot') or {}).get('intake_scope'),
+                    ) != (source.id, source.account, source.peer, ids, scope_data):
+                        raise HTTPException(409, '确认与所选来源、消息或范围不符。')
+                    return existing
+            current_binding = source_binding_token(conn, source, fixed=source in registry.fixed)
+            from ..topics import is_ordinary_group
+            if body.binding:
+                if body.binding != current_binding:
+                    raise HTTPException(409, '来源绑定已变化，请重新读取历史后再提交。')
+            elif is_ordinary_group(source):
+                raise HTTPException(409, '请重新读取来源历史后再提交。')
+            job = submit(PgTelegramJobs(conn), source, ids, scope_data,
+                         live, preview=preview, proof=body.proof, sign=sign_selection)
+            return job
 
     @router.get('/api/telegram/jobs')
     def recent(request: Request, source: str | None = None, topic: int | None = Query(None,ge=1,le=MAX_MESSAGE_ID),state:str|None=None):
@@ -418,34 +551,57 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         if state and state not in states:raise HTTPException(422,'未知采集筛选状态。')
         last=None
         with db() as conn:
-            rows = conn.execute('SELECT id,source_id,account,source_peer,state,message_ids,results FROM telegram_intake_jobs '
+            rows = conn.execute('SELECT id,source_id,account,source_peer FROM telegram_intake_jobs '
                                 'WHERE (%s::text IS NULL OR source_id=%s) AND (%s::text[] IS NULL OR state=ANY(%s)) '
                                 'ORDER BY created_at DESC LIMIT 100', (source,source,list(states[state]) if state else None,list(states[state]) if state else None))
             jobs = [row for row in rows if (s:=registry.get(row['source_id'])) and
                      (s.account,s.peer)==(row['account'],row['source_peer'])]
             if selected and not state:
-                last=verified_cursor(conn, selected, jobs, topic)
+                last=verified_cursor(conn, selected, topic)
         return {'ids':[row['id'] for row in jobs], 'lastSent':last if source else None}
 
     @router.get('/api/telegram/jobs/{job_id}')
     def status(job_id: UUID, request: Request):
         if operator is None:require_operator(request)
         else:operator(request)
-        with db() as conn:
+        with db() as conn, conn.transaction():
             jobs = PgTelegramJobs(conn)
             job = jobs.get(job_id)
             if enabled() and job and job['state'] in ('queued', 'claimed', 'needs_reconcile') and not jobs.claimable(job['account']):
                 configured = [asdict(source) for source in registry.all() if user_id(source.account)]
-                jobs.fail_unrouted(configured, job_id=job_id)
+                jobs.fail_unrouted(
+                    configured, job_id=job_id, skip_auto=True,
+                    fixed_accounts={source.id: source.account or '' for source in registry.fixed},
+                    registry=registry)
                 job = jobs.get(job_id)
             if job and job['state'] == 'failed':
+                locked = getattr(jobs, 'get_locked', None)
+                if locked is not None:
+                    job = locked(job_id) or job
+                started_ids = {item['messageId'] for item in (job.get('results') or [])
+                               if item.get('status') in ('sent', 'pending', 'unknown')}
+                before = json.dumps(job.get('results') or [], default=str, sort_keys=True)
                 jobs.refresh_failed_results(job)
+                changed = json.dumps(job.get('results') or [], default=str, sort_keys=True) != before
+                if changed:
+                    conn.execute('UPDATE telegram_intake_jobs SET results = %s::jsonb WHERE id = %s',
+                                 (json.dumps(job['results']), job['id']))
+                if changed and not (job.get('source_snapshot') or {}).get('auto_listen'):
+                    eligible = {**job, 'results': [item for item in (job.get('results') or [])
+                                                   if item.get('messageId') in started_ids]}
+                    if eligible['results']:
+                        jobs.advance_collect_cursors(eligible, registry=registry)
+            source = registry.get(job['source_id']) if job is not None else None
+            binding = (source_binding_token(conn, source, fixed=source in registry.fixed)
+                       if source is not None and source.account == job['account']
+                       and source.peer == job['source_peer'] else None)
         if job is None:
             raise HTTPException(404, 'Job not found')
-        source = registry.get(job['source_id'])
-        if source is None or source.account != job['account'] or source.peer != job['source_peer']:
+        if binding is None:
             raise HTTPException(403, '来源授权已变更。')
-        return job_body(job)
+        body = job_body(job)
+        body['binding'] = binding
+        return body
 
     @router.get('/api/telegram/recovery')
     def recovery(request: Request, response: Response):
@@ -575,19 +731,139 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
             account = data.get('account')
             if user_id(account) is None:
                 raise HTTPException(422, 'Invalid Telegram account')
+            session_pid = data.get('sessionPid')
+            if session_pid is not None and (type(session_pid) is not int or session_pid <= 0):
+                raise HTTPException(422, 'Invalid session holder')
             with db() as conn:
                 jobs = PgTelegramJobs(conn)
                 if not jobs.claimable(account):
                     return None
-                job = jobs.claim(account)
-                if job is None:
-                    return None
-                source = registry.get(job['source_id'])
-                if source is not None and source.account == account and source.peer == job['source_peer']:
+
+                def retire_manual(job, reason):
+                    with conn.transaction():
+                        jobs.finish(job['id'], job['lease_token'], 'failed', job['results'],
+                                    reason, defer_auto=True)
+                        current = jobs.get(job['id'])
+                        if current is None or (current.get('source_snapshot') or {}).get('auto_listen'):
+                            return
+                        before = json.dumps(current.get('results') or [], default=str, sort_keys=True)
+                        jobs.refresh_failed_results(current, recover_missing=True)
+                        if json.dumps(current.get('results') or [], default=str,
+                                      sort_keys=True) != before:
+                            conn.execute(
+                                'UPDATE telegram_intake_jobs SET results = %s::jsonb WHERE id = %s',
+                                (json.dumps(current['results']), current['id']))
+                        jobs.advance_collect_cursors(current, registry=registry)
+
+                for _ in range(1000):
+                    job = (jobs.claim(account, session_pid=session_pid)
+                           if session_pid is not None else jobs.claim(account))
+                    if job is None:
+                        return None
+                    source = registry.get(job['source_id'])
+                    if source is None or source.account != account or source.peer != job['source_peer']:
+                        snapshot = job.get('source_snapshot') or {}
+                        if snapshot.get('auto_listen'):
+                            body = job_body(job)
+                            body.update(source=dict(snapshot), lease=job['lease_token'],
+                                        bindingError='来源授权或聊天标识已变更。')
+                            return body
+                        retire_manual(job, '来源授权或聊天标识已变更。')
+                        continue
                     snapshot = job.get('source_snapshot') or {}
-                    if not snapshot.get('recollect') or all(snapshot.get(k) == v for k, v in asdict(source).items()):
-                        return job_body(job, source=source)
-                jobs.finish(job['id'], job['lease_token'], 'failed', job['results'], '来源授权或聊天标识已变更。')
+                    if snapshot.get('auto_listen') and (
+                            snapshot.get('account') != source.account
+                            or snapshot.get('peer') != source.peer
+                            or snapshot.get('kind') != source.kind
+                            or bool(snapshot.get('forum')) != bool(source.forum)
+                            or str(snapshot.get('topic_id') or '') != str(source.topic_id or '')):
+                        body = job_body(job)
+                        body.update(source=dict(snapshot), lease=job['lease_token'],
+                                    bindingError='来源授权或聊天标识已变更。')
+                        return body
+                    if snapshot.get('recollect') and not all(snapshot.get(k) == v for k, v in asdict(source).items()):
+                        if snapshot.get('auto_listen'):
+                            body = job_body(job)
+                            body.update(source=dict(snapshot), lease=job['lease_token'],
+                                        bindingError='来源授权或聊天标识已变更。')
+                            return body
+                        retire_manual(job, '来源授权或聊天标识已变更。')
+                        continue
+                    if snapshot.get('auto_listen'):
+                        from .listen import LISTEN_ORDINARY_OFFSET, auto_listen_current, worker_chat_id
+                        job_chat = worker_chat_id(snapshot, job['source_peer'])
+                        if not auto_listen_current(conn, snapshot, job['source_peer']):
+                            asset_account = source.account if job_chat >= LISTEN_ORDINARY_OFFSET else ''
+                            receipts = conn.execute(
+                                'SELECT a.source_message_id, r.id::text AS receipt, r.status, r.attempt_started, '
+                                '  a.generation, a.retired '
+                                'FROM intake_receipts r JOIN intake_assets a ON a.id=r.asset_id '
+                                'WHERE a.source_chat_id=%s AND a.source_account=%s '
+                                "  AND a.source_message_id=ANY(%s) AND r.lane IN ('forward','resend') "
+                                'ORDER BY a.retired, a.generation, r.updated_at DESC',
+                                (raw_chat_id(job['source_peer']), asset_account or '',
+                                 list(job['message_ids']))).fetchall()
+                            previous_results = {int(item.get('messageId') or 0): item
+                                                for item in (job.get('results') or [])
+                                                if isinstance(item, dict)}
+                            invoice_options: dict[int, list] = {}
+                            for row in receipts:
+                                invoice_options.setdefault(int(row['source_message_id']), []).append(row)
+
+                            def preferred_receipt(message_id: int, known: str | None):
+                                rows = invoice_options.get(message_id, [])
+                                if known:
+                                    matched = next((row for row in rows if row['receipt'] == known), None)
+                                    if matched is not None:
+                                        return matched
+                                active = [row for row in rows if not row['retired']]
+                                pool = active or rows
+                                if not pool:
+                                    return None
+                                generation = min(row['generation'] for row in pool)
+                                pool = [row for row in pool if row['generation'] == generation]
+                                for status in ('sent', 'pending', 'unknown'):
+                                    match = next((row for row in pool if row['status'] == status
+                                                  and (status == 'sent' or row['attempt_started'])), None)
+                                    if match is not None:
+                                        return match
+                                return pool[0]
+
+                            paused_ids = {int(x) for x in (job.get('paused_ids') or [])}
+                            lookup_results = []
+                            for message_id in job['message_ids']:
+                                previous_item = previous_results.get(message_id)
+                                if message_id in paused_ids and previous_item is not None:
+                                    lookup_results.append(previous_item)
+                                    continue
+                                known = str(previous_item.get('receipt')) if previous_item and previous_item.get('receipt') else None
+                                row = preferred_receipt(message_id, known)
+                                if row and row['status'] == 'sent':
+                                    lookup_results.append({
+                                        'messageId': message_id, 'status': 'sent',
+                                        'receipt': row['receipt'], 'error': None})
+                                elif row and row['status'] in ('pending', 'unknown') and row['attempt_started']:
+                                    lookup_results.append({
+                                        'messageId': message_id, 'status': 'pending',
+                                        'receipt': row['receipt'], 'error': None})
+                                elif message_id in previous_results:
+                                    item = previous_results[message_id]
+                                    if item.get('status') in ('pending', 'unknown'):
+                                        lookup_results.append({
+                                            'messageId': message_id, 'status': 'skipped',
+                                            'receipt': row['receipt'] if row else None,
+                                            'error': '自动监听已关闭，未发送。'})
+                                    else:
+                                        lookup_results.append(item)
+                                else:
+                                    lookup_results.append({
+                                        'messageId': message_id, 'status': 'skipped',
+                                        'receipt': row['receipt'] if row else None,
+                                        'error': '自动监听已关闭，未发送。'})
+                            body = job_body({**job, 'results': lookup_results}, source=source)
+                            body['paused'] = body.get('paused') or [0]
+                            return body
+                    return job_body(job, source=source)
                 return None
         if action in ('renew', 'finish'):
             try:
@@ -608,14 +884,35 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
                         state = 'finished'
                     if not lease.error and not lease.results:
                         raise HTTPException(422, 'Missing per-message results')
-                    if lease.results:
-                        job = jobs.get(lease.id)
-                        if job is None or job['lease_token'] != lease.lease:
-                            raise HTTPException(409, '领取令牌失效或已过期。')
-                        if [item.messageId for item in lease.results] != job['message_ids']:
-                            raise HTTPException(422, '回执条目须按顺序对应所有已领取的消息。')
                     results = [item.model_dump(mode='json') for item in lease.results] or None
-                    updated = jobs.finish(lease.id, lease.lease, state, results, lease.error, lease.retryAfter)
+                    with conn.transaction():
+                        if lease.results:
+                            job = jobs.get(lease.id)
+                            if job is None or job['lease_token'] != lease.lease:
+                                raise HTTPException(409, '领取令牌失效或已过期。')
+                            if [item.messageId for item in lease.results] != job['message_ids']:
+                                raise HTTPException(422, '回执条目须按顺序对应所有已领取的消息。')
+                        if lease.deferAuto:
+                            updated = jobs.finish(lease.id, lease.lease, state, results, lease.error,
+                                                  lease.retryAfter, defer_auto=True,
+                                                  fixed_accounts={source.id: source.account or ''
+                                                                  for source in registry.fixed})
+                        else:
+                            updated = jobs.finish(lease.id, lease.lease, state, results, lease.error,
+                                                  lease.retryAfter)
+                        if updated:
+                            current = jobs.get(lease.id)
+                            auto_listen = bool(((current or {}).get('source_snapshot') or {}).get('auto_listen'))
+                            if current is not None and not auto_listen:
+                                if len(current.get('results') or []) < len(current.get('message_ids') or []):
+                                    before = json.dumps(current.get('results') or [], default=str, sort_keys=True)
+                                    jobs.refresh_failed_results(current, recover_missing=True)
+                                    if json.dumps(current.get('results') or [], default=str,
+                                                  sort_keys=True) != before:
+                                        conn.execute(
+                                            'UPDATE telegram_intake_jobs SET results = %s::jsonb WHERE id = %s',
+                                            (json.dumps(current['results']), current['id']))
+                                jobs.advance_collect_cursors(current, registry=registry)
             if not updated:
                 raise HTTPException(409, '领取令牌失效或已过期。')
             return {'ok': True}

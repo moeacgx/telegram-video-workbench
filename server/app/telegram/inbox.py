@@ -149,6 +149,11 @@ class PgInbox:
                 self.finish(row, 'needs_reconcile', f'{rejection} 等待中转核对。' if rejection else '等待中转核对。')
                 return None
             if receipt.status == 'absent' and self.store.claim(receipt.id) is None:
+                other = self.store.other_delivery(receipt.asset_id, exclude=receipt.id)
+                if other is not None and other.status == 'sent':
+                    self.finish(row, 'done', rejection or other.error)
+                else:
+                    self.finish(row, 'queued', '等待其他入口投递结果。')
                 return None
             if rejection:
                 self.store.settle(receipt.id, 'content_protected', error=rejection)
@@ -217,8 +222,10 @@ class PgInbox:
             if receipt and receipt.lane == 'forward':
                 identity = copy_identity(line[0])
                 asset = self.store.asset(receipt.asset_id)
+                from ..intake import same_chat_identity
                 valid = (identity and asset and asset.ref
-                         and identity[:2] == (asset.ref.chat_id, asset.ref.message_id)
+                         and identity[1] == asset.ref.message_id
+                         and same_chat_identity(identity[0], asset.ref.chat_id, asset.ref.account)
                          and identity[3] == data.get('document_id')
                          and data.get('forwarded') is False and not data.get('reply_to'))
                 if not valid:

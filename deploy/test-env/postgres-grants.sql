@@ -32,7 +32,7 @@ GRANT UPDATE (trashed_at, cleanup_revision, submitted_at) ON intake_assets TO wv
 GRANT UPDATE (account_key, key_version, nonce, ciphertext, updated_at) ON account_sessions TO wvb_api;
 GRANT UPDATE (sha256) ON attachments TO wvb_api;
 GRANT UPDATE (collection_id) ON bunny_person_collections TO wvb_api;
-GRANT UPDATE (state, lease_token, lease_until, results, error, available_at) ON telegram_intake_jobs TO wvb_api;
+GRANT UPDATE (state, lease_token, lease_until, results, error, available_at, source_snapshot) ON telegram_intake_jobs TO wvb_api;
 GRANT UPDATE (state, attempts, available_at, error) ON telegram_original_jobs TO wvb_api;
 GRANT UPDATE (next_check_at) ON telegram_relay_progress TO wvb_api;
 GRANT UPDATE (acknowledged_at) ON telegram_bot_private_gaps TO wvb_api;
@@ -86,7 +86,7 @@ GRANT SELECT (account_key, kind, key_version, nonce, ciphertext) ON account_sess
 GRANT SELECT ON telegram_intake_jobs, telegram_agent_accounts, telegram_original_jobs, telegram_relay_progress TO wvb_agent;
 GRANT INSERT ON telegram_agent_accounts, telegram_relay_progress TO wvb_agent;
 GRANT UPDATE (claimable_until) ON telegram_agent_accounts TO wvb_agent;
-GRANT UPDATE (state, lease_token, lease_until, error, results) ON telegram_intake_jobs TO wvb_agent;
+GRANT UPDATE (state, lease_token, lease_until, error, results, source_snapshot) ON telegram_intake_jobs TO wvb_agent;
 GRANT UPDATE (state, lease_token, lease_until, attempts, verified, error, available_at) ON telegram_original_jobs TO wvb_agent;
 GRANT UPDATE (last_message_id, checked_at, next_check_at, error) ON telegram_relay_progress TO wvb_agent;
 -- Agent 从中转历史核实替换副本，重新排队等待 Bot 写入标题。
@@ -106,7 +106,13 @@ GRANT UPDATE (synced_revision, state, queued, attempt, error, updated_at) ON ass
 
 -- 两种工作进程都登记收片并归并回执。0009 的触发器以写回执者身份加入原片队列。
 GRANT SELECT, INSERT ON intake_assets, intake_receipts, telegram_intake_events TO wvb_agent, wvb_bot;
+GRANT INSERT ON telegram_intake_jobs TO wvb_agent;
+GRANT SELECT, INSERT, UPDATE ON telegram_listen_progress TO wvb_api, wvb_agent;
+GRANT SELECT, INSERT, UPDATE ON telegram_flood_waits TO wvb_api, wvb_agent;
+GRANT REFERENCES ON telegram_listen_progress TO wvb_publish;
+GRANT REFERENCES ON telegram_flood_waits TO wvb_publish;
 GRANT UPDATE (source_topic_id, album_group_id, album_index, album_size) ON intake_assets TO wvb_agent, wvb_bot;
+GRANT UPDATE (source_account) ON intake_assets TO wvb_agent;
 GRANT UPDATE (status, relay_chat_id, relay_message_id, error, ticket, updated_at, attempt_started)
   ON intake_receipts TO wvb_agent, wvb_bot;
 GRANT DELETE ON intake_receipts TO wvb_agent, wvb_bot;

@@ -29,6 +29,7 @@ async def read_profiles(db):
         rows=list(conn.execute("SELECT account_key,telegram_id,phone,display_name,username,profile_checked_at "
                                "FROM account_sessions WHERE kind='user' ORDER BY telegram_id"))
     if enabled():
+        from .listen import flood_wait_remaining, record_flood_wait
         threshold=datetime.now(timezone.utc)-timedelta(minutes=15)
         deadline=asyncio.get_running_loop().time()+10
         for row in rows:
@@ -37,11 +38,15 @@ async def read_profiles(db):
                 break
             if (row['phone'] and row['display_name']) or (row['profile_checked_at'] and row['profile_checked_at']>threshold):
                 continue
+            if flood_wait_remaining(row['account_key'], db=db) > 0:
+                continue
             lock=_locks.setdefault(row['account_key'],asyncio.Lock())
             if lock.locked():
                 continue
             try:
                 async with lock:
+                    if flood_wait_remaining(row['account_key'], db=db) > 0:
+                        continue
                     # Claim refresh before network access; failed reads are also throttled.
                     with db() as conn:
                         claimed=conn.execute("UPDATE account_sessions SET profile_checked_at=now() WHERE account_key=%s "
@@ -55,6 +60,8 @@ async def read_profiles(db):
                             continue
                         with db() as conn:
                             save_profile(conn,user)
+            except errors.FloodWaitError as exc:
+                record_flood_wait(row['account_key'], exc.seconds, db=db)
             except (AccountBusy,AccountUnavailable,HTTPException,psycopg.Error,errors.RPCError,TimeoutError,OSError):
                 # Keep the existing profile and stable-key fallback, with no personal data in errors/logs.
                 continue

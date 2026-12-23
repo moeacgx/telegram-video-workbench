@@ -297,28 +297,45 @@ class Thumbnails:
                  sha256(data).hexdigest(), data))
 
     async def _load(self, sessions, document):
+        from .listen import flood_wait_remaining, record_flood_wait
+        limited_delay = 0
+
+        def note_delay(delay):
+            nonlocal limited_delay
+            delay = max(1, int(delay))
+            limited_delay = delay if not limited_delay else min(limited_delay, delay)
+
         for account, stamp in sessions:
             if account in self.accounts:
                 raise AccountBusy
+            remaining = flood_wait_remaining(account, db=self.db)
+            if remaining > 0:
+                note_delay(remaining + 1)
+                continue
             try:
                 until = _get(self.cooldowns, account)
             except KeyError:
                 pass
             else:
-                raise HTTPException(429, headers={**HEADERS, 'Retry-After': str(max(1, int(until-time.monotonic())+1))})
+                note_delay(until - time.monotonic() + 1)
+                continue
             self.accounts.add(account)
             try:
                 async with self.open_user(self.db, account) as tg:
                     doc = await document(tg)
                     return await _thumbnail(tg, doc), (account, stamp), doc
             except errors.FloodWaitError as exc:
+                record_flood_wait(account, exc.seconds, db=self.db)
                 delay = max(1, exc.seconds)
                 _put(self.cooldowns, account, time.monotonic()+delay, delay, 128)
-                raise HTTPException(429, headers={**HEADERS, 'Retry-After': str(delay)}) from None
+                note_delay(delay)
+                continue
             except (AccountUnavailable, SourceDenied, errors.ForbiddenError):
                 continue
             finally:
                 self.accounts.discard(account)
+        if limited_delay:
+            raise HTTPException(429, headers={**HEADERS, 'Retry-After': str(limited_delay)})
         raise LookupError
 
     async def _serve(self, request, owner, resolve, asset_id=None):
