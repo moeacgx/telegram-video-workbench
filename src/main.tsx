@@ -1,15 +1,17 @@
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import type {ChangeEvent, DragEvent, KeyboardEvent, ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
-import {AlertCircle,ArrowDown,ArrowUp,Check,ChevronDown,ChevronUp,Film,FolderOpen,GripVertical,ImagePlus,Images,Pencil,RotateCcw,Save,Search,Send,SlidersHorizontal,Trash2,Upload,X} from 'lucide-react';
+import {AlertCircle,ArrowDown,ArrowUp,Check,ChevronDown,ChevronUp,Film,FolderOpen,GripVertical,ImagePlus,Images,Maximize2,Pencil,RotateCcw,Save,Search,Send,SlidersHorizontal,Trash2,Upload,X} from 'lucide-react';
 import {channels,groups,itemIds,library,reorder,restore,draftKey,sampleCard,sourceById,sourceName,storageKey,time,topicName,loadTopics,frameLabel} from './model';
 import type {Card,Draft,Frame,Topic} from './model';
 import {Button,Modal} from './ui';
 import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
-import {albumCollage,albumMediaLabel,albumMessageRange,albumStatusSummary,albumVideoIds,albumVideoMembers,groupLibraryCards} from './library-album';
+import {albumCollage,albumMediaLabel,albumMessageRange,albumPhotoMembers,albumStatusSummary,albumVideoIds,albumVideoMembers,groupLibraryCards} from './library-album';
 import type {LibraryAlbumGroup} from './library-album';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
+import {PhotoLightbox} from './photo-lightbox';
+import type {PhotoLightboxItem} from './photo-lightbox';
 import {cardThumbnail} from './asset-thumbnail-source';
 import type {LibraryCounts} from './persist';
 import {deleteServerDraft,detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
@@ -57,6 +59,10 @@ function cardOfAsset(a:ServerAsset):Card{
     note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
 }
 const unloaded=(id:string):Card=>({id,title:`素材 ${id.slice(0,8)}`,source:'',sourceName:'未在当前列表中',kind:null,received:'',still:'',duration:0,real:true});
+const photoLightboxItems=(cards:Card[]):PhotoLightboxItem[]=>albumPhotoMembers(cards).flatMap(card=>{
+  const thumb=cardThumbnail(card);
+  return thumb.kind==='telegram'?[{assetId:thumb.assetId,title:card.title,messageId:card.messageId,sourceName:card.sourceName,note:card.note}]:[];
+});
 function sourceStrip(st:IntakeStatus|null){
   if(!st)return '正在读取服务器的收片状态…';
   const on=(v:string)=>v==='not_configured'?'未接入':'已接入';
@@ -740,6 +746,12 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
   const toggleIds=(ids:string[],next:boolean)=>setPicked([...new Set(next?[...picked,...ids]:picked.filter(id=>!ids.includes(id)))]);
   const groups=groupLibraryCards(visible);
   const [openAlbums,setOpenAlbums]=useState<Set<string>>(new Set());
+  const [lightbox,setLightbox]=useState<{items:PhotoLightboxItem[];index:number}|null>(null);
+  const openPhoto=(cards:Card[],id:string)=>{
+    const items=photoLightboxItems(cards);
+    const index=items.findIndex(item=>item.assetId===id);
+    if(index>=0)setLightbox({items,index});
+  };
   const toggleAlbum=(key:string)=>setOpenAlbums(current=>{
     const next=new Set(current);next.has(key)?next.delete(key):next.add(key);return next;
   });
@@ -747,13 +759,16 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
     const on=picked.includes(it.id);
     const cache=cacheState(it.id);
     const thumb=cardThumbnail(it);
+    const photo=it.mediaKind==='photo';
+    const zoom=photo&&thumb.kind==='telegram';
     return <li key={it.id} onContextMenu={formal?e=>cleanup.context(e,it.id):undefined} className={`card ${on?'is-picked':''}`} data-testid="asset-card" data-id={it.id} data-source={it.source} data-topic={it.topicId??''} data-real={it.real?'server':'sample'}>
       <div className="card-media">
-        <button className="thumb" disabled={it.mediaKind==='photo'} onClick={()=>openTarget({kind:'single',id:it.id})}
-          aria-label={it.mediaKind==='photo'?`${it.title}，图片相册素材`:`编辑作品 ${it.title}`}>
+        <button className={`thumb ${zoom?'photo-thumb':''}`} onClick={()=>photo?openPhoto([it],it.id):openTarget({kind:'single',id:it.id})}
+          aria-label={photo?`查看大图 ${it.title}`:`编辑作品 ${it.title}`} title={zoom?'点击查看大图':undefined}>
           {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId}/>:
             thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
             <span className="thumb-blank">{thumb.photo?<Images size={24}/>:<Film size={24}/>}</span>}
+          {zoom&&<span className="thumb-zoom" aria-hidden="true"><Maximize2 size={14}/></span>}
           {it.duration>0&&<span className="duration">{time(it.duration*1000)}</span>}
         </button>
         <label className="pick"><input type="checkbox" disabled={it.mediaKind==='photo'} aria-label={`选择${it.title}`} checked={on} onChange={()=>toggle(it.id)}/><span className="pick-mark" aria-hidden="true"><Check size={12}/></span></label>
@@ -855,12 +870,18 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
               const cache=cacheState(member.id);
               const thumb=cardThumbnail(member);
               const video=member.mediaKind==='video';
+              const photo=member.mediaKind==='photo';
+              const zoom=photo&&thumb.kind==='telegram';
+              const art=thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId} size={16}/>:
+                thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
+                <span className="thumb-blank">{thumb.photo?<Images size={16}/>:<Film size={16}/>}</span>;
               return <li key={member.id} className="album-member" data-id={member.id}>
-                <span className="album-member-art">
-                  {thumb.kind==='telegram'?<TelegramThumbnail assetId={thumb.assetId} size={16}/>:
-                    thumb.kind==='still'?<img src={thumb.still} alt="" loading="lazy"/>:
-                    <span className="thumb-blank">{thumb.photo?<Images size={16}/>:<Film size={16}/>}</span>}
-                </span>
+                {zoom
+                  ? <button type="button" className="album-member-art is-clickable" onClick={()=>openPhoto(members,member.id)}
+                      aria-label={`查看大图 ${member.title}`} title="点击查看大图">
+                      {art}<span className="album-member-zoom" aria-hidden="true"><Maximize2 size={12}/>看大图</span>
+                    </button>
+                  : <span className="album-member-art">{art}</span>}
                 <div className="album-member-info">
                   <strong title={member.title}>{member.title}</strong>
                   <small>{member.messageId&&`#${member.messageId}`}{member.duration>0&&` · ${time(member.duration*1000)}`}{cache&&` · ${cacheLabels[cache]}`}</small>
@@ -873,6 +894,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
                   </div>
                 </div>
                 <div className="album-member-actions">
+                  {zoom&&<Button className="small" aria-label={`查看大图 ${member.title}`} onClick={()=>openPhoto(members,member.id)}><Maximize2 size={13}/>看大图</Button>}
                   {video&&<label className="album-member-pick"><input type="checkbox" aria-label={`选择${member.title}`} checked={on} onChange={()=>toggle(member.id)}/><span>勾选</span></label>}
                   {video&&<Button className="small" aria-label={`编辑${member.title}`} onClick={()=>openTarget({kind:'single',id:member.id})}><Pencil size={13}/>编辑</Button>}
                   {formal&&<Button className="small ghost" aria-label={`清理缓存 ${member.title}`} onClick={e=>cleanup.openCleanup([member.id],e.currentTarget,'cache')}>清缓存</Button>}
@@ -946,6 +968,9 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
         <Button className="small" variant="primary" onClick={()=>openTarget({kind:'collection'},true)}><Images size={13}/>用这 {picked.length} 条建小合集</Button></div>}
       {formal&&cleanup.overlay}
     </section>
+    <PhotoLightbox items={lightbox?.items??[]} index={lightbox?.index??0} open={!!lightbox}
+      onOpenChange={open=>{if(!open)setLightbox(null)}}
+      onIndexChange={index=>setLightbox(current=>current?{...current,index}:current)}/>
   </>;
 }
 

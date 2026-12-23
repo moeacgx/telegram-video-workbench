@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
-  albumCollage, albumMediaLabel, albumMessageRange, albumStatusSummary, albumVideoIds, groupLibraryCards,
+  albumCollage, albumMediaLabel, albumMessageRange, albumPhotoMembers, albumStatusSummary, albumVideoIds, groupLibraryCards,
 } from '../src/library-album.ts';
 
 const card=(id,overrides={})=>({
@@ -56,6 +56,7 @@ test('视频成员筛选、媒体数量文案与消息范围', () => {
   assert.equal(albumMessageRange(members),'消息 #10–#16');
   assert.equal(albumCollage(members)[0].id,'v1');
   assert.deepEqual(albumCollage(members.filter(c=>c.mediaKind==='photo')).map(c=>c.id),['p1','p2','p3']);
+  assert.deepEqual(albumPhotoMembers(members).map(c=>c.id),['p1','p2','p3','p4','p5']);
 });
 
 test('相册状态汇总草稿与标题同步数量', () => {

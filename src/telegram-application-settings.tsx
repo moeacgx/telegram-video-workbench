@@ -1,6 +1,7 @@
 import {useState,useEffect,useRef,useId} from 'react';
 import {Button} from './ui';
 import {readLoginStatus,type LoginStatus} from './telegram-phone-login';
+import {clearTelegramThumbnails} from './telegram-thumbnail';
 
 type Application={revision:number;enabled:boolean;mode:'default'|'custom';apiId:string;hashConfigured:boolean;
   defaultConfigured:boolean;selectedConfigured:boolean;writable:boolean;sessionEncryption:boolean;ready:boolean};
@@ -35,6 +36,7 @@ export function TelegramApplicationSettings({onReady,onBack}:{onReady?:(status:L
     try{
       if(save){
         await request(controller.signal,{revision:data?.revision,enabled,mode,apiId:id,apiHash:mode==='custom'?secret:''});
+        clearTelegramThumbnails();
         stored=true;
       }
       // Always re-read the selected effective configuration, then the login service.
