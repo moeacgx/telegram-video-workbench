@@ -28,7 +28,7 @@ export function writeSlotDraft(slot:string,draft:Draft){localStorage.setItem(slo
 export function removeSlotDraft(slot:string){localStorage.removeItem(slotKey(slot))}
 
 export class SaveError extends Error{
-  constructor(message:string,readonly status:number|null,readonly currentVersion?:number|null){super(message)}
+  constructor(message:string,readonly status:number|null,readonly currentVersion?:number|null,readonly retryAfter?:number|null){super(message)}
 }
 
 export async function detectMode():Promise<Mode>{
@@ -87,6 +87,7 @@ export async function uploadImage(image:string):Promise<string>{
 
 /** Replace every embedded image with an immutable attachment reference. Frame covers reuse the frame's image. */
 export async function withAttachments(draft:Draft):Promise<Draft>{
+  draft=pruneUnusedPhotos(draft);
   const frames=[];
   for(const f of draft.frames)frames.push({...f,image:f.image?await uploadImage(f.image):''});
   let cover=draft.cover;
@@ -99,6 +100,17 @@ export async function withAttachments(draft:Draft):Promise<Draft>{
   return {...draft,frames,cover,...(draft.photos?{photos}:{})};
 }
 
+/** 视频草稿只保留被 photo frames 或封面实际引用的 Telegram 图片，避免未使用图片被提交。 */
+export function pruneUnusedPhotos(draft:Draft):Draft{
+  if(draft.mode==='album')return draft;
+  const used=new Set<string>();
+  for(const frame of draft.frames??[])if(frame.source==='photo'&&frame.photoId)used.add(frame.photoId);
+  if(draft.cover?.photoId)used.add(draft.cover.photoId);
+  const photos=(draft.photos??[]).filter(photo=>used.has(photo.id));
+  if(!draft.photos||photos.length===draft.photos.length)return draft;
+  return {...draft,photos};
+}
+
 /* ---------------- Telegram photo originals ---------------- */
 export type PhotoOriginal={id:string;attachmentId:string;assetId:string;url:string;sha256:string;size:number;mediaType:string};
 export async function fetchPhotoOriginal(assetId:string):Promise<PhotoOriginal>{
@@ -108,7 +120,10 @@ export async function fetchPhotoOriginal(assetId:string):Promise<PhotoOriginal>{
   }catch{
     throw new SaveError('无法连接服务器，请稍后重试。',null);
   }
-  if(!res.ok)throw new SaveError((await detail(res)).text,res.status);
+  if(!res.ok){
+    const raw=res.headers.get('retry-after'),seconds=raw&&/^\d+$/.test(raw.trim())?Number(raw.trim()):null;
+    throw new SaveError((await detail(res)).text,res.status,undefined,seconds);
+  }
   const body=await res.json().catch(()=>null);
   if(!body||typeof body.id!=='string'||typeof body.url!=='string'||!body.url.startsWith('/api/attachments/')){
     throw new SaveError('服务器返回的图片原图信息不完整。',res.status);

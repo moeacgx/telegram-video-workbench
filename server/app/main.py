@@ -235,7 +235,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
         except PhotoUnavailable as exc:
             raise HTTPException(503, str(exc)) from None
         except AccountBusy as exc:
-            raise HTTPException(429, str(exc)) from None
+            raise HTTPException(429, str(exc), headers={'Retry-After': '1'}) from None
 
     if topics is None:
         topics = TopicService(read=lambda source: read_telegram_topics(

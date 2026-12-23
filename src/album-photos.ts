@@ -1,11 +1,26 @@
 import {frameLabel} from './model';
 import type {Draft,DraftPhoto,Frame} from './model';
-import {fetchPhotoOriginal} from './persist';
+import {fetchPhotoOriginal,SaveError} from './persist';
 
 export type PhotoImportItem={id:string;title:string};
 export type PhotoImportOption={key:string;label:string;images:PhotoImportItem[]};
 export type PhotoPullFailure={item:PhotoImportItem;message:string};
 export type PhotoPullProgress={done:number;total:number;failed:string[]};
+
+const wait=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+
+/** Telegram 账号同一时间只有一个会话锁；串行拉取并对带 Retry-After 的临时 409/429 做有限等待重试。 */
+async function pullOne(item:PhotoImportItem){
+  for(let attempt=0;;attempt++){
+    try{return await fetchPhotoOriginal(item.id)}
+    catch(error){
+      const retryable=error instanceof SaveError&&(error.status===429||error.status===409)&&
+        typeof error.retryAfter==='number'&&Number.isFinite(error.retryAfter);
+      if(!retryable||attempt>=2)throw error;
+      await wait(Math.min(Math.max(error.retryAfter!*1000,0),10_000));
+    }
+  }
+}
 
 /**
  * Pull Telegram photo originals into immutable workbench attachments.
@@ -15,30 +30,24 @@ export async function pullPhotoOriginals(
   items:PhotoImportItem[],
   onProgress?:(progress:PhotoPullProgress)=>void,
 ):Promise<{photos:DraftPhoto[];failed:PhotoPullFailure[]}>{
-  const results:Array<DraftPhoto|undefined>=new Array(items.length);
+  const photos:DraftPhoto[]=[];
   const failed:PhotoPullFailure[]=[];
-  let next=0,done=0;
+  let done=0;
   const report=()=>onProgress?.({done,total:items.length,failed:failed.map(item=>`${item.item.title}（${item.message}）`)});
   report();
-  async function worker(){
-    for(;;){
-      const index=next++;
-      if(index>=items.length)return;
-      const item=items[index];
-      try{
-        const original=await fetchPhotoOriginal(item.id);
-        results[index]={
+  for(const item of items){
+    try{
+      const original=await pullOne(item);
+      photos.push({
           id:crypto.randomUUID(),asset:item.id,image:original.url,
           name:(item.title||'图片').slice(0,300),
-        };
-      }catch(error){
-        failed.push({item,message:(error as Error).message||'拉取原图失败'});
-      }
-      done++;report();
+      });
+    }catch(error){
+      failed.push({item,message:(error as Error).message||'拉取原图失败'});
     }
+    done++;report();
   }
-  await Promise.all(Array.from({length:Math.min(3,items.length)},()=>worker()));
-  return {photos:results.filter((photo):photo is DraftPhoto=>!!photo),failed};
+  return {photos,failed};
 }
 
 /**

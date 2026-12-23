@@ -8,7 +8,10 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .attachments import Stored
-from .drafts import Draft, FrameOrigin, PhotoOrigin, attachment_id, attachment_url, check_slot, from_rows, to_rows
+from .drafts import (
+    Draft, FrameOrigin, PhotoOrigin, attachment_id, attachment_url, check_slot, effective_draft_photos,
+    from_rows, to_rows,
+)
 
 
 class Conflict(Exception):
@@ -186,7 +189,8 @@ _COLUMNS = ('revision', 'title', 'note', 'source_date', 'permission', 'routes', 
 def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: int | None, *,
                require_frame_origins: bool = False) -> tuple[int, datetime, Draft]:
     check_slot(slot, draft)
-    rows = to_rows(slot, draft)
+    stored_draft = draft.model_copy(update={'photos': effective_draft_photos(draft)})
+    rows = to_rows(slot, stored_draft)
     params = dict(rows['draft'])
     for column in ('routes', 'site_metadata'):
         if params[column] is not None:
@@ -197,7 +201,7 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
         # A lost save response can be retried only for the exact next version and contents.
         if current == (base_version or 0) + 1 and current_row['id'] == draft.id:
             saved = load_draft(conn, slot)
-            if saved and saved[2] == draft:
+            if saved and saved[2] == stored_draft:
                 return saved
         if base_version != current or current_row and current_row['id'] != draft.id:
             raise Conflict(current)
@@ -211,7 +215,7 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                 asset_ids.add(uuid.UUID(episode.asset))
             except ValueError:
                 continue  # legacy/prototype draft references are not registered assets
-        for photo in draft.photos:
+        for photo in stored_draft.photos:
             try:
                 asset_ids.add(uuid.UUID(photo.asset))
             except ValueError:
@@ -222,7 +226,7 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                             (asset_id,)).fetchone():
                 raise ValueError('素材已移除，请从草稿中移除该引用。')
         frame_origins(conn, draft)
-        photos = photo_origins(conn, draft)
+        photos = photo_origins(conn, stored_draft)
         if require_frame_origins:
             if draft.cover and not draft.cover.frameId:
                 att_id = attachment_id(draft.cover.image)

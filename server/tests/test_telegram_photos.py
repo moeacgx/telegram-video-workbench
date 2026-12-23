@@ -111,9 +111,11 @@ class Result:
 
 
 class FakeConn:
-    def __init__(self, existing=False):
+    def __init__(self, existing=False, origin_row=None):
         self.existing = existing
         self.photo_origin = None
+        self.origin_row = origin_row
+        self.origin_sql = None
 
     @contextmanager
     def transaction(self):
@@ -128,7 +130,13 @@ class FakeConn:
                            'media_type': params[3], 'storage_key': params[4]})
         if 'INSERT INTO photo_origins' in sql:
             self.photo_origin = params
+            self.origin_sql = sql
+            if self.origin_row is None:
+                self.origin_row = {'original_sha256': params[3], 'original_size': params[4],
+                                   'source_photo_id': params[5]}
             return Result()
+        if 'SELECT original_sha256, original_size, source_photo_id FROM photo_origins' in sql:
+            return Result(self.origin_row)
         raise AssertionError(sql)
 
 
@@ -158,10 +166,20 @@ def test_store_photo_attachment_allows_internal_16mb_limit_and_records_origin(tm
     assert stored['url'].startswith('/api/attachments/')
     origin = conn.photo_origin
     assert origin[3] == stored['sha256'] and origin[4] == len(data) and origin[5] == 77
+    assert 'ON CONFLICT (asset_id, attachment_id) DO NOTHING' in conn.origin_sql
+    assert 'DO UPDATE' not in conn.origin_sql
     # 相同内容写入不同附件记录是幂等的，文件不会被覆盖。
     again = photos.store_photo_attachment(FakeDb(FakeConn(existing=True)), files, uuid4(), data,
                                           decode=lambda raw, mime: True)
     assert again['sha256'] == stored['sha256']
+
+
+def test_store_photo_attachment_rejects_conflicting_existing_origin(tmp_path):
+    files = AttachmentStore(tmp_path / 'attachments', 2 * 1024 * 1024)
+    data = jpeg_bytes()
+    conn = FakeConn(origin_row={'original_sha256': '0' * 64, 'original_size': len(data), 'source_photo_id': 1})
+    with pytest.raises(photos.PhotoRejected, match='不一致'):
+        photos.store_photo_attachment(FakeDb(conn), files, uuid4(), data, decode=lambda raw, mime: True)
 
 
 def test_store_photo_attachment_rejects_undecodable_or_unknown_format(tmp_path):
@@ -224,5 +242,37 @@ def test_fetch_photo_original_refuses_when_telegram_or_permission_missing():
     try:
         with pytest.raises(photos.PhotoUnavailable, match='启用 Telegram'):
             asyncio.run(photos.fetch_photo_original(db, None, uuid4(), AttachmentStore('/tmp', 1)))
+    finally:
+        photos.telegram_application.current.reset(token)
+
+
+def test_fetch_photo_original_preserves_account_busy(monkeypatch):
+    from app.telegram.runtime import AccountBusy
+    from app.telegram_application import Application
+
+    asset_id = uuid4()
+    target = SimpleNamespace(asset=SimpleNamespace(media=SimpleNamespace(kind='photo')), source=None,
+                             source_account=None, message_id=9, copy_document_id=None)
+
+    class Conn(FakeConn):
+        def execute(self, sql, params):
+            if 'FROM account_sessions' in sql:
+                return Result({'updated_at': None} if params[0] == 'user:1' else None)
+            return super().execute(sql, params)
+
+    class BusySession:
+        @asynccontextmanager
+        async def open(self, db, account):
+            raise AccountBusy('Telegram 账号正在执行其他操作')
+            yield
+
+    monkeypatch.setattr(photos, 'PgIntakeStore', lambda conn: conn)
+    monkeypatch.setattr(photos, 'photo_target', lambda store, registry, relay, aid: target)
+    token = photos.telegram_application.current.set(
+        Application(enabled=True, relay=str(-1001234567890), relay_account='user:1'))
+    try:
+        with pytest.raises(AccountBusy):
+            asyncio.run(photos.fetch_photo_original(FakeDb(Conn()), None, asset_id,
+                                                    AttachmentStore('/tmp', 1), open_user=BusySession().open))
     finally:
         photos.telegram_application.current.reset(token)

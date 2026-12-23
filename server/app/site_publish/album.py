@@ -1,6 +1,7 @@
 """憋佬仔独立图片相册发布与幂等对账。"""
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from urllib.parse import quote, urlsplit
 
 from ..publish_jobs.service import SITE_PREFLIGHT_CONTRACT, SITE_WRITE_PHASES, request_digest
@@ -28,6 +29,18 @@ def album_body(snapshot) -> dict:
 
 def _encoded_key(key: str) -> str:
     return '/'.join(quote(part, safe='') for part in key.split('/'))
+
+
+def _parse_time(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
 
 
 class AlbumPublication:
@@ -105,15 +118,29 @@ class AlbumPublication:
         if not isinstance(people, list):
             raise DraftOutcomeUnknown('站点相册缺少博主信息。')
         returned = {str(person.get('id')) for person in people if isinstance(person, dict)}
-        if not returned.intersection(snapshot.person_ids):
-            raise DraftOutcomeUnknown('站点相册未返回与冻结博主匹配的信息。')
+        if returned != set(snapshot.person_ids):
+            raise DraftOutcomeUnknown('站点相册博主集合与冻结版本不符。')
+        if snapshot.published_at:
+            planned = _parse_time(snapshot.published_at)
+            actual = _parse_time(detail.get('publishedAt'))
+            if planned is None or actual is None or actual != planned:
+                raise DraftOutcomeUnknown('站点相册定时公开时间与冻结版本不符。')
 
     def _published(self, snapshot, album_id):
         row = self._read_source(snapshot)
         if (row is None or _identifier(row.get('id')) != album_id or row.get('status') != 'published'
                 or row.get('imageCount') != len(snapshot.images)):
             raise DraftOutcomeUnknown('站点相册来源、状态或图片数量与冻结版本不符。')
-        self._verify_detail(snapshot, self._detail(album_id), album_id)
+        planned = _parse_time(snapshot.published_at) if snapshot.published_at else None
+        returned = _parse_time(row.get('publishedAt'))
+        if snapshot.published_at is not None and (planned is None or returned is None or returned != planned):
+            raise DraftOutcomeUnknown('站点相册定时公开时间与冻结版本不符。')
+        if returned is not None and returned > datetime.now(UTC):
+            # 定时公开尚未到期时公开详情接口不可读；脚本接口已核对来源键、ID、图片数与计划时间。
+            if planned is None:
+                raise DraftOutcomeUnknown('站点相册定时公开时间与冻结版本不符。')
+        else:
+            self._verify_detail(snapshot, self._detail(album_id), album_id)
         url = self.site.origin + '/album/' + quote(album_id, safe='')
         _https(url)
         return MediaResult.success(published=True, draft_version=snapshot.key.version, album_id=album_id,

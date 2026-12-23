@@ -15,7 +15,7 @@ from .. import telegram_application
 from ..intake import PgIntakeStore
 from ..drafts import attachment_url
 from .originals import ProtectedOriginal, RelayLocatorMissing, photo_target, relay_channel, relay_document
-from .runtime import AccountBusy, AccountUnavailable, SourceDenied, authorized_user, user_id
+from .runtime import AccountUnavailable, SourceDenied, authorized_user, user_id
 
 MAX_PHOTO_BYTES = 16 * 1024 * 1024
 _DEMUXERS = {'image/jpeg': 'mjpeg', 'image/png': 'png_pipe', 'image/webp': 'webp_pipe'}
@@ -128,10 +128,16 @@ def store_photo_attachment(db, attachments: AttachmentStore, asset_id: UUID, dat
             '''INSERT INTO photo_origins
                    (id, asset_id, attachment_id, original_sha256, original_size, source_photo_id)
                VALUES (%s, %s, %s, %s, %s, %s)
-               ON CONFLICT (asset_id, attachment_id) DO UPDATE
-               SET original_sha256 = EXCLUDED.original_sha256, original_size = EXCLUDED.original_size,
-                   source_photo_id = COALESCE(EXCLUDED.source_photo_id, photo_origins.source_photo_id)''',
+               ON CONFLICT (asset_id, attachment_id) DO NOTHING''',
             (uuid4(), asset_id, attachment['id'], stored.sha256, stored.size, source_photo_id))
+        origin = conn.execute(
+            '''SELECT original_sha256, original_size, source_photo_id FROM photo_origins
+               WHERE asset_id = %s AND attachment_id = %s''',
+            (asset_id, attachment['id'])).fetchone()
+        if (origin is None or origin['original_sha256'] != stored.sha256
+                or origin['original_size'] != stored.size
+                or (source_photo_id is not None and origin['source_photo_id'] not in (None, source_photo_id))):
+            raise PhotoRejected('已有图片原图登记与本次拉取不一致。')
     return {'id': str(attachment['id']), 'attachmentId': str(attachment['id']), 'assetId': str(asset_id),
             'url': attachment_url(attachment['id'], attachment['media_type']), 'sha256': attachment['sha256'],
             'size': attachment['size_bytes'], 'mediaType': attachment['media_type']}
@@ -185,7 +191,7 @@ async def fetch_photo_original(db, registry, asset_id: UUID, attachments: Attach
                 photo, size = document, selected
                 break
         except (AccountUnavailable, SourceDenied, ProtectedOriginal, RelayLocatorMissing,
-                errors.ForbiddenError, AccountBusy) as exc:
+                errors.ForbiddenError) as exc:
             record('photo-denied')
             last = exc
             continue

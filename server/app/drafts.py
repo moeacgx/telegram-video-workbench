@@ -282,6 +282,17 @@ def check_slot(slot: str, draft: Draft) -> None:
         raise ValueError('单片草稿只能包含该素材本身这一集')
 
 
+def effective_draft_photos(draft: Draft) -> list[DraftPhoto]:
+    """相册保留全部有序图片；视频草稿只保留被图集或封面实际引用的 Telegram 图片。"""
+    if draft.mode == 'album':
+        return list(draft.photos)
+    used: set[uuid.UUID] = {frame.photoId for frame in draft.frames
+                            if frame.source == 'photo' and frame.photoId is not None}
+    if draft.cover and draft.cover.photoId is not None:
+        used.add(draft.cover.photoId)
+    return [photo for photo in draft.photos if photo.id in used]
+
+
 def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
     cover = draft.cover
     kind = attachment = frame_id = None

@@ -41,12 +41,12 @@ def photo_bytes(n):
     return b'\x89PNG\r\n\x1a\n' + bytes([n % 251]) * 32
 
 
-def album_draft(*, people=('person-1',), photos=2, cover_index=0):
+def album_draft(*, people=('person-1',), photos=2, cover_index=0, published_at='2099-12-25T02:00:00Z'):
     photo_rows = [DraftPhoto(id=uid(900 + i), asset=str(uid(1000 + i)), name=f'图片 {i}',
                              image=attachment_url(uid(950 + i), 'image/png')) for i in range(photos)]
     return Draft(id=uid(800), mode='album', title='冬日相册', note='一组雪景', date='', permission='公开',
                  episodes=[], frames=[], photos=photo_rows, coverIndex=cover_index,
-                 publishedAt='2026-12-25T02:00:00Z', forceNoindex=True,
+                 publishedAt=published_at, forceNoindex=True,
                  metadata={'personIds': list(people)})
 
 
@@ -95,7 +95,7 @@ def test_album_round_trips_photos_cover_index_and_publish_options():
     assert {k: v for k, v in back_doc.items() if k != 'publishedAt'} == {
         k: v for k, v in draft_doc.items() if k != 'publishedAt'}
     assert datetime.fromisoformat(back_doc['publishedAt'].replace('Z', '+00:00')) == datetime(
-        2026, 12, 25, 2, tzinfo=UTC)
+        2099, 12, 25, 2, tzinfo=UTC)
     assert [p.id for p in back.photos] == [uid(900), uid(901)]
 
 
@@ -106,8 +106,8 @@ def test_album_freeze_places_cover_webp_and_img_keys_in_one_work_folder():
     assert isinstance(snapshot, FrozenAlbumSnapshot)
     assert snapshot.source_key == f'workbench-album-{draft.id}'
     assert snapshot.person_ids == ('person-1',) and snapshot.description == '一组雪景'
-    assert snapshot.published_at == '2026-12-25T02:00:00Z' and snapshot.force_noindex is True
-    folder = f'albums/{draft.id}'
+    assert snapshot.published_at == '2099-12-25T02:00:00Z' and snapshot.force_noindex is True
+    folder = f'albums/{draft.id}/v3'
     assert snapshot.cover_index == 1 and snapshot.cover.role == 'cover'
     assert snapshot.cover.object_key == f'{folder}/cover.webp'
     assert snapshot.cover.url == f'https://img.example.test/{folder}/cover.webp'
@@ -120,9 +120,14 @@ def test_album_freeze_places_cover_webp_and_img_keys_in_one_work_folder():
     moved = draft.model_copy(update={'coverIndex': 0})
     changed = freeze_album(SnapshotKey(site='site', work_id=draft.id, version=4), moved,
                            album_settings(), album_origins(draft))
-    assert changed.cover.object_key == f'{folder}/cover.webp'
+    assert changed.cover.object_key == f'albums/{draft.id}/v4/cover.webp'
     assert changed.cover.image_id == uid(900)
-    assert changed.gallery[0].object_key.startswith(f'{folder}/img-{uid(901)}-')
+    assert changed.gallery[0].object_key.startswith(f'albums/{draft.id}/v4/img-{uid(901)}-')
+    custom = freeze_album(SnapshotKey(site='site', work_id=draft.id, version=3), draft,
+                          album_settings(cover=Route(mode='r2', directory='custom', path='images/posts', quality=82)),
+                          album_origins(draft))
+    assert custom.cover.object_key == f'images/posts/w-{draft.id}/v3/cover.webp'
+    assert all(image.object_key.startswith(f'images/posts/w-{draft.id}/v3/') for image in custom.images)
 
 
 def test_album_freeze_requires_people_r2_route_and_photo_origins():
@@ -227,6 +232,10 @@ class AlbumSiteTransport:
         self.lose_after_store = False
         self.fail_before_store = False
         self.counter = 0
+        self.detail_calls = 0
+        self.omit_person = None
+        self.override_published_at = None
+        self.override_detail_published_at = None
 
     def __call__(self, request):
         path = urlsplit(request.full_url).path
@@ -239,7 +248,8 @@ class AlbumSiteTransport:
             self.counter += 1
             album_id = f'album-{self.counter}'
             record = {'id': album_id, 'sourceKey': body['sourceKey'], 'status': 'published',
-                      'publishedAt': body.get('publishedAt') or '2026-12-24T00:00:00.000Z',
+                      'publishedAt': (self.override_published_at or body.get('publishedAt')
+                                      or '2026-01-01T00:00:00.000Z'),
                       'imageCount': len(body['images'])}
             self.albums[body['sourceKey']] = {'record': record, 'body': body}
             if self.lose_after_store:
@@ -252,17 +262,22 @@ class AlbumSiteTransport:
                 return HttpResponse(404, json.dumps({'code': -1003, 'data': None, 'message': 'album not found'}).encode())
             return HttpResponse(200, json.dumps({'code': 0, 'data': item['record'], 'message': 'ok'}).encode())
         if method == 'GET' and path.startswith('/api/album/'):
+            self.detail_calls += 1
             album_id = unquote(path.rsplit('/', 1)[-1])
             item = next((value for value in self.albums.values() if value['record']['id'] == album_id), None)
             if item is None:
                 return HttpResponse(404, json.dumps({'code': -1003, 'data': None, 'message': 'album not found'}).encode())
             body = item['body']
+            published = item['record']['publishedAt']
+            if published and datetime.fromisoformat(published.replace('Z', '+00:00')) > datetime.now(UTC):
+                return HttpResponse(404, json.dumps({'code': -1003, 'data': None, 'message': 'album not found'}).encode())
             encoded = lambda key: '/'.join(quote(part, safe='') for part in key.split('/'))
             detail = {'kind': 'album', 'id': album_id, 'title': body['title'], 'description': body['description'],
                       'imageCount': len(body['images']), 'forceNoindex': body['forceNoindex'],
+                      'publishedAt': self.override_detail_published_at or published,
                       'images': [{'objectKey': key, 'url': self.media + '/' + encoded(key)} for key in body['images']],
                       'coverUrl': self.media + '/' + encoded(body['images'][body['coverIndex']]),
-                      'people': [{'id': person} for person in body['personIds']]}
+                      'people': [{'id': person} for person in body['personIds'] if person != self.omit_person]}
             return HttpResponse(200, json.dumps({'code': 0, 'data': detail, 'message': 'ok'}).encode())
         raise AssertionError(f'unexpected {method} {path}')
 
@@ -309,8 +324,8 @@ def test_album_publication_publishes_once_and_verifies_readback(monkeypatch):
     assert body['title'] == '冬日相册' and body['description'] == '一组雪景'
     assert body['personIds'] == ['person-1'] and body['coverIndex'] == 1
     assert body['images'] == [img.object_key for img in snapshot.images]
-    assert body['images'][1] == f'albums/{draft.id}/cover.webp'
-    assert body['publishedAt'] == '2026-12-25T02:00:00Z' and body['forceNoindex'] is True
+    assert body['images'][1] == f'albums/{draft.id}/v1/cover.webp'
+    assert body['publishedAt'] == '2099-12-25T02:00:00Z' and body['forceNoindex'] is True
     assert 'categories' not in body and 'tags' not in body
     publish = next(part for part in status.states if part.state.step.kind == 'publish')
     assert publish.state.receipt.data['url'] == f'https://site.example.test/album/album-1'
@@ -416,7 +431,7 @@ class _PreflightConn:
         return _One(None)
 
 
-def preflight_client(monkeypatch, draft, *, cover_route):
+def preflight_client(monkeypatch, draft, *, cover_route, preparation=None):
     settings = AppSettings(database_url='offline-only', attachment_dir='/tmp/unused',
                            site_base_url='https://site.example.test', site_script_token='token',
                            bunny_library='mock-library', bunny_access_key=None,
@@ -462,7 +477,8 @@ def preflight_client(monkeypatch, draft, *, cover_route):
     conn = _PreflightConn()
     app = FastAPI()
     app.include_router(publish_router(settings, lambda: nullcontext(conn), authorize, repository=lambda _: repo,
-                                      load_originals=lambda conn, draft: {}, album_reader=lambda: None))
+                                      load_originals=lambda conn, draft: {}, preparation=preparation,
+                                      album_reader=lambda: None))
     return TestClient(app), repo
 
 
@@ -477,8 +493,8 @@ def test_album_preflight_wires_cover_webp_and_requires_r2(monkeypatch):
     assert preflight['canQueue'] is True and preflight['blockers'] == []
     cover = next(image for image in preflight['images'] if image['id'] == 'cover')
     assert cover['position'] is None and cover['mode'] == 'r2'
-    assert cover['objectKey'] == f'albums/{draft.id}/cover.webp'
-    assert any(image['objectKey'].startswith(f'albums/{draft.id}/img-{uid(900)}-') and
+    assert cover['objectKey'] == f'albums/{draft.id}/v1/cover.webp'
+    assert any(image['objectKey'].startswith(f'albums/{draft.id}/v1/img-{uid(900)}-') and
                image['objectKey'].endswith('.webp') for image in preflight['images'])
     assert preflight['mediaEffects']['siteDraft'] is False and preflight['mediaEffects']['bunnyUpload'] is False
     assert preflight['mediaEffects']['publicRequiresApproval'] is False
@@ -488,6 +504,141 @@ def test_album_preflight_wires_cover_webp_and_requires_r2(monkeypatch):
     blocked = site_client.post(f'/api/publish/{draft.id}/1/preflight?makePublic=true').json()
     assert blocked['canQueue'] is False
     assert any('Cloudflare R2' in reason for reason in blocked['blockers'])
+
+
+def test_scheduled_future_album_publish_succeeds_without_public_detail(monkeypatch):
+    transport = AlbumSiteTransport()
+    executor, jobs, _, snapshot, _ = album_executor(monkeypatch, transport)
+    drain(executor, snapshot.key)
+    status = jobs.status(snapshot.key)
+    assert status.published is True
+    assert transport.detail_calls == 0
+    assert transport.publishes[0]['publishedAt'] == '2099-12-25T02:00:00Z'
+
+
+def test_scheduled_publish_time_mismatch_remains_unknown(monkeypatch):
+    transport = AlbumSiteTransport()
+    transport.override_published_at = '2098-01-01T00:00:00.000Z'
+    executor, jobs, _, snapshot, _ = album_executor(monkeypatch, transport)
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    assert jobs.status(snapshot.key).published is False
+    drain(executor, snapshot.key)
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    assert jobs.status(snapshot.key).by_step(publish_step).state.status == 'unknown'
+    assert transport.detail_calls == 0
+
+
+def test_album_reconcile_requires_full_people_set(monkeypatch):
+    draft = album_draft(people=('person-1', 'person-2'), photos=2, cover_index=0, published_at=None)
+    transport = AlbumSiteTransport()
+    transport.omit_person = 'person-2'
+    executor, jobs, store, snapshot, _ = album_executor(monkeypatch, transport, draft=draft)
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    assert jobs.status(snapshot.key).published is False
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    # 证据不足时保持待对账；站点博主集合完整后才允许对账成功。
+    drain(executor, snapshot.key)
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    transport.omit_person = None
+    state = jobs.status(snapshot.key).by_step(publish_step).state
+    store.put(snapshot.key, state.model_copy(update={'retry_at': None}))
+    drain(executor, snapshot.key)
+    assert jobs.status(snapshot.key).published is True
+
+
+def test_album_detail_published_at_must_match_explicit_plan(monkeypatch):
+    draft = album_draft(photos=2, cover_index=0, published_at='2020-01-01T00:00:00Z')
+    transport = AlbumSiteTransport()
+    transport.override_detail_published_at = '2020-01-02T00:00:00.000Z'
+    executor, jobs, store, snapshot, _ = album_executor(monkeypatch, transport, draft=draft)
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    assert jobs.status(snapshot.key).published is False
+    transport.override_detail_published_at = None
+    state = jobs.status(snapshot.key).by_step(publish_step).state
+    store.put(snapshot.key, state.model_copy(update={'retry_at': None}))
+    drain(executor, snapshot.key)
+    assert jobs.status(snapshot.key).published is True
+
+
+def test_album_recover_uses_album_capability_without_bunny(monkeypatch):
+    draft = album_draft(photos=2, cover_index=0)
+    snapshot = freeze_album(SnapshotKey(site='https://site.example.test', work_id=draft.id, version=1), draft,
+                            album_settings(image_defaults_revision=0), album_origins(draft))
+    settings = AppSettings(database_url='offline-only', attachment_dir='/tmp/unused',
+                           site_base_url='https://site.example.test', site_script_token='token',
+                           bunny_library='mock-library', bunny_access_key=None,
+                           r2_account='a' * 32, r2_key_id='key', r2_secret_key='secret',
+                           r2_image_bucket='pictures', r2_image_domain='img.example.test')
+    target = PublishTarget.from_settings(settings)
+    worker = PublishCapability(target=target, revision=0, configured=False, missing=('Bunny 上传密钥',),
+                               draft=False, download=False, publication=False, album_configured=True,
+                               album_missing=(), r2_credentials=True, r2_account='a' * 32, url_routes=())
+
+    class Repo(AlbumStore):
+        def __init__(self):
+            super().__init__()
+            self.snapshots[snapshot.key] = snapshot.model_dump_json()
+            self.conn = _PreflightConn()
+
+        def capability(self, instance_id=None):
+            return worker
+
+        def job_service(self, **options):
+            return JobService(self, self, **options)
+
+    repo = Repo()
+    monkeypatch.setattr('app.publish_api.r2_resolver.valid_job', lambda *a: True)
+
+    def authorize(request: Request):
+        return None
+
+    app = FastAPI()
+    app.include_router(publish_router(settings, lambda: nullcontext(_PreflightConn()),
+                                      authorize, repository=lambda _: repo,
+                                      load_originals=lambda conn, draft: {}, album_reader=lambda: None))
+    response = TestClient(app).post(
+        f'/api/publish/{draft.id}/1/recover?kind=site_preflight', headers={'Authorization': 'x'})
+    assert response.status_code == 404, response.text  # 配置检查已通过；缺少该步骤回执而不是 503
+
+
+def test_album_prepare_and_confirm_reject_make_public_false(monkeypatch):
+    from types import SimpleNamespace
+
+    draft = album_draft(photos=2, cover_index=0)
+    route = Route(mode='r2', directory='work', path='unused', quality=82)
+    client, _ = preflight_client(monkeypatch, draft, cover_route=route, preparation=SimpleNamespace())
+    prepared = client.post(f'/api/publish/{draft.id}/1/prepare', json={
+        'site': 'https://site.example.test', 'defaultsRevision': 0, 'serviceRevision': 0,
+        'makePublic': False, 'retry': False})
+    assert prepared.status_code == 422, prepared.text
+    assert '公开' in prepared.json()['detail']
+
+    confirm_client, _ = preflight_client(monkeypatch, draft, cover_route=route)
+    confirmed = confirm_client.post(f'/api/publish/{draft.id}/1/confirm', json={
+        'defaultsRevision': 0, 'serviceRevision': 0, 'makePublic': False})
+    assert confirmed.status_code == 422, confirmed.text
+    assert '公开' in confirmed.json()['detail']
+
+
+def test_effective_draft_photos_prunes_unreferenced_video_photos():
+    from app.drafts import effective_draft_photos
+
+    cover_photo = DraftPhoto(id=uid(940), asset=str(uid(1040)), image=attachment_url(uid(970), 'image/png'))
+    frame_photo = DraftPhoto(id=uid(941), asset=str(uid(1041)), image=attachment_url(uid(971), 'image/png'))
+    unused_photo = DraftPhoto(id=uid(942), asset=str(uid(1042)), image=attachment_url(uid(972), 'image/png'))
+    episode = Episode(id=uid(30), asset='video-asset', title='正片')
+    frame = Frame(id=uid(40), episode=episode.id, asset=frame_photo.asset, ms=None, image=frame_photo.image,
+                  source='photo', photoId=frame_photo.id, name='附图')
+    video = Draft(id=uid(820), title='图文视频', permission='公开', episodes=[episode], frames=[frame],
+                  photos=[cover_photo, frame_photo, unused_photo],
+                  cover=Cover(name='封面', image=cover_photo.image, id=cover_photo.id, photoId=cover_photo.id))
+    assert [photo.id for photo in effective_draft_photos(video)] == [cover_photo.id, frame_photo.id]
+    album = album_draft(photos=2)
+    assert effective_draft_photos(album) == album.photos
 
 
 # ---------- 需要隔离 PostgreSQL 的持久化测试（未设置 WVB_TEST_DATABASE_URL 时跳过） ----------
@@ -546,9 +697,13 @@ def test_album_database_draft_photos_mark_submitted_and_cleanup_guard(tmp_path):
         frame = Frame(id=uuid4(), episode=episode.id, asset=photo.asset, ms=None, image=photo.image,
                       source='photo', photoId=photo.id, name=photo.name)
         mixed = Draft(id=uuid4(), mode='collection', title='图文视频', permission='公开', episodes=[episode],
-                      frames=[frame], photos=[photo],
+                      frames=[frame], photos=[photo, DraftPhoto(id=uuid4(), asset=photo.asset, name='未使用',
+                                                                image=photo.image)],
                       cover=Cover(name=photo.name, image=photo.image, id=photo.id, photoId=photo.id))
-        db_store.save_draft(conn, f'collection:{mixed.id}', mixed, None, require_frame_origins=True)
+        saved_mixed = db_store.save_draft(conn, f'collection:{mixed.id}', mixed, None, require_frame_origins=True)
+        assert [item.id for item in saved_mixed[2].photos] == [photo.id]
+        assert conn.execute('SELECT count(*) AS n FROM draft_photos WHERE draft_id=%s',
+                            (mixed.id,)).fetchone()['n'] == 1
         db_store.mark_assets_submitted(conn, mixed.id)
         rows = conn.execute('SELECT id, submitted_at FROM intake_assets WHERE id = ANY(%s)',
                             ([video_asset, asset_id],)).fetchall()

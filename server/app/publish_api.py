@@ -31,6 +31,7 @@ class ImageRevision(BaseModel):
 
 class ConfirmVersion(ImageRevision):
     serviceRevision: Annotated[int, Field(strict=True, ge=0, le=9007199254740991)] | None = None
+    makePublic: StrictBool | None = None
 
 
 class PreparationRequest(ConfirmVersion):
@@ -102,9 +103,9 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                   'siteDraft': not album, 'siteDownloads': use_originals,
                                   'publicRequiresApproval': not album}}
 
-    def plan(repo, conn, draft, config, current):
+    def plan(repo, conn, draft, config, current, version):
         if draft.mode == 'album':
-            return album_plan(conn, draft, config, current)
+            return album_plan(conn, draft, config, current, version)
         images, targets, reasons, pending = [], [], [], []
         originals = {}
         try:
@@ -151,7 +152,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         route_blockers = current.image_blockers(tuple(targets), (cover, gallery))
         return originals, images, route_blockers, reasons, pending
 
-    def album_plan(conn, draft, config, current):
+    def album_plan(conn, draft, config, current, version):
         images, targets, reasons, pending = [], [], [], []
         origins = {}
         try:
@@ -179,7 +180,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         if draft.photos and cover_index >= len(draft.photos):
             reasons.append('封面索引超出图片列表范围。')
         if draft.photos:
-            for index, (image, problem) in enumerate(resolve_album_images(draft, config)):
+            for index, (image, problem) in enumerate(resolve_album_images(draft, config, version)):
                 if problem is not None:
                     images.append(problem)
                     reasons.append(problem['blocker'])
@@ -468,7 +469,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         return preview_result(current, [], has_episodes=bool(draft.episodes), use_originals=False,
                                               defaults_revision=revision,
                                               route_blockers=[str(exc)], album=album)
-                    _, images, route_blockers, reasons, pending = plan(repo, conn, draft, config, current)
+                    _, images, route_blockers, reasons, pending = plan(repo, conn, draft, config, current, version)
                     return preview_result(current, images, has_episodes=bool(draft.episodes),
                                           use_originals=bool(config.download_bucket),
                                           defaults_revision=revision, route_blockers=route_blockers, draft_blockers=reasons,
@@ -503,6 +504,8 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 except store.Conflict:
                     raise HTTPException(409, '草稿版本已变化，请重新加载。') from None
                 album = draft.mode == 'album'
+                if album and not body.makePublic:
+                    raise HTTPException(422, '图片相册只支持公开发布，请通过携带明确公开意图的入口提交。')
                 make_public = True if album else body.makePublic
                 prior = conn.execute('SELECT * FROM publish_preparations WHERE work_id=%s AND version=%s FOR UPDATE',
                                      (work_id, version)).fetchone()
@@ -541,7 +544,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 except ValueError as exc:
                     raise HTTPException(409,str(exc)) from None
                 if album:
-                    _, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
+                    _, _, blockers, reasons, pending = plan(repo, conn, draft, config, current, version)
                     if blockers:
                         raise HTTPException(503, ' '.join(blockers))
                     if reasons or pending:
@@ -579,6 +582,12 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                     if (body is None or body.serviceRevision != current.revision
                             or repo.lock_service_revision() != current.revision):
                         raise HTTPException(409, '服务配置已变化或缺少修订，请重新预检并核对发布目标。')
+                    if album:
+                        explicit = body.makePublic if body is not None else (
+                            intent['make_public'] if intent is not None else None)
+                        if (explicit is not True or (intent is not None and not intent['make_public'])
+                                or (body is not None and body.makePublic is False)):
+                            raise HTTPException(422, '图片相册只支持公开发布，请通过携带明确公开意图的入口提交。')
                     try:
                         revision, defaults = repo.image_defaults(lock=True)
                         if intent is None and body.defaultsRevision != revision:
@@ -587,7 +596,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         r2_resolver.require_delivery_mode(config, True if album else bool(intent and intent['make_public']))
                         if not album and any(not frame.image or (prepared is not None and frame.source not in ('upload', 'photo') and not frame.originId) for frame in draft.frames):
                             raise ValueError('仍有待截帧时间点，请提交后台处理。')
-                        originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
+                        originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current, version)
                         if blockers:
                             raise HTTPException(503, ' '.join(blockers))
                         if reasons or pending:
@@ -618,7 +627,8 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
     if preparation is not None:
         def finish(row):
             freeze_version(row['work_id'], ConfirmVersion(defaultsRevision=row['defaults_revision'],
-                           serviceRevision=row['service_revision']), row['version'], prepared=row)
+                           serviceRevision=row['service_revision'], makePublic=row['make_public']),
+                           row['version'], prepared=row)
         preparation.finish = finish
 
     @router.post('/{work_id}/{version}/confirm', status_code=202)
@@ -655,9 +665,14 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         key = SnapshotKey(site=site(), work_id=work_id, version=version)
         with db() as conn:
             repo = repository(conn)
+            with repo.atomic(key.site, key.work_id):
+                snapshot = repo.get(key)
+            if snapshot is None:
+                raise HTTPException(404, '这个版本尚未提交发布。')
             current = access(repo)
-            if current.configuration:
-                raise HTTPException(503, ' '.join(current.configuration))
+            configuration = current.album_configuration if is_album(snapshot) else current.configuration
+            if configuration:
+                raise HTTPException(503, ' '.join(configuration))
             jobs = service(repo)
             try:
                 jobs.request_recovery(key, StepKey(kind=kind, subject=subject), reconcile_only=bool(current.contract),
