@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import type {FormEvent} from 'react';
-import {Check,Minus,MoreHorizontal} from 'lucide-react';
+import type {FormEvent,ReactNode} from 'react';
+import {Check,Minus,MoreHorizontal,SlidersHorizontal,RefreshCw,Search,Pause,Play,Filter} from 'lucide-react';
 import {time} from './model';
 import {loadServerTopics} from './persist';
 import type {ServerSource,TopicFetch} from './persist';
@@ -11,8 +11,11 @@ import {TelegramThumbnail} from './telegram-thumbnail';
 import {sourceApi,batchUrl,retryIds,scopeQuery,restoreScope,topicAvailable,listenChangedEvent} from './telegram-intake-api';
 import {writeRoute} from './app-routes';
 import {enqueueIntake,historyCandidates,historyGroups,historyRange,readHistory,readIntakeJob,TelegramIntakeError} from './telegram-intake-api';
-import type {HistoryItem,HistoryRange,IntakeJob,IntakeScope,RangeFields,HistoryScan,ListenProgress,ListenMode} from './telegram-intake-api';
+import type {HistoryItem,HistoryOrder,HistoryRange,IntakeJob,IntakeScope,RangeFields,HistoryScan,ListenProgress,ListenMode} from './telegram-intake-api';
 import './telegram-history.css';
+
+const AUTO_LOAD_MAX_PAGES=20;
+const AUTO_LOAD_DELAY_MS=150;
 
 const emptyRange:RangeFields={first:'',last:'',start:'',end:''};
 const storedJobs='wvb:telegram-intake-job-ids';
@@ -31,13 +34,15 @@ type IntakeProps={tasks?:boolean;workerReady?:boolean;batch?:string;sources:Serv
 
 export function TelegramIntake({query,tasks,workerReady,batch,sources,sourceError,sourcesLoading,reloadSources,initialSource,initialTopic,account:resolvedAccount,onAssetsChanged}:IntakeProps){
   const account=resolvedAccount||query.get('account')||'';
-  const scope=scopeQuery(initialSource,initialTopic,restoreScope(query).fields,account);
+  const routeScope=restoreScope(query);
+  const scope=scopeQuery(initialSource,initialTopic,routeScope.fields,account,routeScope.order);
   // Keep the source page's applied scope separate from the task list filter.
   const savedReturn=query.get('returnScope');
   const hasLegacyRange=['topic','first','last','start','end'].some(key=>scope.has(key));
   const previous=(!tasks||(savedReturn===null&&hasLegacyRange))?scope:new URLSearchParams(savedReturn??'');
   const returnSource=previous.get('source');
-  const returnScope=returnSource?scopeQuery(returnSource,previous.get('topic')??'',restoreScope(previous).fields,previous.get('account')??account):new URLSearchParams();
+  const previousScope=restoreScope(previous);
+  const returnScope=returnSource?scopeQuery(returnSource,previous.get('topic')??'',previousScope.fields,previous.get('account')??account,previousScope.order):new URLSearchParams();
   const recent=new URLSearchParams();
   if(returnSource)recent.set('returnScope',returnScope.toString());
   const recentHref=recent.size?'#/tasks?'+recent:'#/tasks';
@@ -123,25 +128,26 @@ type HistoryProps=Omit<IntakeProps,'onAssetsChanged'>&HistoryActions;
 function HistoryBrowser({query,account,sources,sourceError,sourcesLoading,reloadSources,initialSource,initialTopic,...actions}:HistoryProps){
   const [scope,setScope]=useState({source:initialSource,topic:initialTopic});
   const source=sources.find(value=>value.id===scope.source);
-  return <div className="route-form">
-    <label>授权来源<select value={source?.id??''} disabled={actions.sending||sourcesLoading}
-      onChange={event=>{setScope({source:event.target.value,topic:''});writeRoute('sources',new URLSearchParams({source:event.target.value,...(account?{account}:{})}))}}>
-      <option value="">请选择来源</option>
-      {(['channel','group'] as const).map(kind=>{
-        const options=sources.filter(value=>value.kind===kind);
-        return options.length>0&&<optgroup key={kind} label={kind==='channel'?'频道':'群组'}>
-          {options.map(value=><option value={value.id} key={value.id}>{value.name}{value.topicName?` · ${value.topicName}`:value.topicId?` · ${value.topicId==='all'?'群内全部话题':'话题 '+value.topicId}`:''}{value.account==='missing'?'（未绑定账号）':''}</option>)}
-        </optgroup>;
-      })}
-    </select></label>
+  const sourcePicker=<label className="intake-field intake-field-source"><span>授权来源</span><select value={source?.id??''} disabled={actions.sending||sourcesLoading}
+    onChange={event=>{setScope({source:event.target.value,topic:''});writeRoute('sources',new URLSearchParams({source:event.target.value,...(account?{account}:{})}))}}>
+    <option value="">请选择来源</option>
+    {(['channel','group'] as const).map(kind=>{
+      const options=sources.filter(value=>value.kind===kind);
+      return options.length>0&&<optgroup key={kind} label={kind==='channel'?'频道':'群组'}>
+        {options.map(value=><option value={value.id} key={value.id}>{value.name}{value.topicName?` · ${value.topicName}`:value.topicId?` · ${value.topicId==='all'?'群内全部话题':'话题 '+value.topicId}`:''}{value.account==='missing'?'（未绑定账号）':''}</option>)}
+      </optgroup>;
+    })}
+  </select></label>;
+  return <div className="route-form intake-browser">
+    {!source&&<div className="intake-control-card"><div className="intake-scope-row">{sourcePicker}</div></div>}
     {sourcesLoading&&<p role="status" className="topic-state">正在读取授权来源…</p>}
     {sourceError&&<div className="topic-state error" role="alert">{sourceError}<Button className="small" onClick={reloadSources}>重试读取来源</Button></div>}
     {!sourcesLoading&&!sourceError&&!sources.length&&<p className="muted">当前没有可选的授权来源。</p>}
-    {source&&<HistoryScope key={`${source.id}:${source.account}`} query={query} account={account} source={source} initialTopic={scope.topic||(source.topicId&&source.topicId!=='all'?source.topicId:'')} {...actions}/>}
+    {source&&<HistoryScope key={`${source.id}:${source.account}`} query={query} account={account} source={source} sourcePicker={sourcePicker} initialTopic={scope.topic||(source.topicId&&source.topicId!=='all'?source.topicId:'')} {...actions}/>}
   </div>;
 }
 
-function HistoryScope({source,initialTopic,query,sending,account:resolvedAccount,...actions}:{source:ServerSource;initialTopic:string;query:URLSearchParams;account?:string}&HistoryActions){
+function HistoryScope({source,sourcePicker,initialTopic,query,sending,account:resolvedAccount,...actions}:{source:ServerSource;sourcePicker:ReactNode;initialTopic:string;query:URLSearchParams;account?:string}&HistoryActions){
   const [restored]=useState(()=>restoreScope(query));
   const account=resolvedAccount||query.get('account')||'';
   const boundTopic=source.topicId&&/^\d+$/.test(source.topicId)?source.topicId:null;
@@ -162,14 +168,24 @@ function HistoryScope({source,initialTopic,query,sending,account:resolvedAccount
   const [progressAttempt,setProgressAttempt]=useState(0);
   const [progressTick,setProgressTick]=useState(0);
   const [listenBusy,setListenBusy]=useState(false);
+  const [listenModalOpen,setListenModalOpen]=useState(false);
+  const [topicSearch,setTopicSearch]=useState('');
+  const [topicFilter,setTopicFilter]=useState<'all'|'active'|'override'>('all');
+  const [filterOpen,setFilterOpen]=useState(()=>Boolean(restored.fields.first||restored.fields.last||restored.fields.start||restored.fields.end||restored.error));
   const [focus,setFocus]=useState<number|undefined>(()=>{
     const value=Number(query.get('at'));
     return Number.isInteger(value)&&value>0?value:undefined;
   });
+  const [order,setOrder]=useState<HistoryOrder>(()=>{
+    const value=Number(query.get('at'));
+    return Number.isInteger(value)&&value>0?'desc':restored.order;
+  });
   const atParam=query.get('at');
   useEffect(()=>{
     const value=Number(atParam);
-    setFocus(Number.isInteger(value)&&value>0?value:undefined);
+    const nextFocus=Number.isInteger(value)&&value>0?value:undefined;
+    setFocus(nextFocus);
+    if(nextFocus!==undefined)setOrder('desc');
   },[atParam]);
   const forum=source.topics==='forum'&&source.account==='ready';
   useEffect(()=>{
@@ -226,23 +242,27 @@ function HistoryScope({source,initialTopic,query,sending,account:resolvedAccount
     return()=>window.clearInterval(timer);
   },[]);
 
-  function applyRange(event:FormEvent){
-    event.preventDefault();
+  function applyFieldsNow(nextFields:RangeFields){
     try{
-      setRange(historyRange(fields));
-      writeRoute('sources',scopeQuery(source.id,topic,fields,account));
-      setAppliedFields(fields);
+      setRange(historyRange(nextFields));
+      writeRoute('sources',scopeQuery(source.id,topic,nextFields,account,order));
+      setFields(nextFields);
+      setAppliedFields(nextFields);
       setRangeError('');
       setFocus(undefined);
       setRevision(value=>value+1);
     }catch(error){setRangeError((error as Error).message)}
   }
+  function applyRange(event:FormEvent){
+    event.preventDefault();
+    applyFieldsNow(fields);
+  }
   function locate(messageId?:number|null){
     if(!messageId||!Number.isInteger(messageId)||messageId<1)return;
     const nextFields={...emptyRange,last:String(messageId)};
     setFields(nextFields);setAppliedFields(nextFields);setRange({last:messageId});setRangeError('');
-    setFocus(messageId);setRevision(value=>value+1);
-    const next=scopeQuery(source.id,topic,nextFields,account);
+    setFocus(messageId);setOrder('desc');setRevision(value=>value+1);setListenModalOpen(false);
+    const next=scopeQuery(source.id,topic,nextFields,account,'desc');
     next.set('at',String(messageId));
     writeRoute('sources',next);
   }
@@ -254,111 +274,194 @@ function HistoryScope({source,initialTopic,query,sending,account:resolvedAccount
     finally{setListenBusy(false)}
   }
   function locateInTopic(topicId:string,messageId:number){
+    setListenModalOpen(false);
     if(topicId===topic){locate(messageId);return}
     const nextFields={...emptyRange,last:String(messageId)};
-    const next=scopeQuery(source.id,topicId,nextFields,account);
+    const next=scopeQuery(source.id,topicId,nextFields,account,'desc');
     next.set('at',String(messageId));
     writeRoute('sources',next);
   }
+  function selectTopic(topicId:string){
+    setListenModalOpen(false);
+    setFocus(undefined);
+    setOrder('asc');
+    writeRoute('sources',scopeQuery(source.id,topicId,appliedFields,account,'asc'));
+  }
   const changeField=(key:keyof RangeFields,value:string)=>setFields(current=>({...current,[key]:value}));
   const changed=(Object.keys(fields) as (keyof RangeFields)[]).some(key=>fields[key]!==appliedFields[key]);
+  const hasActiveRange=(Object.keys(appliedFields) as (keyof RangeFields)[]).some(key=>Boolean(appliedFields[key]));
   const validTopic=boundTopic?true:topicAvailable(topic,forum,topics);
   const topicPending=forum&&!boundTopic&&topicLoading;
   const panelTopics=boundTopic?(topics?.topics.filter(item=>item.id===boundTopic)?.length
     ?topics.topics.filter(item=>item.id===boundTopic)
     :[{id:boundTopic,name:source.topicName||`话题 ${boundTopic}`}]):topics?.topics??[];
-  const panelOverrides=Object.values(chatListen?.topics??{}).filter(row=>row.topic>0&&row.listenMode!=='inherit'&&
-    (!boundTopic||row.topic===Number(boundTopic))).length;
+  const topicRows=panelTopics.map(item=>{
+    const numeric=Number(item.id);
+    const row=chatListen?.topics[item.id]??(chatListen?{chat:chatListen.group.chat,topic:numeric,collectCursor:0,
+      listenCursor:0,listenSeeded:false,listenInherited:chatListen.group.groupListen,
+      listenMode:'inherit' as ListenMode,effectiveListen:chatListen.group.groupListen,
+      groupListen:chatListen.group.groupListen,listenError:null,listenCheckedAt:null}:null);
+    return {item,numeric,row};
+  });
+  const panelOverrides=topicRows.filter(({row})=>row&&row.listenMode!=='inherit').length;
+  const activeTopicsCount=topicRows.filter(({row})=>row?.effectiveListen).length;
+  const filteredTopicRows=topicRows.filter(({item,row})=>{
+    if(topicFilter==='active'&&!row?.effectiveListen)return false;
+    if(topicFilter==='override'&&row?.listenMode==='inherit')return false;
+    const q=topicSearch.trim().toLowerCase();
+    if(!q)return true;
+    return item.name.toLowerCase().includes(q)||item.id.includes(q);
+  });
+  const numericTopic=/^\d+$/.test(topic)?Number(topic):0;
   if(source.account==='missing')return <p role="status" className="topic-state warn">此来源尚未绑定可读历史的 Telegram 账号。</p>;
 
   return <>
-    <p className="muted">由服务器使用此来源绑定的 Telegram 账号读取。</p>
-    <section className="listen-progress-bar" aria-label="采集与监听进度">
-      {progressError&&<small role="alert">进度读取失败：{progressError} <Button className="small" onClick={()=>setProgressAttempt(n=>n+1)}>重试</Button></small>}
-      {listenActionError&&<small role="alert">监听设置失败：{listenActionError}</small>}
-      {!progress&&!progressError&&<small role="status">正在读取采集进度…</small>}
-      {progress&&<>
-        <span>上次采集点：{progress.collectCursor>0?<Button className="small" variant="ghost" onClick={()=>locate(progress.collectCursor)}>#{progress.collectCursor} · 定位</Button>:'暂无'}</span>
-        <span>监听采集点：{!progress.listenInherited&&progress.listenCursor>0?<Button className="small" variant="ghost" onClick={()=>locate(progress.listenCursor)}>#{progress.listenCursor} · 定位</Button>:progress.effectiveListen?(progress.listenInherited?'由群监听覆盖':'已开启，等待首次监听'):'暂无'}</span>
-        <span className="listen-state">监听：{progress.effectiveListen?'已开启':'未开启'}{progress.topic>0?(progress.listenMode==='inherit'?' · 跟随群组':' · 单独设置'):''}</span>
-        {progress.listenError&&<small role="alert">监听错误：{progress.listenError}</small>}
-        <Button className="small" onClick={()=>setProgressAttempt(n=>n+1)}>刷新进度</Button>
-      </>}
-    </section>
-    {forum&&(topics?.status==='ok'||boundTopic)&&chatListen&&<details className="topic-listen-panel" open>
-      <summary>{boundTopic?'当前话题':`各话题`}采集点与监听设置（{panelTopics.length}）</summary>
-      <div className="topic-listen-actions">
-        <span>群组全局监听：<b>{chatListen.group.groupListen?'已开启':'已关闭'}</b></span>
-        <Button className="small" disabled={listenBusy} onClick={()=>void changeListen(()=>sourceApi.setGroupListen(source.peer??chatListen.chat,!chatListen.group.groupListen,account||chatListen.group.sourceAccount))}>{chatListen.group.groupListen?'关闭全局监听':'开启全局监听'}</Button>
-        {panelOverrides>0&&<Button className="small" disabled={listenBusy} onClick={()=>void changeListen(()=>boundTopic?sourceApi.setTopicListen(source.peer??chatListen.chat,Number(boundTopic),'inherit',account||chatListen.group.sourceAccount):sourceApi.followGroup(source.peer??chatListen.chat,account||chatListen.group.sourceAccount))}>{boundTopic?'恢复跟随群组':'全部话题跟随群组'} ({panelOverrides})</Button>}
-      </div>
-      <ul className="topic-listen-list">{panelTopics.map(item=>{
-        const numeric=Number(item.id);
-        const row=chatListen.topics[item.id]??{chat:chatListen.group.chat,topic:numeric,collectCursor:0,
-          listenCursor:0,listenSeeded:false,listenInherited:chatListen.group.groupListen,
-          listenMode:'inherit' as ListenMode,effectiveListen:chatListen.group.groupListen,
-          groupListen:chatListen.group.groupListen,listenError:null,listenCheckedAt:null};
-        return <li key={item.id} className="topic-listen-row">
-          <strong>{'pinned' in item&&item.pinned?'📌 ':''}{item.name}</strong>
-          <div className="source-cursors">
-            <span>上次采集点：{row.collectCursor>0?<Button className="small" variant="ghost" onClick={()=>locateInTopic(item.id,row.collectCursor)}>#{row.collectCursor} · 定位</Button>:'暂无'}</span>
-            <span>监听采集点：{!row.listenInherited&&row.listenCursor>0?<Button className="small" variant="ghost" onClick={()=>locateInTopic(item.id,row.listenCursor)}>#{row.listenCursor} · 定位</Button>:row.effectiveListen?(row.listenInherited?'由群监听覆盖':row.listenSeeded?(row.listenMode==='inherit'?'由群监听覆盖':'已初始化'):'等待首次监听'):'暂无'}</span>
+    <section className="intake-control-card" aria-label="来源与采集范围控制">
+      <div className="intake-scope-row">
+        {sourcePicker}
+        {forum&&(boundTopic?<div className="intake-field intake-field-topic"><span>绑定话题</span><div className="intake-static-pill">{source.topicName||`话题 ${boundTopic}`}</div></div>
+          :<label className="intake-field intake-field-topic"><span>群内话题</span><select value={topic} disabled={sending||topicLoading} onChange={event=>selectTopic(event.target.value)}>
+            <option value="">群内全部话题{topics?.topics.length?`（${topics.topics.length}）`:''}</option>
+            {topic&&!topics?.topics.some(item=>item.id===topic)&&<option disabled value={topic}>话题 {topic}（未核验）</option>}
+            {topics?.topics.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+          </select></label>)}
+        <div className="intake-field intake-field-order">
+          <span>加载顺序</span>
+          <div className="segments intake-order-segments" role="group" aria-label="历史加载顺序">
+            <Button type="button" variant="ghost" className="small" aria-pressed={order==='asc'} disabled={sending} onClick={()=>{setFocus(undefined);setOrder('asc');writeRoute('sources',scopeQuery(source.id,topic,appliedFields,account,'asc'))}}>最早优先</Button>
+            <Button type="button" variant="ghost" className="small" aria-pressed={order==='desc'} disabled={sending} onClick={()=>{setFocus(undefined);setOrder('desc');writeRoute('sources',scopeQuery(source.id,topic,appliedFields,account,'desc'))}}>最新优先</Button>
           </div>
-          <label className="source-listen-mode">话题监听
-            <select aria-label={`${item.name}监听设置`} value={row.listenMode} disabled={listenBusy} onChange={event=>void changeListen(()=>sourceApi.setTopicListen(source.peer??chatListen.chat,numeric,event.target.value as ListenMode,account||chatListen.group.sourceAccount))}>
-              <option value="inherit">跟随群组（{chatListen.group.groupListen?'开启':'关闭'}）</option>
-              <option value="on">单独开启</option>
-              <option value="off">单独关闭</option>
-            </select>
-          </label>
-          <small>当前：{row.effectiveListen?'监听中':'未监听'}{row.listenMode==='inherit'?' · 跟随群组':''}{row.listenError&&` · ${row.listenError}`}</small>
-        </li>;
-      })}</ul>
-    </details>}
-    {forum&&(boundTopic?<small>绑定话题：{source.topicName||`话题 ${boundTopic}`}（固定来源）</small>:<>
-      <label>群内话题<select value={topic} disabled={sending||topicLoading} onChange={event=>{setFocus(undefined);writeRoute('sources',scopeQuery(source.id,event.target.value,appliedFields,account))}}>
-        <option value="">群内全部话题</option>
-        {topic&&!topics?.topics.some(item=>item.id===topic)&&<option disabled value={topic}>话题 {topic}（未核验）</option>}
-        {topics?.topics.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
-      </select></label>
-      {topicLoading&&<p role="status" className="topic-state">正在读取群内话题…</p>}
+        </div>
+        {forum&&(topics?.status==='ok'||boundTopic)&&chatListen&&<div className="intake-field intake-field-manage">
+          <span>自动监听</span>
+          <Button type="button" className="small" onClick={()=>setListenModalOpen(true)}>
+            <SlidersHorizontal size={14} aria-hidden="true"/>
+            {boundTopic?'话题监听设置':`话题监听 (${panelTopics.length}${activeTopicsCount?` · 已开 ${activeTopicsCount}`:''})`}
+          </Button>
+        </div>}
+      </div>
+
+      {topicLoading&&forum&&!boundTopic&&<p role="status" className="topic-state">正在读取群内话题…</p>}
       {topics?.status==='empty'&&<p role="status" className="topic-state">{topics.message}</p>}
       {(topicError||(topics&&topics.status!=='ok'&&topics.status!=='empty'))&&<div className="topic-state error" role="alert">
         {topicError||topics?.message}{(topics?.stale||(topicError&&!!topics?.topics.length))&&'当前话题列表可能已过期。'}
         {topics?.retryAfter&&`（约 ${topics.retryAfter} 秒后可重试）`}
         <Button className="small" disabled={sending||topicLoading} onClick={()=>{setTopicError('');setTopicLoading(true);setTopicAttempt(value=>value+1)}}>重读话题</Button>
       </div>}
-    </>)}
-    {!boundTopic&&!topicPending&&!validTopic&&<p role="alert">所选话题已失效或无法核验，已暂停读取。请重新选择话题或<Button type="button" onClick={()=>writeRoute('sources',scopeQuery(source.id,'',appliedFields,account))}>清除话题筛选</Button></p>}
-    <form className="route-form" onSubmit={applyRange}>
-      <fieldset className="route-fields intake-range" disabled={sending} aria-describedby={rangeError?'intake-range-error':undefined}>
-        <legend>历史范围（可留空）</legend>
-        <Button type="button" disabled={topicPending||!validTopic} onClick={async()=>{
-          try{const {lastSent}=await sourceApi.jobs(source.id,topic);
-            if(!lastSent)throw Error('无法核实近 100 批的送达位置，请指定话题和起始消息。');
-            setFields({...emptyRange,first:String(lastSent+1)});setRangeError('');
-          }catch(e){setRangeError((e as Error).message)}
-        }}>从最近送达位置增量读取</Button>
-        <Button type="button" disabled>消息链接采集未接入</Button>
-        <label>起始日期（本地时间）<input type="datetime-local" value={fields.start} onChange={event=>changeField('start',event.target.value)}/></label>
-        <label>截止日期（本地时间）<input type="datetime-local" value={fields.end} onChange={event=>changeField('end',event.target.value)}/></label>
-        <label>起始消息 ID<input inputMode="numeric" value={fields.first} onChange={event=>changeField('first',event.target.value)}/></label>
-        <label>截止消息 ID<input inputMode="numeric" value={fields.last} onChange={event=>changeField('last',event.target.value)}/></label>
-      </fieldset>
-      {rangeError&&<p id="intake-range-error" role="alert">{rangeError}</p>}
-      <div className="intake-actions"><Button type="submit" disabled={sending}>{changed?'应用范围':'刷新历史'}</Button>
-        {changed&&<small role="status">应用范围后将重新读取历史和勾选。</small>}</div>
-    </form>
-    {!topicPending&&validTopic&&range&&<HistoryResults key={`${topic}:${revision}:${focus??''}`} source={source.id} topic={topic} range={range} focus={focus} disabled={changed} sending={sending} {...actions}/>}
+      {!boundTopic&&!topicPending&&!validTopic&&<p role="alert">所选话题已失效或无法核验，已暂停读取。请重新选择话题或<Button type="button" className="small" onClick={()=>selectTopic('')}>清除话题筛选</Button></p>}
+
+      <div className="listen-progress-bar" aria-label="采集与监听进度">
+        {progressError&&<small role="alert">进度读取失败：{progressError} <Button className="small" onClick={()=>setProgressAttempt(n=>n+1)}>重试</Button></small>}
+        {listenActionError&&<small role="alert" className="intake-inline-error">监听设置失败：{listenActionError}</small>}
+        {!progress&&!progressError&&<small role="status">正在读取采集进度…</small>}
+        {progress&&<>
+          <span className="intake-metric">上次采集点：{progress.collectCursor>0?<Button type="button" className="small" variant="ghost" onClick={()=>locate(progress.collectCursor)}>#{progress.collectCursor} · 定位</Button>:'暂无'}</span>
+          <span className="intake-metric">监听采集点：{!progress.listenInherited&&progress.listenCursor>0?<Button type="button" className="small" variant="ghost" onClick={()=>locate(progress.listenCursor)}>#{progress.listenCursor} · 定位</Button>:progress.effectiveListen?(progress.listenInherited?'由群监听覆盖':'等待首次监听'):'暂无'}</span>
+          <span className={`listen-pill ${progress.effectiveListen?'is-on':'is-off'}`}><i aria-hidden="true"/>{progress.effectiveListen?'监听中':'未监听'}{progress.topic>0?(progress.listenMode==='inherit'?' · 跟随群组':' · 单独设置'):''}</span>
+          {progress.listenError&&<small role="alert" className="intake-inline-error">监听错误：{progress.listenError}</small>}
+          <div className="listen-progress-actions">
+            {numericTopic>0&&chatListen?<div className="segments listen-mode-segments" role="group" aria-label="当前话题监听模式">
+              {([['inherit',`跟随(${chatListen.group.groupListen?'开':'关'})`],['on','开启'],['off','关闭']] as const).map(([mode,label])=>
+                <Button key={mode} type="button" variant="ghost" className="small" aria-pressed={progress.listenMode===mode} disabled={listenBusy}
+                  onClick={()=>void changeListen(()=>sourceApi.setTopicListen(source.peer??chatListen.chat,numericTopic,mode,account||chatListen.group.sourceAccount))}>{label}</Button>)}
+            </div>:chatListen?<Button type="button" className="small" disabled={listenBusy} aria-pressed={chatListen.group.groupListen}
+              onClick={()=>void changeListen(()=>sourceApi.setGroupListen(source.peer??chatListen.chat,!chatListen.group.groupListen,account||chatListen.group.sourceAccount))}>
+              {chatListen.group.groupListen?'关闭群全局监听':'开启群全局监听'}
+            </Button>:<Button type="button" className="small" disabled={listenBusy} aria-pressed={progress.groupListen}
+              onClick={()=>void changeListen(()=>sourceApi.setGroupListen(source.peer??progress.chat,!progress.groupListen,account||progress.sourceAccount))}>
+              {progress.groupListen?'关闭监听':'开启监听'}
+            </Button>}
+            <Button type="button" variant="ghost" className="small" title="刷新采集与监听进度" onClick={()=>setProgressAttempt(n=>n+1)}><RefreshCw size={13} aria-hidden="true"/>刷新进度</Button>
+          </div>
+        </>}
+      </div>
+
+      <form className="intake-filter-form" onSubmit={applyRange}>
+        <div className="intake-filter-bar">
+          <Button type="button" className="small" disabled={sending||topicPending||!validTopic} onClick={async()=>{
+            try{const {lastSent}=await sourceApi.jobs(source.id,topic);
+              if(!lastSent)throw Error('无法核实近 100 批的送达位置，请手动填写起始消息 ID。');
+              const nextFields={...emptyRange,first:String(lastSent+1)};
+              setFilterOpen(true);
+              applyFieldsNow(nextFields);
+            }catch(e){setRangeError((e as Error).message);setFilterOpen(true)}
+          }}>从最近送达位置增量读取</Button>
+          <Button type="button" variant="ghost" className="small" aria-expanded={filterOpen} onClick={()=>setFilterOpen(open=>!open)}>
+            <Filter size={13} aria-hidden="true"/>{hasActiveRange?'范围筛选（已生效）':'按消息 ID / 日期筛选'}
+          </Button>
+          {hasActiveRange&&<Button type="button" variant="ghost" className="small" disabled={sending} onClick={()=>applyFieldsNow(emptyRange)}>清除范围</Button>}
+          <Button type="submit" className="small intake-refresh-btn" disabled={sending}>{changed?'应用范围':'刷新历史'}</Button>
+          {changed&&<small className="intake-dirty-hint" role="status">范围已修改，点「应用范围」重新读取</small>}
+        </div>
+        {filterOpen&&<fieldset className="intake-range-grid" disabled={sending} aria-describedby={rangeError?'intake-range-error':undefined}>
+          <label><span>起始消息 ID</span><input inputMode="numeric" placeholder="如 100" value={fields.first} onChange={event=>changeField('first',event.target.value)}/></label>
+          <label><span>截止消息 ID</span><input inputMode="numeric" placeholder="留空到最新" value={fields.last} onChange={event=>changeField('last',event.target.value)}/></label>
+          <label><span>起始日期（本地）</span><input type="datetime-local" value={fields.start} onChange={event=>changeField('start',event.target.value)}/></label>
+          <label><span>截止日期（本地）</span><input type="datetime-local" value={fields.end} onChange={event=>changeField('end',event.target.value)}/></label>
+        </fieldset>}
+        {rangeError&&<p id="intake-range-error" className="intake-inline-error" role="alert">{rangeError}</p>}
+      </form>
+    </section>
+
+    {forum&&(topics?.status==='ok'||boundTopic)&&chatListen&&<Modal className="topic-listen-modal" open={listenModalOpen} onOpenChange={setListenModalOpen}
+      label={`${source.name} · 话题采集点与监听管理`}
+      description="统一管理群组全局监听、单话题覆盖、采集点定位与快速切换。">
+      <div className="topic-listen-modal-head">
+        <div className="topic-listen-global">
+          <span>群组全局监听：<strong className={chatListen.group.groupListen?'is-on':''}>{chatListen.group.groupListen?'已开启':'已关闭'}</strong></span>
+          <Button type="button" className="small" disabled={listenBusy} onClick={()=>void changeListen(()=>sourceApi.setGroupListen(source.peer??chatListen.chat,!chatListen.group.groupListen,account||chatListen.group.sourceAccount))}>{chatListen.group.groupListen?'关闭全局监听':'开启全局监听'}</Button>
+          {panelOverrides>0&&<Button type="button" className="small" disabled={listenBusy} onClick={()=>void changeListen(()=>boundTopic?sourceApi.setTopicListen(source.peer??chatListen.chat,Number(boundTopic),'inherit',account||chatListen.group.sourceAccount):sourceApi.followGroup(source.peer??chatListen.chat,account||chatListen.group.sourceAccount))}>{boundTopic?'恢复跟随群组':'全部话题跟随群组'} ({panelOverrides})</Button>}
+        </div>
+        {!boundTopic&&<div className="topic-listen-filters">
+          <label className="source-search"><Search size={15} aria-hidden="true"/><input type="search" aria-label="搜索话题" placeholder="搜索话题名称或编号…" value={topicSearch} onChange={event=>setTopicSearch(event.target.value)}/></label>
+          <div className="segments" role="group" aria-label="按监听状态筛选话题">
+            <Button type="button" variant="ghost" className="small" aria-pressed={topicFilter==='all'} onClick={()=>setTopicFilter('all')}>全部 ({panelTopics.length})</Button>
+            <Button type="button" variant="ghost" className="small" aria-pressed={topicFilter==='active'} onClick={()=>setTopicFilter('active')}>监听中 ({activeTopicsCount})</Button>
+            <Button type="button" variant="ghost" className="small" aria-pressed={topicFilter==='override'} onClick={()=>setTopicFilter('override')}>单独设置 ({panelOverrides})</Button>
+          </div>
+        </div>}
+      </div>
+      {listenActionError&&<p role="alert" className="intake-inline-error topic-listen-modal-error">监听设置失败：{listenActionError}</p>}
+      <div className="topic-listen-scroll">
+        {filteredTopicRows.length?<ul className="topic-listen-table">{filteredTopicRows.map(({item,numeric,row})=>{
+          if(!row)return null;
+          const active=item.id===topic;
+          return <li key={item.id} className={`topic-listen-item ${active?'is-current':''}`}>
+            <div className="topic-listen-name">
+              <i className={`listen-dot ${row.effectiveListen?'is-on':'is-off'}`} title={row.effectiveListen?'当前监听中':'当前未监听'} aria-hidden="true"/>
+              <div className="topic-listen-title-wrap">
+                <strong title={item.name}>{'pinned' in item&&item.pinned?'📌 ':''}{item.name}</strong>
+                {row.listenError&&<small className="intake-inline-error">{row.listenError}</small>}
+              </div>
+            </div>
+            <div className="topic-listen-cursors">
+              <span>采集 {row.collectCursor>0?<Button type="button" className="small" variant="ghost" onClick={()=>locateInTopic(item.id,row.collectCursor)}>#{row.collectCursor}</Button>:'—'}</span>
+              <span>监听 {!row.listenInherited&&row.listenCursor>0?<Button type="button" className="small" variant="ghost" onClick={()=>locateInTopic(item.id,row.listenCursor)}>#{row.listenCursor}</Button>:row.effectiveListen?(row.listenInherited?'群覆盖':'待首次'):'—'}</span>
+            </div>
+            <div className="segments listen-mode-segments" role="group" aria-label={`${item.name}监听设置`}>
+              {([['inherit',`跟随(${chatListen.group.groupListen?'开':'关'})`],['on','开启'],['off','关闭']] as const).map(([mode,label])=>
+                <Button key={mode} type="button" variant="ghost" className="small" aria-pressed={row.listenMode===mode} disabled={listenBusy}
+                  onClick={()=>void changeListen(()=>sourceApi.setTopicListen(source.peer??chatListen.chat,numeric,mode,account||chatListen.group.sourceAccount))}>{label}</Button>)}
+            </div>
+            {!boundTopic&&<Button type="button" variant="ghost" className="small topic-listen-jump" onClick={()=>selectTopic(item.id)}>{active?'当前':'看历史'}</Button>}
+          </li>;
+        })}</ul>:<p className="source-empty">没有符合条件的话题。</p>}
+      </div>
+    </Modal>}
+
+    {!topicPending&&validTopic&&range&&<HistoryResults key={`${topic}:${order}:${revision}:${focus??''}`} source={source.id} topic={topic} range={range} order={order} focus={focus} disabled={changed} sending={sending} {...actions}/>}
   </>;
 }
 
-function HistoryResults({source,topic,range,focus,disabled,sending,submit,showJobs,workerReady}:{source:string;topic:string;range:HistoryRange;
-  focus?:number;disabled:boolean}&HistoryActions){
+function HistoryResults({source,topic,range,order,focus,disabled,sending,submit,showJobs,workerReady}:{source:string;topic:string;range:HistoryRange;
+  order:HistoryOrder;focus?:number;disabled:boolean}&HistoryActions){
   const [items,setItems]=useState<HistoryItem[]>([]);
   const [next,setNext]=useState<number|null>(null);
   const [loaded,setLoaded]=useState(false);
   const [loading,setLoading]=useState(true);
+  const [autoRunning,setAutoRunning]=useState(false);
+  const [paused,setPaused]=useState(false);
+  const [batchCapped,setBatchCapped]=useState(false);
   const [error,setError]=useState('');
   const [submitError,setSubmitError]=useState('');
   const [confirmation,setConfirmation]=useState<RecollectPreview|null>(null);
@@ -376,47 +479,106 @@ function HistoryResults({source,topic,range,focus,disabled,sending,submit,showJo
   const menuOrigin=useRef<HTMLButtonElement|null>(null);
   const [scan,setScan]=useState<HistoryScan|null>(null);
   const [binding,setBinding]=useState<string|undefined>(undefined);
+  const bindingRef=useRef<string|undefined>(undefined);
   const [scanned,setScanned]=useState(0);
+  const scannedRef=useRef(0);
   const request=useRef<AbortController|null>(null);
   const pane=useRef<HTMLDivElement|null>(null);
   const focusDone=useRef<number|null>(null);
 
-  async function load(before:number|null){
+  async function runLoad(startCursor:number|null,autoContinue:boolean){
     if(request.current)return;
     const controller=new AbortController();
     request.current=controller;
     setLoading(true);
+    setAutoRunning(autoContinue);
+    setPaused(false);
+    setBatchCapped(false);
     setError('');
+    let cursor=startCursor;
+    let pages=0;
+    let currentBinding=bindingRef.current;
+    let totalScanned=startCursor===null?0:scannedRef.current;
+    const wait=(ms:number)=>new Promise<void>((resolve,reject)=>{
+      let timer:ReturnType<typeof setTimeout>;
+      const onAbort=()=>{clearTimeout(timer);reject(new DOMException('Aborted','AbortError'))};
+      timer=setTimeout(()=>{controller.signal.removeEventListener('abort',onAbort);resolve()},ms);
+      if(controller.signal.aborted){onAbort();return}
+      controller.signal.addEventListener('abort',onAbort,{once:true});
+    });
     try{
-      const page=await readHistory({source,topic,...range},before,controller.signal);
-      if(controller.signal.aborted)return;
-      if(binding!==undefined&&page.binding!==undefined&&page.binding!==binding){
-        setItems([]);setPicked([]);setNext(null);setBinding(page.binding);setLoaded(false);
-        throw new Error('来源绑定已变化，已清空已选消息，请重新读取历史。');
+      while(!controller.signal.aborted){
+        let page:Awaited<ReturnType<typeof readHistory>>;
+        for(let attempt=0;;attempt++){
+          try{page=await readHistory({source,topic,order,...range},cursor,controller.signal);break}
+          catch(error){
+            if(controller.signal.aborted)return;
+            if(error instanceof TelegramIntakeError&&error.status===409&&error.retryAfter&&attempt<2){
+              await wait(Math.min(error.retryAfter,10)*1000);
+              continue;
+            }
+            throw error;
+          }
+        }
+        if(controller.signal.aborted)return;
+        if(currentBinding!==undefined&&page.binding!==undefined&&page.binding!==currentBinding){
+          bindingRef.current=page.binding;
+          setItems([]);setPicked([]);setNext(null);setBinding(page.binding);setLoaded(false);
+          throw new Error('来源绑定已变化，已清空已选消息，请重新读取历史。');
+        }
+        currentBinding=page.binding??currentBinding;
+        bindingRef.current=currentBinding;
+        totalScanned+=page.scan?.messages??0;
+        scannedRef.current=totalScanned;
+        const resetList=startCursor===null&&pages===0;
+        setItems(current=>historyCandidates(resetList?[]:current,page.items,topic,order));
+        setNext(page.next);
+        setScan(page.scan??null);
+        setBinding(currentBinding);
+        setScanned(totalScanned);
+        setLoaded(true);
+        pages+=1;
+        cursor=page.next;
+        if(cursor===null)break;
+        if(!autoContinue)break;
+        if(pages>=AUTO_LOAD_MAX_PAGES){
+          setBatchCapped(true);
+          break;
+        }
+        await wait(AUTO_LOAD_DELAY_MS);
       }
-      setItems(current=>historyCandidates(current,page.items,topic));
-      setNext(page.next);
-      setScan(page.scan??null);
-      setBinding(page.binding);
-      setScanned(n=>(before===null?0:n)+(page.scan?.messages??0));
-      setLoaded(true);
     }catch(error){
       if(controller.signal.aborted)return;
       setError((error as Error).message);
       if(error instanceof TelegramIntakeError&&([401,403,404].includes(error.status??0)||(error.status===409&&!error.retryAfter))){
+        bindingRef.current=undefined;
         setItems([]);
         setPicked([]);
         setNext(null);
         setLoaded(false);
       }
     }finally{
-      if(!controller.signal.aborted){request.current=null;setLoading(false)}
+      if(request.current===controller){
+        request.current=null;
+        setLoading(false);
+        setAutoRunning(false);
+      }
     }
   }
+  function pauseLoad(){
+    if(!request.current)return;
+    request.current.abort();
+    request.current=null;
+    setLoading(false);
+    setAutoRunning(false);
+    setPaused(true);
+  }
   useEffect(()=>{
-    void load(null);
+    bindingRef.current=undefined;
+    scannedRef.current=0;
+    void runLoad(null,focus===undefined);
     return ()=>{request.current?.abort();request.current=null};
-  },[source,topic,range]);
+  },[source,topic,range,order]);
   useEffect(()=>{
     if(focus===undefined){focusDone.current=null;return}
     if(focusDone.current===focus||!loaded||loading||!pane.current)return;
@@ -491,23 +653,30 @@ function HistoryResults({source,topic,range,focus,disabled,sending,submit,showJo
   }
 
   return <section aria-label="可采集媒体" className="route-form intake-history-results" aria-busy={loading||sending}>
-    <small>当前读取{topic?`话题 ${topic}`:'来源全部话题'} · 消息 {range.first??'最早'} 至 {range.last??'最新'}{range.start||range.end?' · 同时按已应用日期过滤':''}。消息 ID 是群内消息编号，不是话题编号。</small>
-    <small>列出 Telegram 视频和图片；文字和普通文件不计入可采集媒体。</small>
-    {loading&&<p className="topic-state" role="status"><i className="spinner"/>正在读取历史…</p>}
-    {error&&<div className="topic-state error" role="alert">{error}<Button className="small" disabled={disabled||sending} onClick={()=>void load(loaded?next:null)}>重试</Button></div>}
-    {loaded&&!loading&&!error&&<p className="muted" role="status">
-      {scan?`本页检查 ${scan.messages} 条消息${scan.first!==null?`（${scan.first} 至 ${scan.last}）`:''}，累计检查 ${scanned} 条，已载入 ${items.length} 条媒体。 `:`已载入 ${items.length} 条媒体。 `}
-      {next!==null?(items.length?'当前范围尚未读完。':'目前检查的这一段未找到符合话题和日期条件的视频，范围尚未读完。'):
-        items.length?'已读完当前范围。':'已读完当前范围，未找到符合条件的媒体；可核对消息编号、话题和日期范围。'}
-    </p>}
+    <div className="history-status-strip">
+      <div className="history-status-text" role="status">
+        {loading?<><i className="spinner"/><span>{autoRunning?`正在自动加载（${order==='asc'?'从最早开始':'从最新开始'}）`:'正在读取历史'}… 已载入 <b>{items.length}</b> 条媒体（已查 {scanned} 条消息）</span></>
+          :error?<span className="intake-inline-error">{error}</span>
+          :paused&&(!loaded||next!==null)?<span>已暂停加载 · 已载入 <b>{items.length}</b> 条媒体（累计检查 {scanned} 条消息），范围尚未读完</span>
+          :batchCapped&&next!==null?<span>已自动加载本轮 <b>{items.length}</b> 条媒体（累计检查 {scanned} 条消息），范围尚未读完</span>
+          :loaded&&next!==null?<span>已载入 <b>{items.length}</b> 条媒体（累计检查 {scanned} 条消息），{focus!==undefined?'已定位到目标附近':'当前范围尚未读完'}</span>
+          :loaded?<span>已读完当前范围（{order==='asc'?'最早至最新':'最新至最早'}）· 共 <b>{items.length}</b> 条媒体{scan&&scanned>0?`，累计检查 ${scanned} 条消息`:''}</span>
+          :<span>准备读取历史…</span>}
+      </div>
+      <div className="history-status-actions">
+        {loading&&<Button type="button" className="small" onClick={pauseLoad}><Pause size={13} aria-hidden="true"/>暂停加载</Button>}
+        {!loading&&error&&<Button type="button" className="small" disabled={disabled||sending} onClick={()=>void runLoad(loaded?next:null,true)}><Play size={13} aria-hidden="true"/>重试并继续</Button>}
+        {!loading&&!error&&(next!==null||(!loaded&&paused))&&<Button type="button" className="small" disabled={disabled||sending} onClick={()=>void runLoad(loaded?next:null,true)}><Play size={13} aria-hidden="true"/>继续自动加载</Button>}
+      </div>
+    </div>
     {focus!==undefined&&loaded&&!loading&&!items.some(item=>item.messageId===focus)&&<p className="muted" role="status">已定位到消息 #{focus} 附近；该消息可能不是可采集媒体，或未在当前范围显示。</p>}
+    {loaded&&!loading&&!error&&!items.length&&next===null&&<p className="muted" role="status">当前范围内未找到可采集的视频或图片；可检查话题、消息编号或日期范围。</p>}
     {items.length>0&&<>
       <div className="intake-actions history-selection-bar">
-        <small role="status" aria-live="polite">已选 {pickedGroups} 条消息 · {picked.length} 个媒体</small>
-        <Button className="small" disabled={locked||picked.length===items.length} onClick={()=>choose(items.map(item=>item.messageId))}>全选已加载</Button>
+        <small role="status" aria-live="polite">已选 <b>{pickedGroups}</b> 条消息 · <b>{picked.length}</b> 个媒体（{order==='asc'?'最早在前':'最新在前'}）</small>
+        <Button className="small" disabled={locked||picked.length===items.length} onClick={()=>choose(items.map(item=>item.messageId))}>全选已加载 ({items.length})</Button>
         <Button className="small" disabled={locked||!picked.length} onClick={()=>{setPicked([]);setMenu(null)}}>清空勾选</Button>
         <Button variant="primary" disabled={!workerReady||!picked.length||locked} onClick={()=>void collect()}>{sending?'正在提交…':checking?'正在预检…':actionLabel}</Button>
-        <Button className="small" disabled={locked||(!picked.length&&!menu&&!opened)} onClick={()=>{setPicked([]);setMenu(null);setOpened(null)}}>取消</Button>
       </div>
       <div className="history-pane" ref={pane} onScroll={()=>setMenu(null)}><ul className="grid intake-grid history-albums">{groups.map(group=>{
         const {members,title,key}=group,item=members[0];
@@ -521,7 +690,7 @@ function HistoryResults({source,topic,range,focus,disabled,sending,submit,showJo
               aria-label={`${title}，${members.length} 个媒体，${mixed?'部分选中':count?'已选':'未选'}`} onClick={()=>toggleGroup(members)}
               onKeyDown={event=>{if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();openMenu(key,event.currentTarget)}}}>
               <div className={`card-media history-art ${members.length>1?'is-album':''}`}>
-                {members.slice(0,3).map(member=><TelegramThumbnail key={member.messageId} historyKey={member.thumbnailKey} className="thumb-blank" size={24}/>)}
+                {members.slice(0,3).map(member=><TelegramThumbnail key={member.messageId} historyKey={loading?undefined:member.thumbnailKey} className="thumb-blank" size={24}/>)}
                 <span className={`history-check ${count?'checked':''}`} aria-hidden="true">{mixed?<Minus size={15}/>:count?<Check size={15}/>:null}</span>
                 <span className="duration">{members.length>1?(mixed?`已选 ${count}/${members.length}`:`相册 · ${members.length} 个媒体`):item.media.duration_ms?time(item.media.duration_ms):item.media.kind==='photo'?'图片':'视频'}</span>
               </div>
@@ -553,16 +722,16 @@ function HistoryResults({source,topic,range,focus,disabled,sending,submit,showJo
             <p role="status">已选 {count}/{members.length} · {count>1?'按原顺序合为一组相册':count?'单条发送':'未选择'}</p>
             {members.map(member=><label className="history-member" key={member.messageId}>
               <input type="checkbox" checked={pickedSet.has(member.messageId)} disabled={locked} onChange={()=>choose([member.messageId],pickedSet.has(member.messageId))}/>
-              <span className="history-member-art"><TelegramThumbnail historyKey={member.thumbnailKey} className="thumb-blank" size={20}/></span>
+              <span className="history-member-art"><TelegramThumbnail historyKey={loading?undefined:member.thumbnailKey} className="thumb-blank" size={20}/></span>
               <span>{member.media.caption?.split(/\r?\n/).map(line=>line.trim()).find(Boolean)||member.media.file_name||(member.media.kind==='photo'?`图片 ${member.messageId}`:`视频 ${member.messageId}`)}<small>消息 {member.messageId}{member.removed?' · 已移除':''}</small></span>
               <small>{member.media.duration_ms?time(member.media.duration_ms):'时长未提供'}</small>
             </label>)}
           </section>}
         </li>;
       })}</ul></div>
-      <small>点卡片选择整组，展开相册可多选成员。右键、Shift+F10 或「更多」使用同一份选择。同一原相册内选中多个合为一组，单个独发，不同相册分开发。</small>
+      <small className="history-footnote">点卡片选整组，展开相册可单选成员；按{order==='asc'?'最早到最新':'最新到最早'}排列，提交采集仍按消息先后顺序发送。</small>
     </>}
-    {next!==null&&!error&&<div className="intake-history-more"><Button disabled={loading||sending||disabled} onClick={()=>void load(next)}>继续检查此范围</Button><small>从消息 {next-1} 向前读取，仍受当前起止范围限制。</small></div>}
+    {!loading&&!error&&next!==null&&<div className="intake-history-more"><Button className="small" disabled={sending||disabled} onClick={()=>void runLoad(next,true)}><Play size={13} aria-hidden="true"/>继续自动加载</Button><small>将从消息 #{order==='asc'?next+1:next-1} {order==='asc'?'向后':'向前'}继续读取。</small></div>}
     {confirmation&&<Modal open className="library-cleanup-dialog" label={`重新采集 ${confirmation.removed.length} 项？`}
       description="仅为选中的已移除媒体发送新的无引用副本。确认送达后，新素材才会显示在素材库。" onOpenChange={open=>{if(!open)cancelConfirmation()}}>
       <div className="cleanup-impact" aria-busy={sending}>

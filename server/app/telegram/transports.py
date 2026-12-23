@@ -49,7 +49,6 @@ class TelethonSourceTransport:
         self.source_media = {}
         self.resend_markers = {}
         self.copies = {}
-        self.original_captions = {}
 
     async def prepare_forward(self, account, refs):
         """Read and validate authorized media before persisting delivery evidence."""
@@ -77,7 +76,6 @@ class TelethonSourceTransport:
         for index, (ref, message) in enumerate(zip(refs, selected), 1):
             ticket, member = prepare_member(ref, message, batch, len(refs), index)
             prepared[ref] = (ticket, member)
-            self.original_captions[ticket] = (message.raw_text or '', message.entities or [])
         self.copies.update(prepared)
         return {ref: value[0] for ref, value in prepared.items()}
 
@@ -126,8 +124,6 @@ class TelethonSourceTransport:
                 return [Sent('unknown', error='原相册身份变化，未发送。') for _ in refs]
             if any(media_rejection(m, channel) for m in selected):
                 return [Sent('content_protected', error=CONTENT_PROTECTED) for _ in refs]
-            for message, marker in zip(selected, markers):
-                self.original_captions[marker] = (message.raw_text or '', message.entities or [])
             with TemporaryDirectory(prefix='wvb-telegram-album-') as folder:
                 files = []
                 for index, message in enumerate(selected):
@@ -169,7 +165,6 @@ class TelethonSourceTransport:
                 return Sent('unknown', error='无法读取指定的来源媒体。')
             if rejection := media_rejection(message, channel):
                 return Sent('content_protected', error=rejection)
-            self.original_captions[marker] = (message.raw_text or '', message.entities or [])
             with TemporaryDirectory(prefix='wvb-telegram-') as folder:
                 file = await self.client.download_media(message, file=folder + '/')
                 if not file:
@@ -187,34 +182,6 @@ class TelethonSourceTransport:
                 raise
             failed = failure(exc)
             return Sent(failed.outcome, error=failed.error, ticket=marker)
-
-    async def clear_copy_marker(self, account, delivered):
-        """Remove the temporary tracking suffix after the receipt is committed."""
-        self._require(account)
-        if not delivered:
-            return
-        try:
-            peer = await self.client.get_input_entity(self.relay)
-        except Exception:
-            return
-        for relay_message_id, ticket in delivered:
-            original = self.original_captions.pop(ticket, None) if ticket else None
-            if original is None:
-                continue
-            text, entities = original
-            try:
-                message = await self.client.get_messages(peer, ids=relay_message_id)
-                caption = getattr(message, 'raw_text', '') or '' if message is not None else ''
-                if not message or message.id != relay_message_id:
-                    continue
-                if caption != ticket and not caption.endswith('\n' + ticket):
-                    continue
-                await self.client.edit_message(
-                    peer, relay_message_id, text,
-                    formatting_entities=entities or None, parse_mode=None,
-                )
-            except Exception:
-                continue
 
     async def lookup(self, account, ref, receipt):
         self._require(account)

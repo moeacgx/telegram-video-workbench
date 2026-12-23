@@ -32,7 +32,23 @@ test('空页继续使用服务端游标，话题与文档在浏览器筛选，�
     '/api/telegram/sources/%E7%BE%A4%2Fa/history?limit=50&first=2&last=90&before=80',
   ]);
   assert.deepEqual(historyCandidates([item(79,4)],older.items,query.topic).map(value=>value.messageId),[79,76]);
+  assert.deepEqual(historyCandidates([item(79,4)],older.items,query.topic,'asc').map(value=>value.messageId),[76,79]);
   assert.equal(older.items[0].albumGroupId,'9223372036854775807');
+});
+
+test('升序读取历史使用 order=asc 和 after 游标并校验递增',async t=>{
+  const response=[{source:'s',items:[item(10,null)],next:10},{source:'s',items:[item(15,null)],next:null}];
+  const fetch=t.mock.method(globalThis,'fetch',async ()=>Response.json(response.shift()));
+  const first=await readHistory({source:'s',order:'asc',first:5,last:20},null);
+  assert.deepEqual(first.items.map(v=>v.messageId),[10]);
+  const second=await readHistory({source:'s',order:'asc',first:5,last:20},first.next);
+  assert.deepEqual(second.items.map(v=>v.messageId),[15]);
+  assert.deepEqual(fetch.mock.calls.map(call=>call.arguments[0]),[
+    '/api/telegram/sources/s/history?limit=50&first=5&last=20&order=asc',
+    '/api/telegram/sources/s/history?limit=50&first=5&last=20&order=asc&after=10',
+  ]);
+  fetch.mock.mockImplementation(async ()=>Response.json({source:'s',items:[],next:10}));
+  await assert.rejects(readHistory({source:'s',order:'asc'},10),/游标/);
 });
 
 test('迟到且已取消的查询、错来源、死游标、权限和限流都不会当作空页',async t=>{

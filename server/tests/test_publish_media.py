@@ -81,12 +81,18 @@ class FakeR2:
     def head(self, bucket, key):
         return self.objects.get((bucket, key))
 
-    def put(self, bucket, key, file, info, *, before_write=lambda: None):
-        assert (bucket, key) not in self.objects
+    def put(self, bucket, key, file, info, *, before_write=lambda: None, if_match=None):
         assert digest(file.read()) == info.checksum
         before_write()
+        current = self.objects.get((bucket, key))
+        if if_match is None:
+            assert current is None
+            etag = f'"{len(self.writes) + 1}"'
+        else:
+            assert current is not None and current.etag == if_match
+            etag = f'"{len(self.writes) + 1}"'
         self.writes.append((bucket, key))
-        self.objects[bucket, key] = info
+        self.objects[bucket, key] = ObjectInfo(info.size, info.checksum, info.content_type, etag)
         if self.lose_put:
             raise RemoteError('对象写入回执丢失')
 
@@ -411,6 +417,97 @@ def test_r2_lost_upload_id_reports_exact_key_candidates_without_adopting_one(job
     assert 'upload_id' not in saved and not r2.completions and not r2.part_writes
 
 
+def test_fixed_cover_webp_overwrites_different_content_and_reuses_same_content():
+    draft = Draft.model_validate(dict(
+        id=uid(700), title='封面覆写', permission='公开',
+        episodes=[dict(id=uid(1), asset='asset-1', title='第 1 集')],
+        cover=dict(name='旧封面', image=attachment_url(uid(501), 'image/webp')),
+    ))
+    originals = {'asset-1': Original(ref='asset-1', version='v1')}
+    settings = Settings(download_bucket=None, bunny_library='24', image_bucket='images', image_domain='img.example.test',
+                        cover=Route(mode='r2', directory='work', path=''),
+                        shots=Route(mode='r2', directory='work', path=''))
+    store = JsonStore()
+    queue = JobService(store, store)
+    r2 = FakeR2()
+    media = PublishMedia(FakeBunny(), r2)
+    cover_v1 = b'RIFF\x00\x00\x00\x00WEBPcover-v1'
+    cover_v2 = b'RIFF\x00\x00\x00\x00WEBPcover-v2'
+    first = queue.confirm('example', 1, draft, originals, settings)
+    assert first.cover.object_key == f'works/{draft.id}/cover.webp'
+    r2.public[first.cover.url] = ObjectInfo(len(cover_v1), digest(cover_v1), 'image/webp')
+    assert media.run(first, claim_for(first, 'image', 'cover'), lambda _: None,
+                     file=BytesIO(cover_v1)).status == 'succeeded'
+    assert r2.objects['images', first.cover.object_key].etag == '"1"'
+
+    draft.cover = draft.cover.model_copy(update={'name': '新封面', 'image': attachment_url(uid(502), 'image/webp')})
+    second = queue.confirm('example', 2, draft, originals, settings)
+    assert second.cover.object_key == first.cover.object_key
+    r2.public[second.cover.url] = ObjectInfo(len(cover_v2), digest(cover_v2), 'image/webp')
+    result = media.run(second, claim_for(second, 'image', 'cover'), lambda _: None, file=BytesIO(cover_v2))
+    assert result.status == 'succeeded' and result.receipt.data['checksum'] == digest(cover_v2)
+    assert r2.objects['images', second.cover.object_key].checksum == digest(cover_v2)
+    assert r2.objects['images', second.cover.object_key].etag == '"2"'
+    assert r2.writes == [('images', first.cover.object_key), ('images', second.cover.object_key)]
+
+    third = queue.confirm('example', 3, draft, originals, settings)
+    assert media.run(third, claim_for(third, 'image', 'cover'), lambda _: None,
+                     file=BytesIO(cover_v2)).status == 'succeeded'
+    assert len(r2.writes) == 2
+
+
+def test_fixed_cover_overwrite_reconcile_never_replaces_newer_remote_content():
+    draft = Draft.model_validate(dict(
+        id=uid(701), title='封面冲突', permission='公开',
+        episodes=[dict(id=uid(1), asset='asset-1', title='第 1 集')],
+        cover=dict(name='封面', image=attachment_url(uid(511), 'image/webp')),
+    ))
+    originals = {'asset-1': Original(ref='asset-1', version='v1')}
+    settings = Settings(download_bucket=None, bunny_library='24', image_bucket='images', image_domain='img.example.test',
+                        cover=Route(mode='r2', directory='work', path=''),
+                        shots=Route(mode='r2', directory='work', path=''))
+    store = JsonStore()
+    queue = JobService(store, store)
+
+    class ConflictR2(FakeR2):
+        allow_overwrite = False
+
+        def put(self, bucket, key, file, info, *, before_write=lambda: None, if_match=None):
+            if if_match is not None and not self.allow_overwrite:
+                before_write()
+                raise RemoteError('R2 put_object 调用结果无法确认（HTTP 412）')
+            return super().put(bucket, key, file, info, before_write=before_write, if_match=if_match)
+
+    r2 = ConflictR2()
+    media = PublishMedia(FakeBunny(), r2)
+    old = b'RIFF\x00\x00\x00\x00WEBPold-cover'
+    new = b'RIFF\x00\x00\x00\x00WEBPnew-cover'
+    other = b'RIFF\x00\x00\x00\x00WEBPother-write'
+    snapshot = queue.confirm('example', 1, draft, originals, settings)
+    key = snapshot.cover.object_key
+    r2.objects['images', key] = ObjectInfo(len(old), digest(old), 'image/webp', '"old"')
+    r2.public[snapshot.cover.url] = ObjectInfo(len(new), digest(new), 'image/webp')
+    saved = {}
+    first = media.run(snapshot, claim_for(snapshot, 'image', 'cover'), saved.update, file=BytesIO(new))
+    assert first.status == 'unknown' and saved['if_match'] == '"old"' and saved['phase'] == 'r2_put'
+    assert r2.writes == []
+
+    r2.objects['images', key] = ObjectInfo(len(other), digest(other), 'image/webp', '"other"')
+    reconcile = claim_for(snapshot, 'image', 'cover', 'reconcile', {**saved, 'put_requested': True})
+    result = media.run(snapshot, reconcile, lambda _: None, file=BytesIO(new))
+    assert result.status == 'manual' and '不自动覆盖' in result.reason
+    assert r2.objects['images', key].checksum == digest(other) and r2.writes == []
+
+    r2.allow_overwrite = True
+    r2.objects['images', key] = ObjectInfo(len(old), digest(old), 'image/webp', '"old"')
+    replay = claim_for(snapshot, 'image', 'cover', 'reconcile', {**saved, 'put_requested': True})
+    state = {**saved, 'put_requested': True}
+    result = media.run(snapshot, replay, state.update, file=BytesIO(new))
+    assert result.status == 'succeeded' and result.receipt.data['checksum'] == digest(new)
+    assert r2.objects['images', key].checksum == digest(new)
+    assert state.get('put_replayed') is True and r2.writes == [('images', key)]
+
+
 class HttpResponse(BytesIO):
     def __init__(self, body=b'', status=200, **headers):
         super().__init__(body)
@@ -471,7 +568,7 @@ def test_r2_s3_client_uses_conditional_writes_and_verifies_public_bytes():
             self.puts.append(kwargs)
 
         def head_object(self, *, Bucket, Key):
-            saved, = self.puts
+            saved = self.puts[-1]
             assert (saved['Bucket'], saved['Key']) == (Bucket, Key)
             return {**saved, 'ETag': '此值不是 SHA-256'}
 
@@ -499,6 +596,8 @@ def test_r2_s3_client_uses_conditional_writes_and_verifies_public_bytes():
     assert client.head('images', 'frozen.png') == info
     assert client.public_matches('https://img.example.test/frozen.png', info)
     assert not client.public_matches('https://img.example.test/frozen.png', ObjectInfo(len(PNG), digest(b'bad'), 'image/png'))
+    client.put('images', 'frozen.png', BytesIO(PNG), info, if_match='"old-etag"')
+    assert sdk.puts[1]['IfMatch'] == '"old-etag"' and 'IfNoneMatch' not in sdk.puts[1]
     assert client.parts('images', 'frozen.png', 'upload') == {1: Part('first', 5), 2: Part('second', 1)}
     client.finish_multipart('images', 'frozen.png', 'upload', {2: 'second', 1: 'first'})
     assert sdk.completions[0]['IfNoneMatch'] == '*'

@@ -38,13 +38,44 @@ class PgInbox:
             'AND next_attempt_at <= clock_timestamp() AND (%s::bigint IS NULL OR chat_id = %s) '
             'ORDER BY next_attempt_at, message_id LIMIT 25', (kind, bot_id, chat_id, chat_id)).fetchall()
 
-    def finish(self, row, state, error=None):
+    def finish(self, row, state, error=None, *, marker_cleanup=None):
+        if state == 'done' and marker_cleanup:
+            self.conn.execute(
+                'UPDATE telegram_intake_events SET state = %s, error = %s, '
+                "next_attempt_at = clock_timestamp() + interval '30 seconds', "
+                'media_ref = NULL, '
+                "payload = payload || jsonb_build_object('marker_cleanup', %s::text) "
+                "WHERE kind = %s AND bot_id = %s AND chat_id = %s AND message_id = %s AND state <> 'done'",
+                (state, error, marker_cleanup, row['kind'], row['bot_id'], row['chat_id'], row['message_id']))
+            return
         self.conn.execute(
             'UPDATE telegram_intake_events SET state = %s, error = %s, '
             "next_attempt_at = clock_timestamp() + interval '30 seconds', "
             "media_ref = CASE WHEN %s = 'queued' THEN media_ref ELSE NULL END "
             "WHERE kind = %s AND bot_id = %s AND chat_id = %s AND message_id = %s AND state <> 'done'",
             (state, error, state, row['kind'], row['bot_id'], row['chat_id'], row['message_id']))
+
+    def pending_marker_cleanups(self, chat_id, limit=25):
+        return self.conn.execute(
+            "SELECT message_id, payload->>'marker_cleanup' AS marker "
+            'FROM telegram_intake_events '
+            "WHERE kind = 'relay' AND bot_id = 0 AND chat_id = %s AND state = 'done' "
+            "AND payload ? 'marker_cleanup' AND next_attempt_at <= clock_timestamp() "
+            'ORDER BY next_attempt_at, message_id LIMIT %s',
+            (chat_id, limit)).fetchall()
+
+    def clear_marker_cleanup(self, chat_id, message_id):
+        self.conn.execute(
+            "UPDATE telegram_intake_events SET payload = payload - 'marker_cleanup' "
+            "WHERE kind = 'relay' AND bot_id = 0 AND chat_id = %s AND message_id = %s",
+            (chat_id, message_id))
+
+    def defer_marker_cleanup(self, chat_id, message_id, seconds=60):
+        self.conn.execute(
+            "UPDATE telegram_intake_events SET next_attempt_at = clock_timestamp() + make_interval(secs => %s) "
+            "WHERE kind = 'relay' AND bot_id = 0 AND chat_id = %s AND message_id = %s "
+            "AND payload ? 'marker_cleanup'",
+            (seconds, chat_id, message_id))
 
     def bot_progress(self, bot_id, *, opening=False):
         with self.conn.transaction():
@@ -188,6 +219,21 @@ class PgInbox:
                 "WHERE kind = 'dm' AND bot_id = %s AND chat_id = %s AND message_id = %s",
                 (receipt.error, delay, row['bot_id'], row['chat_id'], row['message_id']))
 
+    @staticmethod
+    def _relay_cleanup_marker(data, receipt):
+        if not receipt or receipt.status != 'sent' or inbox_rejection(data):
+            return None
+        if receipt.lane not in ('forward', 'resend', 'dm') or not receipt.ticket:
+            return None
+        caption = (data.get('media') or {}).get('caption') or ''
+        line = caption.splitlines()[-1:]
+        if not line or len(line[0]) > 200 or not line[0].startswith(('wvbbot', 'wvbsource')):
+            return None
+        marker = line[0]
+        if receipt.ticket != marker:
+            return None
+        return marker
+
     def apply_relay(self, row):
         with self.conn.transaction():
             # 在线 Bot 与授权历史读取进程可同时发现同一条中转消息。
@@ -197,8 +243,9 @@ class PgInbox:
             if state['state'] != 'queued':
                 return
             data = state['payload']
-            self.observe(row['chat_id'], row['message_id'], data)
-            self.finish(row, 'done', inbox_rejection(data))
+            receipt = self.observe(row['chat_id'], row['message_id'], data)
+            marker = self._relay_cleanup_marker(data, receipt)
+            self.finish(row, 'done', inbox_rejection(data), marker_cleanup=marker)
 
     def observe(self, chat_id, message_id, data):
         if inbox_rejection(data):

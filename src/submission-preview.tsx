@@ -118,7 +118,7 @@ export function PreparationError({message}:{message:string}){
 
 function destination(route?:ImageRoute){
   if(!route)return '等待读取图片设置';
-  const path=route.directory==='work'||!route.path?'跟随作品目录':route.path;
+  const path=route.directory==='work'||!route.path?'按作品归档':`${route.path}${route.path.includes('{workId}')?'':'/w-作品编号'}`;
   return `${route.mode==='r2'?'Cloudflare R2':'站点'} · ${path} · WebP ${route.quality??82}`;
 }
 

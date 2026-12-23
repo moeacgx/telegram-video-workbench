@@ -45,26 +45,17 @@ export function loadSettings():Settings{
 
 function fixedDirectory(path:string){
   const value=path.trim();
-  if(!value)throw Error('请输入固定图片目录。');
+  if(!value)throw Error('请输入自定义图片前缀。');
   for(const part of value.split('/')){
-    if(part==='.'||part==='..'||!/^[A-Za-z0-9._-]+$/.test(part)){
-      throw Error('固定目录每段只能使用字母、数字、点、下划线和短横线。');
+    if(part==='.'||part==='..'||!/^(?:(?:[A-Za-z0-9._-]+)|\{workId\})+$/.test(part)){
+      throw Error('图片目录每段只能使用字母、数字、点、下划线和短横线，或使用 {workId}。');
     }
   }
   return value;
 }
 
-function segments(path:string,workId:string,episodeId?:string){
-  const raw=fixedDirectory(path);
-  return raw.split('/').map(part=>{
-    const expanded=part.replace(/\{(workId|episodeId)\}/g,(_,name)=>{
-      if(name==='workId')return workId;
-      if(!episodeId)throw Error('封面不能使用 {episodeId}。');
-      return episodeId;
-    });
-    if(/[{}]/.test(expanded))throw Error('路径只支持 {workId} 和 {episodeId}。');
-    return expanded;
-  });
+function segments(path:string,workId:string){
+  return fixedDirectory(path).split('/').map(part=>part.replace(/\{workId\}/g,workId));
 }
 
 function host(domain:string){
@@ -122,10 +113,12 @@ export function resolveDestination(draft:Draft,settings:Settings,row:ImageRow):D
     const bucket=bucketName(settings.bucket);
     const domain=host(settings.domain);
     const root=[`c-${draft.routes?.bunny?.id??'collection'}`,'w-'+draft.id];
-    const folders=directory(route)==='work'
+    const followWork=directory(route)==='work';
+    const folders=followWork
       ? root
-      : segments(route.path,draft.id,row.episode);
-    const parts=[...folders,`${row.kind}-${row.id}-${quality(route)}.webp`];
+      : [...segments(route.path,draft.id),...(route.path.includes('{workId}')?[]:[`w-${draft.id}`])];
+    const fileName=row.kind==='cover'?'cover.webp':`shot-${row.id}-${quality(route)}.webp`;
+    const parts=[...folders,fileName];
     return {
       kind:row.kind,
       mode:'r2',
@@ -176,6 +169,14 @@ function routeForApi(route:ImageRoute):ImageRoute{
   };
 }
 
+function exampleDirectory(route:ImageRoute){
+  if(route.directory==='work')return 'c-91fa/w-6345';
+  const value=route.path.trim();
+  if(!value)return '';
+  const resolved=value.replace(/\{workId\}/g,'6345');
+  return route.path.includes('{workId}')?resolved:`${resolved}/w-6345`;
+}
+
 function ChoiceButton({selected,children,onClick}:{selected:boolean;children:string;onClick:()=>void}){
   return <Button type="button" aria-pressed={selected} className="route-choice" onClick={onClick}>{children}</Button>;
 }
@@ -187,9 +188,8 @@ function ImageRouteFields({value,onChange,disabled=false,title='图片设置'}:{
   title?:string;
 }){
   const route=cleanRoute(value);
-  const prefix=route.directory==='work'?'c-91fa/w-6345':route.path;
+  const prefix=exampleDirectory(route);
   const folder=prefix&&route.mode==='site'&&!prefix.startsWith('media/')?'media/'+prefix:prefix;
-  const exampleName=route.directory==='work'?'cover':'w-6345-cover';
   return <fieldset className="route-fields image-route-fields" disabled={disabled}>
     <legend>{title}</legend>
     <div className="route-choice-section">
@@ -203,13 +203,18 @@ function ImageRouteFields({value,onChange,disabled=false,title='图片设置'}:{
     <div className="route-choice-section">
       <span>图片目录</span>
       <div className="route-choice-row" role="group" aria-label="图片目录">
-        <ChoiceButton selected={route.directory==='work'} onClick={()=>onChange({...route,directory:'work',path:''})}>跟随视频</ChoiceButton>
-        <ChoiceButton selected={route.directory==='custom'} onClick={()=>onChange({...route,directory:'custom'})}>固定目录</ChoiceButton>
+        <ChoiceButton selected={route.directory==='work'} onClick={()=>onChange({...route,directory:'work',path:''})}>按作品归档</ChoiceButton>
+        <ChoiceButton selected={route.directory==='custom'} onClick={()=>onChange({...route,directory:'custom'})}>自定义前缀</ChoiceButton>
       </div>
-      <small>{route.directory==='work'?'按 Bunny 合集和作品编号归档。':'填写相对目录，例如 images/posts。'}</small>
+      <small>{route.directory==='work'
+        ?'按 Bunny 合集和作品编号分目录，同一作品的封面和截图放在一起。'
+        :'填写相对前缀，例如 images/posts；未写 {workId} 时会自动补上 w-作品编号，不同作品不会互相覆盖。'}</small>
     </div>
-    {route.directory==='custom'&&<label>固定目录<input value={route.path} maxLength={300} placeholder="images/posts" onChange={event=>onChange({...route,path:event.target.value})}/></label>}
-    {folder&&<div className="image-directory-preview"><small>封面路径示例 · 编号已缩写</small><code>{folder}/{exampleName}-8ad2.webp</code></div>}
+    {route.directory==='custom'&&<label>自定义前缀<input value={route.path} maxLength={300} placeholder="images/posts" onChange={event=>onChange({...route,path:event.target.value})}/></label>}
+    {folder&&<div className="image-directory-preview">
+      <small>封面示例 · 编号已缩写</small><code>{folder}/cover.webp</code>
+      <small>截图示例 · 编号已缩写</small><code>{folder}/shot-1a2b-8ad2.webp</code>
+    </div>}
     <label>WebP 质量
       <span className="image-quality"><input type="range" aria-label="WebP 压缩质量" min={1} max={100} step={1} value={quality(route)}
         onChange={event=>onChange({...route,quality:Number(event.target.value)})}/><output>{quality(route)}</output></span>
