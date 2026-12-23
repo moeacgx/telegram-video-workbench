@@ -332,6 +332,7 @@ def _one(conn, auth, cache, target, action, apply, *, expected_drafts=None, dele
             conn.execute('UPDATE intake_assets SET cleanup_revision=cleanup_revision+1, '
                          'trashed_at=clock_timestamp() WHERE id=%s', (asset_id,))
             conn.execute('DELETE FROM asset_thumbnails WHERE asset_id=%s', (asset_id,))
+            conn.execute('DELETE FROM asset_photo_previews WHERE asset_id=%s', (asset_id,))
         if candidate:
             _remove(conn, candidate)
     if action == 'remove' and apply and deleted_drafts is not None:

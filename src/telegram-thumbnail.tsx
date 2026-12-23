@@ -2,11 +2,16 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {Film} from 'lucide-react';
 import type {PlaybackTrace} from './playback-trace';
 import {
-  createThumbnailEntry, disposeThumbnail, entries, releaseThumbnail, touchThumbnail, trimThumbnails,
+  clearThumbnailEntries, createThumbnailEntry, entries, releaseThumbnail, touchThumbnail, trimThumbnails,
   type ThumbnailEntry,
 } from './thumbnail-cache';
+import {
+  isFullPhotoKey, matchesPhotoAssetKey, photoPreviewBytes, photoPreviewPath,
+  type PhotoVariant,
+} from './photo-preview';
+import {createThumbnailSync} from './thumbnail-sync';
 
-type Target = {assetId?: string; historyKey?: never} | {historyKey?: string; assetId?: never};
+type Target = {assetId?: string; historyKey?: never; variant?: PhotoVariant} | {historyKey?: string; assetId?: never; variant?: never};
 const prefix = '/api/telegram/thumbnails/';
 let queue = Promise.resolve();
 const waiting = new Set<() => void>();
@@ -30,15 +35,24 @@ export function useOriginalPriority(active: boolean) {
 
 function path(target: Target) {
   if (target.historyKey && /^[\w-]{32}$/.test(target.historyKey)) return prefix+'history/'+target.historyKey;
-  if (target.assetId && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(target.assetId)) return prefix+'assets/'+target.assetId;
+  if (target.assetId) return photoPreviewPath(target.assetId, target.variant ?? 'grid');
   return '';
 }
 
-// Call on sign-out/account change, or pass the ID after successful removal.
-export function clearTelegramThumbnails(assetId?: string) {
-  for (const [key, entry] of [...entries]) {
-    if (assetId === undefined || path({assetId}) === key) disposeThumbnail(key, entry);
-  }
+function clearLocalThumbnails(assetId?: string) {
+  clearThumbnailEntries(key => assetId === undefined || matchesPhotoAssetKey(key, assetId));
+}
+
+const thumbnailSync = createThumbnailSync(clearLocalThumbnails);
+
+// Call on sign-out/account change, or before saving Telegram application settings.
+export function clearTelegramThumbnails() {
+  thumbnailSync.clear();
+}
+
+// Call after successful removal so both grid and full variants disappear here and in other tabs.
+export function clearTelegramThumbnailAsset(assetId: string) {
+  thumbnailSync.clear(assetId);
 }
 
 async function load(key: string, entry: ThumbnailEntry, attempt = 0) {
@@ -55,7 +69,9 @@ async function load(key: string, entry: ThumbnailEntry, attempt = 0) {
   const request = new AbortController();
   const cancel = () => request.abort();
   signal.addEventListener('abort', cancel, {once:true});
-  const timer = window.setTimeout(cancel, 14000);
+  const full = isFullPhotoKey(key);
+  const maxBytes = photoPreviewBytes(key);
+  const timer = window.setTimeout(cancel, full ? 25000 : 14000);
   let retryDelay = 0;
   // An asset's first reader may hold the fill lock for the full 10s fetch window.
   const maxRetries = key.startsWith(prefix+'assets/') ? 4 : 3;
@@ -86,7 +102,7 @@ async function load(key: string, entry: ThumbnailEntry, attempt = 0) {
       const {done, value} = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > 128*1024) return reader.cancel();
+      if (length > maxBytes) return reader.cancel();
       parts.push(new Uint8Array(value));
     }
     if (signal.aborted || entries.get(key) !== entry || !length) return;
@@ -160,6 +176,10 @@ function useImage(key: string, trace?:PlaybackTrace) {
 
 export function useTelegramPoster(assetId?: string,trace?:PlaybackTrace) {
   return useImage(path({assetId}),trace);
+}
+
+export function useTelegramPhoto(assetId?: string) {
+  return useImage(assetId ? photoPreviewPath(assetId, 'full') : '');
 }
 
 export function TelegramThumbnail(props: Target & {className?: string; size?: number}) {

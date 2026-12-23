@@ -13,7 +13,9 @@ from app.telegram.originals import (
     preview_target, relay_document,
 )
 from app.telegram.runtime import SourceDenied
-from app.telegram.thumbnails import Thumbnails, _asset_media, _key, _media_size, _thumbnail
+from app.telegram.thumbnails import (
+    FULL_CHUNK, MAX_FULL_BYTES, Thumbnails, _asset_media, _jpeg, _key, _media_size, _thumbnail,
+)
 from app.topics import Source, SourceRegistry
 
 RELAY = 22
@@ -25,6 +27,16 @@ def photo():
     return types.Photo(
         id=123456789, access_hash=987654321, file_reference=b'reference', date=None,
         sizes=[types.PhotoSize(type='m', w=320, h=320, size=len(JPEG))], dc_id=2)
+
+
+def jpeg_with_padding(padding=0):
+    return JPEG[:-2] + (b'\x00' * padding) + JPEG[-2:]
+
+
+def sized_photo(sizes):
+    return types.Photo(
+        id=123456789, access_hash=987654321, file_reference=b'reference', date=None,
+        sizes=sizes, dc_id=2)
 
 
 def message_for(media, *, message_id=6, chat_id=None, grouped_id=None, file_size=None):
@@ -54,6 +66,23 @@ class Stream:
         self.closed = True
 
 
+class ChunkStream:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.chunks:
+            raise StopAsyncIteration
+        return self.chunks.pop(0)
+
+    async def close(self):
+        self.closed = True
+
+
 class PhotoTelegram:
     def __init__(self):
         self.locations = []
@@ -62,6 +91,23 @@ class PhotoTelegram:
     def iter_download(self, location, *, dc_id, request_size, limit):
         self.locations.append((location, dc_id, request_size, limit))
         stream = Stream(JPEG)
+        self.streams.append(stream)
+        return stream
+
+
+class SizedPhotoTelegram:
+    def __init__(self, files):
+        self.files = files
+        self.calls = []
+        self.streams = []
+
+    def iter_download(self, location, *, dc_id, request_size, limit=None, file_size=None):
+        self.calls.append((location, dc_id, request_size, limit, file_size))
+        data = self.files[location.thumb_size]
+        chunks = [data[i:i + request_size] for i in range(0, len(data), request_size)]
+        if limit is not None:
+            chunks = chunks[:limit]
+        stream = ChunkStream(chunks)
         self.streams.append(stream)
         return stream
 
@@ -88,6 +134,51 @@ async def test_photo_thumbnail_downloads_photo_size_with_input_photo_location():
         p.id, p.access_hash, p.file_reference, 'm')
     assert dc_id == p.dc_id and request_size == 128 * 1024 and limit == 1
     assert tg.streams[0].closed
+
+
+@pytest.mark.asyncio
+async def test_grid_photo_thumbnail_stays_small_while_full_variant_picks_clear_size():
+    p = sized_photo([
+        types.PhotoSize(type='s', w=90, h=90, size=len(JPEG)),
+        types.PhotoSize(type='m', w=320, h=320, size=len(JPEG)),
+        types.PhotoSize(type='x', w=800, h=800, size=len(JPEG)),
+        types.PhotoSize(type='y', w=1280, h=1280, size=len(JPEG)),
+        types.PhotoSize(type='w', w=2560, h=2560, size=len(JPEG)),
+        types.PhotoStrippedSize(type='i', bytes=bytes([1, 2, 3, 4])),
+    ])
+    files = {size.type: JPEG for size in p.sizes if hasattr(size, 'type')}
+    grid_tg = SizedPhotoTelegram(files)
+    assert await _thumbnail(grid_tg, p) == JPEG
+    grid_location, _, grid_request, grid_limit, grid_file_size = grid_tg.calls[0]
+    assert isinstance(grid_location, types.InputPhotoFileLocation)
+    assert grid_location.thumb_size == 'm'
+    assert grid_request == 128 * 1024 and grid_limit == 1 and grid_file_size is None
+
+    full_tg = SizedPhotoTelegram(files)
+    assert await _thumbnail(full_tg, p, full=True) == JPEG
+    full_location, _, full_request, full_limit, full_file_size = full_tg.calls[0]
+    assert full_location.thumb_size == 'w'
+    assert full_request == FULL_CHUNK and full_file_size == len(JPEG) and full_limit >= 1
+    assert all(stream.closed for stream in full_tg.streams)
+
+
+@pytest.mark.asyncio
+async def test_full_photo_thumbnail_streams_large_jpeg_beyond_grid_limits():
+    big = jpeg_with_padding(600 * 1024)
+    assert len(big) > 128 * 1024 and len(big) <= MAX_FULL_BYTES
+    assert _jpeg(big) is None
+    assert _jpeg(big, max_edge=2560, max_bytes=MAX_FULL_BYTES) == big
+    p = sized_photo([
+        types.PhotoSize(type='m', w=320, h=320, size=len(JPEG)),
+        types.PhotoSize(type='y', w=1280, h=960, size=len(big)),
+    ])
+    tg = SizedPhotoTelegram({'m': JPEG, 'y': big})
+    assert await _thumbnail(tg, p) == JPEG
+    assert tg.calls[0][0].thumb_size == 'm'
+    assert await _thumbnail(tg, p, full=True) == big
+    location, _, request, limit, file_size = tg.calls[-1]
+    assert location.thumb_size == 'y' and request == FULL_CHUNK
+    assert file_size == len(big) and limit == (len(big) + FULL_CHUNK - 1) // FULL_CHUNK + 1
 
 
 def test_photo_media_size_is_positive_for_thumbnail_cache():
@@ -175,3 +266,56 @@ def test_cached_asset_thumbnail_returns_persisted_jpeg_for_the_same_session():
     with pytest.raises(KeyError):
         Thumbnails._cached(Connection(row), uuid4(), identity,
                            (('user:7', datetime(2026, 12, 2, tzinfo=UTC)),))
+
+
+def test_cached_photo_preview_uses_its_own_table_and_larger_jpeg_limit():
+    class Connection:
+        def __init__(self, row):
+            self.row, self.sql = row, ''
+
+        def execute(self, sql, params):
+            self.sql = sql
+            return SimpleNamespace(fetchone=lambda: self.row)
+
+    big = jpeg_with_padding(300 * 1024)
+    stamp = datetime(2026, 12, 1, tzinfo=UTC)
+    row = {
+        'document_id': 7, 'document_size': 10,
+        'session_key': _key('user:7', stamp.timestamp()),
+        'digest': sha256(big).hexdigest(), 'jpeg': big,
+    }
+    identity = ('a' * 64, 3, 81, None, None, None, 7, 10)
+    conn = Connection(row)
+    assert Thumbnails._cached(conn, uuid4(), identity, (('user:7', stamp),), full=True) == big
+    assert 'asset_photo_previews' in conn.sql
+    with pytest.raises(KeyError):
+        Thumbnails._cached(conn, uuid4(), identity, (('user:7', stamp),))
+
+
+@pytest.mark.asyncio
+async def test_full_variant_rejects_video_asset_through_asset_endpoint(monkeypatch):
+    from contextlib import nullcontext
+    from app.telegram import thumbnails as thumbnails_module
+
+    class Auth:
+        def session_owner(self, request):
+            return b'owner'
+
+    class Connection:
+        def execute(self, *args, **kwargs):
+            raise AssertionError('视频大图请求不应继续读取数据库')
+
+    class Db:
+        def __call__(self):
+            return nullcontext(Connection())
+
+    app = SimpleNamespace(enabled=True, relay=str(RELAY), revision=1, relay_account='')
+    video = SimpleNamespace(media=SimpleNamespace(kind='video'), album=None, ref=None)
+    target = SimpleNamespace(asset=video, message_id=81, source=None, source_account='')
+    monkeypatch.setattr(thumbnails_module.telegram_application, 'get', lambda: app)
+    monkeypatch.setattr(thumbnails_module, 'PgOriginalJobs', lambda conn: SimpleNamespace(get=lambda asset_id: None))
+    monkeypatch.setattr(thumbnails_module, 'PgIntakeStore', lambda conn: SimpleNamespace())
+    monkeypatch.setattr(thumbnails_module, 'preview_target', lambda *args, **kwargs: target)
+    thumbnails = Thumbnails(Db(), SourceRegistry([]), Auth())
+    response = await thumbnails.asset(SimpleNamespace(), uuid4(), variant='full')
+    assert response.status_code == 404

@@ -3,7 +3,7 @@ import type {MouseEvent} from 'react';
 import {createPortal} from 'react-dom';
 import {Ellipsis,Trash2} from 'lucide-react';
 import {Button,Modal} from './ui';
-import {clearTelegramThumbnails} from './telegram-thumbnail';
+import {clearTelegramThumbnailAsset} from './telegram-thumbnail';
 import './library-cleanup.css';
 
 type Action='remove'|'cache';
@@ -111,7 +111,7 @@ function CleanupDialog({targets,initialAction='remove',close,refresh}:{targets:I
         setError('部分清理结果未确认，已保留服务器确认的结果；请刷新核对后再操作。');
       }
       const completed=applied.filter(r=>r.status==='success').map(r=>r.id);
-      if(action==='remove')completed.forEach(id=>clearTelegramThumbnails(id));
+      if(action==='remove')completed.forEach(id=>clearTelegramThumbnailAsset(id));
       const uncertain=applied.some(result=>result.status!=='success');
       refresh(completed,action==='remove'?(completed.length?'removed':'reload'):uncertain?'reload':'cache');
     }catch{

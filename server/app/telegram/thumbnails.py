@@ -10,6 +10,7 @@ from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -25,13 +26,17 @@ from .runtime import (AccountBusy, AccountUnavailable, SourceDenied, authorized_
 
 MAX_BYTES = 128 * 1024
 MAX_EDGE = 640
+MAX_FULL_BYTES = 2 * 1024 * 1024
+MAX_FULL_EDGE = 2560
+FULL_CHUNK = 512 * 1024
+PHOTO_SIZE_TYPES = ('s', 'm', 'x', 'y', 'w', 'a', 'b', 'c', 'd')
 HEADERS = {'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
            'Cross-Origin-Resource-Policy': 'same-origin'}
 
 
-def _jpeg(data):
+def _jpeg(data, *, max_edge=MAX_EDGE, max_bytes=MAX_BYTES):
     # Check actual JPEG dimensions before delivering even an inline/cached preview.
-    if not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9') or len(data) > MAX_BYTES:
+    if not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9') or len(data) > max_bytes:
         return None
     pos = 2
     while pos + 9 < len(data) and data[pos] == 255:
@@ -40,7 +45,7 @@ def _jpeg(data):
         if length < 2 or pos + 2 + length > len(data):
             break
         if marker in (192, 193, 194):
-            if length >= 8 and all(0 < int.from_bytes(data[i:i+2], 'big') <= MAX_EDGE
+            if length >= 8 and all(0 < int.from_bytes(data[i:i+2], 'big') <= max_edge
                                    for i in (pos + 5, pos + 7)):
                 return data
             break
@@ -50,14 +55,14 @@ def _jpeg(data):
     return None
 
 
-def _decodes(data):
+def _decodes(data, max_edge=MAX_EDGE, timeout=3):
     # Validate the scan as well as the JPEG header, once before persisting it.
     try:
         result = subprocess.run(
             ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'pipe',
-             '-f', 'mjpeg', '-threads', '1', '-max_pixels', str(MAX_EDGE**2), '-err_detect', 'explode',
+             '-f', 'mjpeg', '-threads', '1', '-max_pixels', str(max_edge**2), '-err_detect', 'explode',
              '-i', 'pipe:0', '-frames:v', '1', '-f', 'framehash', 'pipe:1'],
-            input=data, capture_output=True, timeout=3)
+            input=data, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False
     return result.returncode == 0 and any(line.startswith(b'0,') for line in result.stdout.splitlines())
@@ -83,28 +88,57 @@ def _media_key(store, target, relay, revision):
                 asset.media.size_bytes, asset.media.duration_ms, asset.album.group_id if asset.album else None)
 
 
-async def _thumbnail(tg, document):
+async def _thumbnail(tg, document, *, full=False):
+    max_edge = MAX_FULL_EDGE if full else MAX_EDGE
+    max_bytes = MAX_FULL_BYTES if full else MAX_BYTES
     sizes = getattr(document, 'thumbs', None) or getattr(document, 'sizes', None) or ()
+    immediate = []
     candidates = []
     for size in sizes:
         if not isinstance(size, (types.PhotoSize, types.PhotoSizeProgressive, types.PhotoCachedSize)):
             continue
-        if not (0 < size.w <= MAX_EDGE and 0 < size.h <= MAX_EDGE):
+        if not (0 < size.w <= max_edge and 0 < size.h <= max_edge):
             continue
         if isinstance(size, types.PhotoCachedSize):
-            if _jpeg(size.bytes):
-                return size.bytes
+            data = _jpeg(size.bytes, max_edge=max_edge, max_bytes=max_bytes)
+            if data:
+                if not full:
+                    return data
+                immediate.append((size.w * size.h, data))
             continue
         # Progressive lengths are cumulative. Only request a complete, bounded still image.
         length = max(size.sizes, default=0) if isinstance(size, types.PhotoSizeProgressive) else size.size
-        if size.type in ('s', 'm', 'x', 'y', 'w', 'a', 'b', 'c', 'd') and 0 < length <= MAX_BYTES:
+        if size.type in PHOTO_SIZE_TYPES and 0 < length <= max_bytes:
             candidates.append((size, length))
     incomplete = False
-    for size, length in sorted(candidates, key=lambda pair: pair[0].w * pair[0].h, reverse=True)[:2]:
+    for size, length in sorted(candidates, key=lambda pair: pair[0].w * pair[0].h, reverse=True)[:3 if full else 2]:
         # Empty thumb_size would address the original. Never pass Document to a downloader.
         location_type = types.InputPhotoFileLocation if isinstance(document, types.Photo) else types.InputDocumentFileLocation
         location = location_type(id=document.id, access_hash=document.access_hash,
                                  file_reference=document.file_reference, thumb_size=size.type)
+        if full:
+            stream = tg.iter_download(location, dc_id=document.dc_id, request_size=FULL_CHUNK,
+                                      file_size=length, limit=(length + FULL_CHUNK - 1) // FULL_CHUNK + 1)
+            total, chunks = 0, []
+            try:
+                async for chunk in stream:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        break
+                    chunks.append(chunk)
+            except (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError,
+                    errors.FileReferenceEmptyError, errors.FileIdInvalidError):
+                incomplete = True
+                break
+            finally:
+                await stream.close()
+            data = b''.join(chunks)
+            if total != length:
+                incomplete = True
+                continue
+            if _jpeg(data, max_edge=max_edge, max_bytes=max_bytes):
+                return data
+            continue
         stream = tg.iter_download(location, dc_id=document.dc_id, request_size=MAX_BYTES, limit=1)
         try:
             data = bytes(await anext(aiter(stream), b''))
@@ -119,9 +153,11 @@ async def _thumbnail(tg, document):
             incomplete = True
         elif _jpeg(data):
             return data
+    if immediate:
+        return max(immediate, key=lambda pair: pair[0])[1]
     for size in sizes:
         if isinstance(size, types.PhotoStrippedSize) and 3 < len(size.bytes) <= 4096 and size.bytes[0] == 1:
-            data = _jpeg(bytes(utils.stripped_photo_to_jpg(size.bytes)))
+            data = _jpeg(bytes(utils.stripped_photo_to_jpg(size.bytes)), max_edge=max_edge, max_bytes=max_bytes)
             if data:
                 return data
     if incomplete:
@@ -190,6 +226,7 @@ class Thumbnails:
         self.open_user = open_user
         self.refresh_sources = None
         self.tickets, self.cache, self.cooldowns = OrderedDict(), OrderedDict(), OrderedDict()
+        self.previews = OrderedDict()
         self.slots = asyncio.Semaphore(2)
         self.accounts = set()
         self.router = APIRouter(prefix='/api/telegram/thumbnails')
@@ -261,8 +298,9 @@ class Thumbnails:
 
         return await self._serve(request, owner, resolve)
 
-    async def asset(self, request: Request, asset_id: UUID):
+    async def asset(self, request: Request, asset_id: UUID, variant: Literal['grid', 'full'] = 'grid'):
         owner = self.auth.session_owner(request)
+        full = variant == 'full'
 
         def resolve(conn):
             app = telegram_application.get()
@@ -271,6 +309,8 @@ class Thumbnails:
             verified = (job and job['verified']) or {}
             store = PgIntakeStore(conn)
             target = preview_target(store, self.registry, relay, asset_id, verified=verified)
+            if full and target.asset.media.kind != 'photo':
+                raise LookupError
             active = conn.execute('SELECT cleanup_revision FROM intake_assets WHERE id=%s AND trashed_at IS NULL AND NOT retired',
                                   (asset_id,)).fetchone()
             if not active:
@@ -286,12 +326,14 @@ class Thumbnails:
                         target.copy_document_id, verified.get('document_id'), verified.get('size'))
             return identity, sessions, document
 
-        return await self._serve(request, owner, resolve, asset_id)
+        return await self._serve(request, owner, resolve, asset_id, full=full)
 
     @staticmethod
-    def _cached(conn, asset_id, identity, sessions):
+    def _cached(conn, asset_id, identity, sessions, *, full=False):
+        table = 'asset_photo_previews' if full else 'asset_thumbnails'
+        max_edge, max_bytes = (MAX_FULL_EDGE, MAX_FULL_BYTES) if full else (MAX_EDGE, MAX_BYTES)
         media, revision, _, _, _, copy_id, verified_id, size = identity
-        row = conn.execute('''SELECT t.* FROM asset_thumbnails t JOIN intake_assets a ON a.id=t.asset_id
+        row = conn.execute(f'''SELECT t.* FROM {table} t JOIN intake_assets a ON a.id=t.asset_id
             WHERE t.asset_id=%s AND t.media_key=%s AND a.cleanup_revision=%s
               AND a.trashed_at IS NULL AND NOT a.retired''', (asset_id, media, revision)).fetchone()
         if (not row or copy_id not in (None, row['document_id']) or verified_id not in (None, row['document_id'])
@@ -299,19 +341,20 @@ class Thumbnails:
                 or row['session_key'] not in {_key(a, stamp.timestamp()) for a, stamp in sessions}):
             raise KeyError(asset_id)
         data = bytes(row['jpeg'])
-        if sha256(data).hexdigest() != row['digest'] or not _jpeg(data):
+        if sha256(data).hexdigest() != row['digest'] or not _jpeg(data, max_edge=max_edge, max_bytes=max_bytes):
             raise KeyError(asset_id)
         return data
 
     @staticmethod
-    def _save(conn, asset_id, identity, session, doc, data):
+    def _save(conn, asset_id, identity, session, doc, data, *, full=False):
+        table = 'asset_photo_previews' if full else 'asset_thumbnails'
         # Serialize only this short write with removal, never the Telegram request.
         with conn.transaction():
             if not conn.execute('''SELECT id FROM intake_assets WHERE id=%s AND cleanup_revision=%s
                     AND trashed_at IS NULL AND NOT retired FOR SHARE SKIP LOCKED''',
                                 (asset_id, identity[1])).fetchone():
                 raise AccountBusy
-            conn.execute('''INSERT INTO asset_thumbnails
+            conn.execute(f'''INSERT INTO {table}
                 (asset_id,media_key,session_key,document_id,document_size,digest,jpeg)
                 VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (asset_id) DO UPDATE SET
                 media_key=excluded.media_key, session_key=excluded.session_key,
@@ -320,7 +363,7 @@ class Thumbnails:
                 (asset_id, identity[0], _key(session[0], session[1].timestamp()), doc.id, _media_size(doc),
                  sha256(data).hexdigest(), data))
 
-    async def _load(self, sessions, document):
+    async def _load(self, sessions, document, *, full=False):
         from .listen import flood_wait_remaining, record_flood_wait
         limited_delay = 0
 
@@ -347,7 +390,7 @@ class Thumbnails:
             try:
                 async with self.open_user(self.db, account) as tg:
                     doc = await document(tg)
-                    return await _thumbnail(tg, doc), (account, stamp), doc
+                    return await _thumbnail(tg, doc, full=full), (account, stamp), doc
             except errors.FloodWaitError as exc:
                 record_flood_wait(account, exc.seconds, db=self.db)
                 delay = max(1, exc.seconds)
@@ -362,12 +405,12 @@ class Thumbnails:
             raise HTTPException(429, headers={**HEADERS, 'Retry-After': str(limited_delay)})
         raise LookupError
 
-    async def _serve(self, request, owner, resolve, asset_id=None):
+    async def _serve(self, request, owner, resolve, asset_id=None, *, full=False):
         try:
             if not telegram_application.get().enabled:
                 raise LookupError
             with (self.db() if asset_id else nullcontext()) as conn:
-                data = await self._read(request, owner, resolve, asset_id, conn)
+                data = await self._read(request, owner, resolve, asset_id, conn, full=full)
             if not data:
                 return Response(status_code=204, headers=HEADERS)
             return Response(data, media_type='image/jpeg', headers=HEADERS)
@@ -378,20 +421,26 @@ class Thumbnails:
         except (TimeoutError, errors.RPCError, OSError):
             return Response(status_code=502, headers=HEADERS)
 
-    async def _read(self, request, owner, resolve, asset_id, conn):
+    async def _read(self, request, owner, resolve, asset_id, conn, *, full=False):
         identity, sessions, document = resolve(conn)
         app = telegram_application.get()
+        memory_key = (owner, app.revision, identity, sessions, 'full') if full else None
         if asset_id:
+            if full:
+                try:
+                    return _get(self.previews, memory_key)
+                except KeyError:
+                    pass
             try:
-                return self._cached(conn, asset_id, identity, sessions)
+                return self._cached(conn, asset_id, identity, sessions, full=full)
             except KeyError:
                 pass
             # The dedicated autocommit connection releases this lock on every exit.
             if not conn.execute('SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked',
-                                (f'wvb-thumbnail:{asset_id}',)).fetchone()['locked']:
+                                (f'wvb-{"photo-preview" if full else "thumbnail"}:{asset_id}',)).fetchone()['locked']:
                 raise AccountBusy
             try:
-                return self._cached(conn, asset_id, identity, sessions)
+                return self._cached(conn, asset_id, identity, sessions, full=full)
             except KeyError:
                 pass
         else:
@@ -402,8 +451,8 @@ class Thumbnails:
                 pass
         if self.slots.locked():
             raise AccountBusy
-        async with self.slots, asyncio.timeout(10):
-            task = asyncio.create_task(self._load(sessions, document))
+        async with self.slots, asyncio.timeout(15 if full else 10):
+            task = asyncio.create_task(self._load(sessions, document, full=full))
             try:
                 while not task.done():
                     await asyncio.wait({task}, timeout=.25)
@@ -414,7 +463,8 @@ class Thumbnails:
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            if asset_id and data and not await asyncio.to_thread(_decodes, data):
+            if asset_id and data and not await asyncio.to_thread(
+                    _decodes, data, MAX_FULL_EDGE if full else MAX_EDGE, 6 if full else 3):
                 raise OSError('Invalid thumbnail')
         latest = await asyncio.to_thread(telegram_application.load, self.db)
         if self.refresh_sources is not None:
@@ -425,6 +475,10 @@ class Thumbnails:
             raise LookupError
         if not asset_id:
             _put(self.cache, key, data, 180 if data else 45, 128)
+        elif full:
+            if data:
+                self._save(conn, asset_id, identity, session, doc, data, full=True)
+            _put(self.previews, memory_key, data, 180 if data else 45, 64)
         elif data:
             self._save(conn, asset_id, identity, session, doc, data)
         return data
