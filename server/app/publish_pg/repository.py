@@ -15,8 +15,11 @@ from .. import store
 from ..bunny import list_mock_collections, read_mappings, resolve_and_bind, route_collection
 from ..drafts import Routes
 from ..publish_capability import PublishCapability
-from ..publish_jobs import FrozenSnapshot, JobService, Original, Receipt, Settings, SnapshotKey, StepKey, StepState
+from ..publish_jobs import (
+    FrozenAlbumSnapshot, FrozenSnapshot, JobService, Original, Receipt, Settings, SnapshotKey, StepKey, StepState,
+)
 from ..publish_jobs.service import SITE_PREFLIGHT_CONTRACT, _graph
+from ..publish_jobs.snapshot import snapshot_images
 from ..publish_runtime import require_cached_originals
 from ..site_metadata import read_catalog
 
@@ -266,12 +269,14 @@ class PostgresPublishStore:
                 return prior
             slot = self._lock_saved_version(key)
             _, _, draft = store.load_draft(self.conn, slot)
-            for asset_id in sorted({episode.asset for episode in draft.episodes}):
+            asset_ids = {episode.asset for episode in draft.episodes}
+            asset_ids.update(photo.asset for photo in draft.photos)
+            for asset_id in sorted(asset_ids):
                 store.lock_media_retention(self.conn, asset_id, wait=True)
             if reload_originals is not None:
                 originals = reload_originals(draft)
                 self.check_original_cache(draft, originals, media_cache_dir)
-            if bunny_directory is None and settings.bunny_library == 'mock-library' and draft.bunnyPersonId:
+            if draft.mode != 'album' and bunny_directory is None and settings.bunny_library == 'mock-library' and draft.bunnyPersonId:
                 name = read_catalog(None, None).person_name(draft.bunnyPersonId)
                 if name:
                     bunny_directory = (draft.bunnyPersonId, name, list_mock_collections(self.conn, settings.bunny_library))
@@ -282,18 +287,22 @@ class PostgresPublishStore:
                 match = resolve_and_bind(self.conn, settings.bunny_library, person_id, name, rows)
                 if not match.collection_id:
                     route_collection(person_id, {})
-            if not draft.direct_collection(settings.bunny_library):
+            if draft.mode != 'album' and not draft.direct_collection(settings.bunny_library):
                 mappings = self.bunny_collections(settings.bunny_library)
                 route_collection(draft.bunnyPersonId, mappings)
                 settings = settings.model_copy(update={'bunny_collections': mappings})
             return self.job_service(write_allowed=write_allowed).confirm(key.site, key.version, draft, originals, settings,
-                                                                         metadata=metadata, origins=store.frame_origins(self.conn, draft))
+                                                                         metadata=metadata, origins=store.frame_origins(self.conn, draft),
+                                                                         photo_origins=store.photo_origins(self.conn, draft))
 
-    def get(self, key: SnapshotKey) -> FrozenSnapshot | None:
+    def get(self, key: SnapshotKey) -> FrozenSnapshot | FrozenAlbumSnapshot | None:
         self._require_work(key.site, key.work_id)
         row = self.conn.execute('SELECT snapshot FROM publish_jobs WHERE site = %s AND work_id = %s AND version = %s',
                                 _key(key)).fetchone()
-        return FrozenSnapshot.model_validate(row['snapshot']) if row is not None else None
+        if row is None:
+            return None
+        raw = row['snapshot']
+        return FrozenAlbumSnapshot.model_validate(raw) if raw.get('kind') == 'album' else FrozenSnapshot.model_validate(raw)
 
     def latest(self, site: str, work_id: UUID) -> int | None:
         self._require_work(site, work_id)
@@ -319,7 +328,7 @@ class PostgresPublishStore:
             cur.executemany('INSERT INTO publish_steps (site, work_id, version, kind, subject) '
                             'VALUES (%s, %s, %s, %s, %s)',
                             [(*_key(key), step.kind, step.subject) for step in _graph(snapshot)])
-            attachment_ids = sorted({i.attachment_id for i in (snapshot.cover, *snapshot.gallery)})
+            attachment_ids = sorted({i.attachment_id for i in snapshot_images(snapshot)})
             cur.executemany('INSERT INTO publish_attachment_pins (site, work_id, version, attachment_id) '
                             'VALUES (%s, %s, %s, %s)', [(*_key(key), id_) for id_ in attachment_ids])
             cur.executemany('INSERT INTO publish_original_pins '

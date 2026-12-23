@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {Clock,ExternalLink} from 'lucide-react';
-import {parseTime,time} from './model';
+import {frameLabel,parseTime,time} from './model';
 import type {Card,Draft,Frame} from './model';
 import {Button,Modal} from './ui';
 import {TelegramThumbnail} from './telegram-thumbnail';
@@ -104,9 +104,21 @@ export function useTimepoints(options:Options){
   function removePoint(frame:Frame){
     if(raw[frame.episode]?.frameId===frame.id)changeInput(frame.episode,'');
     const isCover=draft.cover?.frameId===frame.id;
-    edit({frames:draft.frames.filter(f=>f.id!==frame.id),cover:isCover?null:draft.cover});
+    const photoId=frame.source==='photo'?frame.photoId:undefined;
+    const frames=draft.frames.filter(f=>f.id!==frame.id);
+    let cover=draft.cover;
+    // A Telegram photo keeps working as a direct photo cover when its gallery position is removed.
+    if(isCover)cover=photoId?{name:(draft.cover?.name||frame.name||'图片').slice(0,300),image:frame.image,photoId}:null;
+    let photos=draft.photos;
+    if(photoId&&photos){
+      const used=frames.some(f=>f.photoId===photoId)||cover?.photoId===photoId
+        ||(cover?.frameId&&frames.some(f=>f.id===cover.frameId&&f.photoId===photoId));
+      if(!used)photos=photos.filter(photo=>photo.id!==photoId);
+    }
+    edit({frames,...(cover!==draft.cover?{cover}:{}),...(photos!==draft.photos?{photos}:{})});
     setIssue('');
-    if(isCover)setNotice('已移除封面时间点，请重新选择封面。');
+    if(isCover&&!photoId)setNotice('已移除封面时间点，请重新选择封面。');
+    else if(photoId)setNotice(isCover?'已移除图片位置，封面仍使用这张 Telegram 图片。':'已移除该图片位置。');
   }
 
   function collect(only?:string){
@@ -153,7 +165,7 @@ export function useTimepoints(options:Options){
     const order=(id:string)=>draft.episodes.findIndex(e=>e.id===id);
     if(!draft.fixedGalleryOrder)frames.sort((a,b)=>order(a.episode)-order(b.episode)||(a.ms??0)-(b.ms??0));
     const first=frames[0];
-    cover??={frameId:first.id,image:first.image,name:`第 ${order(first.episode)+1} 集 · ${time(first.ms,true)}`};
+    cover??={frameId:first.id,image:first.image,name:`第 ${order(first.episode)+1} 集 · ${first.source==='photo'?frameLabel(first):time(first.ms,true)}`};
     const next={...draft,frames,cover,revision:crypto.randomUUID()};
     edit(next);
     if(only)setNotice(updated?'已更新时间点，提交后重新截帧。':`已添加 ${frames.length-draft.frames.length} 个时间点，提交后截帧。`);
@@ -162,7 +174,6 @@ export function useTimepoints(options:Options){
 
   function readyToSubmit(next:Draft){
     if(!next.title.trim()||!slot.startsWith('single:')&&next.episodes.some(e=>!e.title.trim()))return '请填写作品和分集标题。';
-    if(!next.frames.length)return '请添加截图时间点或手传图片。';
     if(!next.cover)return '请从截图时间点选择封面，或上传海报。';
     if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))return '请填写有效的站点价格。';
     return options.review.bunnyIssue;

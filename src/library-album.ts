@@ -40,6 +40,8 @@ export function groupLibraryCards(cards:Card[]):LibraryAlbumGroup[]{
 export const albumVideoMembers=(cards:Card[])=>cards.filter(card=>card.mediaKind==='video');
 export const albumVideoIds=(cards:Card[])=>albumVideoMembers(cards).map(card=>card.id);
 export const albumPhotoMembers=(cards:Card[])=>cards.filter(card=>card.mediaKind==='photo');
+export const albumPhotoIds=(cards:Card[])=>albumPhotoMembers(cards).map(card=>card.id);
+export const albumSelectableIds=(cards:Card[])=>cards.filter(card=>card.mediaKind==='video'||card.mediaKind==='photo').map(card=>card.id);
 
 export function albumMediaLabel(cards:Card[]):string{
   const videos=cards.filter(card=>card.mediaKind==='video').length;

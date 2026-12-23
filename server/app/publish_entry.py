@@ -19,8 +19,8 @@ from .publish_capability import PublishAccess, PublishCapability, PublishTarget,
 from .publish_executor import LEASE_SECONDS, PublishExecutor, SiteActions
 from .publish_media import BunnyStreamMediaClient, PublishMedia
 from .publish_pg.repository import PostgresPublishStore
-from .publish_runtime import PublishFiles, missing_config, site_adapters
-from .site_publish.draft import SiteCapabilities
+from .publish_runtime import PublishFiles, missing_album_config, missing_config, site_adapters
+from .site_publish.draft import SiteCapabilities, SitePublishInputError
 
 
 CAPABILITY_LOCK = 7202612013
@@ -108,28 +108,39 @@ def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteAc
     if stop.is_set():
         return
     missing = missing_config(settings)
+    album_missing = missing_album_config(settings)
     target = PublishTarget.from_settings(settings)
     evidence_path = os.environ.get('WVB_SITE_PUBLICATION_EVIDENCE_FILE') or '/etc/wvb/publication-evidence/capabilities.json'
     production = site is None
     verified = read_deployment_capabilities(evidence_path, target, settings) if production else capabilities or SiteCapabilities()
     if missing:
-        print('发布进程缺少配置：' + '、'.join(missing), flush=True)
-        drafts = media = None
-    else:
-        production_site, drafts = site_adapters(settings, capabilities=verified)
-        site = production_site if site is None else site
+        print('发布进程缺少视频配置：' + '、'.join(missing), flush=True)
+    if album_missing:
+        print('发布进程缺少相册配置：' + '、'.join(album_missing), flush=True)
+    drafts = media = None
+    try:
+        production_site, production_drafts = site_adapters(settings, capabilities=verified)
+    except SitePublishInputError:
+        production_site = production_drafts = None
+    if production_site is not None:
+        if site is None:
+            site = production_site
+        drafts = production_drafts
         from .r2_resolver import client_factory
-        media = PublishMedia(BunnyStreamMediaClient(settings.bunny_access_key), None, resolve_client=client_factory(settings))
+        media = PublishMedia(BunnyStreamMediaClient(settings.bunny_access_key or ''), None,
+                             resolve_client=client_factory(settings))
 
     def capability():
         current = read_deployment_capabilities(evidence_path, target, settings) if production else verified
         if production:
             # 通用脚本接口在每次提交时读取来源并核对权限。历史接口只用于原有任务。
             ready = not missing and site is not None
+            album_ready = not album_missing and site is not None
             return PublishCapability(protocol=2, target=target, configured=ready,
                                      r2_account=settings.r2_account,
                                      r2_credentials=bool(settings.r2_key_id and settings.r2_secret_key),
                                      revision=settings.service_revision, missing=tuple(missing),
+                                     album_configured=album_ready, album_missing=tuple(album_missing),
                                      draft=ready, publication=ready,
                                      download=bool(ready and current.download_registration and current.draft
                                                    and current.publication and verified == current),
@@ -139,6 +150,8 @@ def _run_version(settings: Settings, stop: Event, *, services=None, site: SiteAc
                                  r2_account=settings.r2_account if 'R2 账户 ID' not in missing else None,
                                  r2_credentials=bool(settings.r2_key_id and settings.r2_secret_key),
                                  revision=settings.service_revision, missing=tuple(missing),
+                                 album_configured=not album_missing,
+                                 album_missing=tuple(album_missing),
                                  draft=(not production or current.draft) and getattr(site, 'draft_enabled', False) is True,
                                  download=(not production or current.download_registration) and getattr(site, 'download_enabled', False) is True,
                                  publication=(not production or current.publication) and getattr(site, 'publication_enabled', False) is True,
@@ -199,9 +212,10 @@ def _work(settings, stop, lost, repo, instance_id, target, site, drafts, media, 
         if reported is None:
             return
         ran = False
-        if reported.configured and executor is not None:
+        if (reported.configured or reported.album_configured) and executor is not None:
             access = PublishAccess(target, reported, settings.service_revision)
-            for key in repo.queued(target.site, reconcile_only=bool(access.contract)):
+            reconcile_only = bool(access.contract) and not access.album_configured
+            for key in repo.queued(target.site, reconcile_only=reconcile_only):
                 if stop.is_set() or lost.is_set():
                     return
                 with repo.atomic(key.site,key.work_id):

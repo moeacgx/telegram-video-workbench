@@ -76,6 +76,8 @@ GRANT SELECT ON schema_migrations, account_sessions,
 REVOKE ALL ON publish_capability FROM wvb_api, wvb_agent, wvb_bot;
 GRANT SELECT ON publish_capability TO wvb_api;
 GRANT SELECT, INSERT ON frame_origins TO wvb_api;
+GRANT SELECT, INSERT ON photo_origins TO wvb_api;
+GRANT SELECT, INSERT, DELETE ON draft_photos TO wvb_api;
 GRANT SELECT ON publish_original_pins TO wvb_api;
 REVOKE ALL ON original_recovery_evidence FROM wvb_api, wvb_agent, wvb_bot, wvb_publish;
 GRANT SELECT ON original_recovery_evidence TO wvb_api, wvb_agent, wvb_publish;
@@ -84,7 +86,8 @@ GRANT REFERENCES ON intake_bot_messages, telegram_bot_progress,
 GRANT INSERT ON account_sessions, attachments, drafts, episodes, frames,
   asset_field_sets, asset_fields, bunny_person_collections, bunny_mock_collections,
   telegram_intake_jobs, telegram_original_jobs, telegram_relay_progress,
-  publish_jobs, publish_steps, publish_attachment_pins, publish_original_pins TO wvb_api;
+  publish_jobs, publish_steps, publish_attachment_pins, publish_original_pins,
+  draft_photos TO wvb_api;
 GRANT UPDATE ON drafts, asset_field_sets, asset_fields TO wvb_api;
 GRANT UPDATE (account_key, key_version, nonce, ciphertext, updated_at) ON account_sessions TO wvb_api;
 GRANT UPDATE (sha256) ON attachments TO wvb_api;
@@ -100,7 +103,7 @@ GRANT INSERT (site, work_id, version) ON publish_approvals TO wvb_api;
 GRANT SELECT ON asset_rule_catalog, publish_image_defaults TO wvb_api;
 GRANT UPDATE (revision, configuration) ON asset_rule_catalog TO wvb_api;
 GRANT UPDATE (revision, cover, shots) ON publish_image_defaults TO wvb_api;
-GRANT DELETE ON drafts, episodes TO wvb_api;
+GRANT DELETE ON drafts, episodes, draft_photos TO wvb_api;
 
 -- API 读取和保存本地素材标题，或将当前修订重新入队。
 GRANT SELECT ON asset_titles TO wvb_api;
@@ -150,7 +153,7 @@ GRANT INSERT (asset_id) ON telegram_original_jobs TO wvb_agent, wvb_bot;
 
 -- 结构检查通过 information_schema.columns 查看列。REFERENCES 允许看到列，且不授予读取数据的权利。
 -- 运行角色禁止创建或更改表，因而不能用这个权限添加外键。
-GRANT SELECT ON attachments, publish_jobs, publish_steps TO wvb_publish;
+GRANT SELECT ON attachments, publish_jobs, publish_steps, photo_origins, draft_photos TO wvb_publish;
 GRANT SELECT ON publish_approvals TO wvb_publish;
 GRANT SELECT (asset_id, verified) ON telegram_original_jobs TO wvb_publish;
 GRANT REFERENCES ON asset_rule_catalog, publish_image_defaults TO wvb_publish;

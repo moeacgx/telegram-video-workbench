@@ -100,9 +100,10 @@ export function sampleCard(id:string):Card{
 }
 
 export type Episode={id:string,asset:string,title:string};
-export type Frame={id:string,episode:string,asset:string,ms:number|null,image:string,originId?:string,source?:'frame'|'upload',name?:string};
-export const frameLabel=(f:Frame)=>f.source==='upload'?`手传 · ${f.name||'图片'}`:`${time(f.ms,true)} · ${f.image?'已截图':'待截帧'}`;
-export type Draft={id:string,mode?:'single'|'collection',revision?:string,routes?:import('./routes').Overrides,metadata?:import('./push').SiteIds,bunnyPersonId?:string,title:string,note:string,date:string,permission:string,episodes:Episode[],frames:Frame[],fixedGalleryOrder?:boolean,cover:{name:string,image:string,id?:string,frameId?:string}|null};
+export type Frame={id:string,episode:string,asset:string,ms:number|null,image:string,originId?:string,source?:'frame'|'upload'|'photo',name?:string,photoId?:string};
+export const frameLabel=(f:Frame)=>f.source==='upload'?`手传 · ${f.name||'图片'}`:f.source==='photo'?`Telegram 图片 · ${f.name||'图片'}`:`${time(f.ms,true)} · ${f.image?'已截图':'待截帧'}`;
+export type DraftPhoto={id:string;asset:string;image:string;name?:string};
+export type Draft={id:string,mode?:'single'|'collection'|'album',revision?:string,routes?:import('./routes').Overrides,metadata?:import('./push').SiteIds,bunnyPersonId?:string,title:string,note:string,date:string,permission:string,episodes:Episode[],frames:Frame[],photos?:DraftPhoto[],coverIndex?:number,publishedAt?:string,forceNoindex?:boolean,fixedGalleryOrder?:boolean,cover:{name:string,image:string,id?:string,frameId?:string,photoId?:string}|null};
 export const storageKey='winter-workbench-v1';
 export const draftKey=(id:string|null)=>id?`${storageKey}:single:${id}`:storageKey;
 export function restore(id:string|null=null):Draft|null {try{return JSON.parse(localStorage.getItem(draftKey(id)) || 'null')}catch{return null}}

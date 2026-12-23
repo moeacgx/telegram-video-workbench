@@ -13,7 +13,10 @@ from uuid import UUID, uuid4
 from pydantic import AwareDatetime, Field, JsonValue
 
 from ..drafts import Draft, FrameOrigin
-from .snapshot import Checksum, FrozenImage, FrozenModel, FrozenSnapshot, Original, PositiveInt, Settings, SnapshotKey, freeze
+from .snapshot import (
+    Checksum, FrozenImage, FrozenModel, FrozenSnapshot, Original, PositiveInt, Settings, SnapshotKey,
+    freeze, freeze_album, is_album, snapshot_images,
+)
 
 Kind = Literal['source', 'r2_original', 'bunny_upload', 'bunny_ready', 'image', 'site_preflight',
                'site_draft', 'download', 'site_ready', 'publish']
@@ -138,6 +141,15 @@ def _s(kind: Kind, subject: str | UUID = '') -> StepKey:
 def _graph(snapshot: FrozenSnapshot) -> dict[StepKey, tuple[StepKey, ...]]:
     preflight = _s('site_preflight')
     graph = {preflight: ()}
+    if is_album(snapshot):
+        images = []
+        for image in snapshot.images:
+            step = _s('image', image.step_subject)
+            graph[step] = (preflight,)
+            images.append(step)
+        graph[_s('site_ready')] = tuple(images)
+        graph[_s('publish')] = (_s('site_ready'),)
+        return graph
     media = []
     downloads = []
     draft = _s('site_draft')
@@ -174,7 +186,7 @@ def _remote_write(snapshot: FrozenSnapshot, step: StepKey) -> bool:
 
 
 def _lookup_image(snapshot: FrozenSnapshot, step: StepKey) -> FrozenImage:
-    return next(image for image in (snapshot.cover, *snapshot.gallery) if image.step_subject == step.subject)
+    return next(image for image in snapshot_images(snapshot) if image.step_subject == step.subject)
 
 
 def _lookup_episode(snapshot: FrozenSnapshot, step: StepKey):
@@ -223,7 +235,8 @@ class JobService:
             for e in snapshot.episodes)
 
     def confirm(self, site: str, version: int, draft: Draft, originals: Mapping[str, Original], settings: Settings,
-                *, metadata: Mapping | None = None, origins: Mapping[UUID, FrameOrigin] | None = None) -> FrozenSnapshot:
+                *, metadata: Mapping | None = None, origins: Mapping[UUID, FrameOrigin] | None = None,
+                photo_origins=None) -> FrozenSnapshot:
         key = SnapshotKey(site=site, work_id=draft.id, version=version)
         with self.snapshots.atomic(key.site, key.work_id):
             existing = self.snapshots.get(key)
@@ -232,7 +245,8 @@ class JobService:
             latest = self.snapshots.latest(key.site, key.work_id)
             if latest is not None and latest > version:
                 raise ValueError('cannot confirm an older version')
-            snapshot = freeze(key, draft, originals, settings, metadata, origins=origins)
+            snapshot = (freeze_album(key, draft, settings, photo_origins) if draft.mode == 'album'
+                        else freeze(key, draft, originals, settings, metadata, origins=origins))
             if not self._allows_writes(snapshot):
                 raise ValueError('发布能力状态已变化，请重新预检。')
             self.snapshots.insert(snapshot)
@@ -290,8 +304,9 @@ class JobService:
         graph = _graph(snapshot)
         succeeded = {step for step in graph if _done(states.get((key, step)))}
         write_allowed = self._allows_writes(snapshot)
-        awaiting_gateway_approval = (self.require_publication_approval and approved_at is None and
-                                     any(i.storage and i.storage.grant_id for i in (snapshot.cover,*snapshot.gallery)))
+        awaiting_gateway_approval = (self.require_publication_approval and not is_album(snapshot)
+                                     and approved_at is None and
+                                     any(i.storage and i.storage.grant_id for i in snapshot_images(snapshot)))
         preflight = _s('site_preflight')
         conflict = (preflight in succeeded and _data(states, key, preflight)['disposition'] in ('published', 'conflict'))
         unverified = not self._originals_verified(snapshot)
@@ -334,10 +349,10 @@ class JobService:
                 action, reason = 'blocked', 'site download registration capability not enabled'
             elif any(dep not in succeeded for dep in deps):
                 action, reason = 'blocked', 'required receipts are incomplete'
-            elif (step.kind == 'publish' and self.require_publication_approval
+            elif (step.kind == 'publish' and self.require_publication_approval and not is_album(snapshot)
                   and _data(states, key, _s('site_ready')).get('draft_version') != key.version):
                 action, reason = 'blocked', '历史就绪回执缺少站点草稿版本，请保存并确认新版本。'
-            elif (step.kind == 'publish' and self.require_publication_approval
+            elif (step.kind == 'publish' and self.require_publication_approval and not is_album(snapshot)
                   and approved_at is None):
                 action, reason = 'blocked', 'operator approval is required'
             elif (problem := _frame_problem(snapshot, states, step)) is not None:
@@ -365,6 +380,8 @@ class JobService:
     def can_approve_publication(self, key: SnapshotKey) -> bool:
         with self.snapshots.atomic(key.site, key.work_id):
             snapshot, states, superseded = self._load(key)
+            if is_album(snapshot):
+                return False
             approved_at = self._approval(key)
             if superseded or approved_at is not None:
                 return False
@@ -474,11 +491,14 @@ class JobService:
                 raise ValueError('历史版本缺少可写入的冻结原片身份，只能读回对账。')
             if (replay or put_replay) and self.require_verified_site_preflight:
                 preflight = states.get((claim.key, _s('site_preflight')))
+                dispositions = (('absent', 'managed_draft', 'managed_album') if is_album(snapshot)
+                                else ('absent', 'managed_draft'))
                 if (not _done(preflight) or preflight.receipt.data.get('read_contract') != SITE_PREFLIGHT_CONTRACT
-                        or preflight.receipt.data['disposition'] not in ('absent', 'managed_draft')):
+                        or preflight.receipt.data.get('disposition') not in dispositions):
                     raise ValueError('条件媒体重放前须按当前站点合同重新核验来源。')
             if (claim.step.kind == 'publish' and (claim.action == 'execute' or site_replay)
-                    and self.require_publication_approval and self._approval(claim.key) is None):
+                    and self.require_publication_approval and not is_album(snapshot)
+                    and self._approval(claim.key) is None):
                 raise ValueError('冻结版本缺少独立公开批准。')
             if replay and (
                 superseded or claim.action != 'reconcile' or claim.step.kind != 'r2_original'
@@ -567,7 +587,7 @@ class JobService:
                     and site_request_digest(current.checkpoint.get('request_digest'))
                     and current.checkpoint.get('site_fence_requested') is not True
                     and current.checkpoint.get('site_replayed') is not True and writes_allowed
-                    and (step.kind != 'publish' or not superseded and approved_at)):
+                    and (step.kind != 'publish' or not superseded and (approved_at or is_album(snapshot)))):
                 checkpoint['site_replay_requested'] = True
             if current.retry_at is not None or checkpoint:
                 self.receipts.reschedule(key, step, now, checkpoint)
@@ -715,6 +735,8 @@ class JobService:
             snapshot, states, superseded, _, _ = self._claimed(claim)
             if claim.step.kind != 'publish' or claim.action != 'execute' or superseded:
                 raise ValueError('a current publish execution claim is required')
+            if is_album(snapshot):
+                raise ValueError('相册发布由相册执行器构造请求。')
             if self.require_publication_approval and self._approval(claim.key) is None:
                 raise ValueError('冻结版本缺少独立公开批准。')
             steps = [_s('site_draft')]
@@ -874,9 +896,9 @@ def _validate(snapshot, states, state, data):
     step = state.step
     kind = step.kind
     if kind == 'site_preflight':
-        if data.get('disposition') not in ('absent', 'managed_draft', 'published', 'conflict'):
+        if data.get('disposition') not in ('absent', 'managed_draft', 'managed_album', 'published', 'conflict'):
             raise ValueError('site ownership and draft status must be established')
-        if data['disposition'] == 'managed_draft':
+        if data['disposition'] in ('managed_draft', 'managed_album'):
             _required_text(data, 'site_work_id')
         return
     if kind == 'site_draft':
@@ -909,6 +931,17 @@ def _validate(snapshot, states, state, data):
                     _expect(row, kind='sha256', value=local['checksum'])
         return
     if kind in ('site_ready', 'publish', 'download'):
+        if is_album(snapshot):
+            if kind == 'site_ready':
+                _expect(data, ready=True, draft_version=key.version)
+                return
+            if kind == 'download':
+                raise ValueError('相册没有逐集下载登记步骤。')
+            _expect(data, published=True, draft_version=key.version)
+            url = urlsplit(_required_text(data, 'url'))
+            if url.scheme != 'https' or not url.hostname or url.username is not None:
+                raise ValueError('publish receipt needs an HTTPS album URL')
+            return
         site = _data(states, key, _s('site_draft'))
         _expect(data, site_work_id=site['site_work_id'])
         if kind == 'site_ready':

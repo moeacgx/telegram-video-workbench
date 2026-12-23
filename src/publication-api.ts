@@ -35,7 +35,8 @@ export type Preflight={
   mediaEffects:{privateR2Originals:boolean;bunnyUpload:boolean;publicR2Images:ImageGroup[];siteUploadedImages:ImageGroup[];
     siteDraft:boolean;siteDownloads:boolean;publicRequiresApproval:boolean};
 };
-export type PublishCapability={site:string|null;enabled:boolean;serviceRevision:number;ready:boolean;configurationMissing:string[];contractBlockers:string[]};
+export type PublishCapability={site:string|null;enabled:boolean;serviceRevision:number;ready:boolean;configurationMissing:string[];contractBlockers:string[];
+  albumReady?:boolean;albumConfigurationMissing?:string[];albumContractBlockers?:string[]};
 export type Preparation={version:number;state:'idle'|'active'|'failed'|'submitted';site?:string;makePublic?:boolean;stage?:string;error?:string};
 export type PendingPreparation=Preparation&{slot:string;title:string;waitingFor?:string|null;
   download?:{state:'queued'|'claimed'|'ready'|'failed';downloadedBytes:number;downloadSize:number|null;

@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import type {FormEvent} from 'react';
 import type {Draft} from './model';
-import {time} from './model';
+import {frameLabel} from './model';
 import {Button,Modal} from './ui';
 import {readImageDefaults,saveImageDefaults} from './publication-api';
 import type {SharedImageDefaults} from './publication-api';
@@ -95,7 +95,7 @@ function imageRows(draft:Draft):ImageRow[]{
       kind:'shots' as const,
       id:frame.id,
       episode:frame.episode,
-      label:`截图 ${index+1} · 第 ${draft.episodes.findIndex(e=>e.id===frame.episode)+1} 集 · ${frame.source==='upload'?`手传 · ${frame.name||'图片'}`:time(frame.ms,true)}`,
+      label:`图片 ${index+1} · 第 ${draft.episodes.findIndex(e=>e.id===frame.episode)+1} 集 · ${frameLabel(frame)}`,
       ext:extension(frame.image),
     })),
   ];
