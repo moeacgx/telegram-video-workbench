@@ -204,6 +204,9 @@ class PgInbox:
         if inbox_rejection(data):
             return None
         relay = raw_chat_id(chat_id)
+        existing = self.store.receipt_for_relay(relay, message_id)
+        if existing is not None and existing.status == 'sent':
+            return existing
         caption = data['media'].get('caption') or ''
         if len(caption) == len(COPY_PREFIX) + 32 and caption.startswith(COPY_PREFIX):
             receipt = self.store.delivery_receipt_for_ticket(caption)

@@ -197,6 +197,10 @@ class IntakeService:
                 raise
             sent = failed(exc)
         receipt = self._settle(receipt, sent)
+        if receipt.status == 'sent' and sent.message_id is not None and receipt.ticket:
+            cleaner = getattr(self.source, 'clear_copy_marker', None)
+            if cleaner is not None:
+                await cleaner(account, [(sent.message_id, receipt.ticket)])
         # 补发只做一次：补发本身再报「形式不支持」也不会再补。
         return Result(reg.asset, receipt, duplicate=False,
                       decision=decide(sent.outcome, allow_copy_media=policy.allow_copy_media, already_resent=True))
@@ -319,12 +323,19 @@ class IntakeService:
                                 pass
                         raise
                     raise
+                settled_markers = []
                 for (m, receipt), sent in zip(sending, answers):
                     settled = self._settle(receipt, sent)
                     asset = regs[(m.ref.chat_id, m.ref.message_id)].asset
                     done[(m.ref.chat_id, m.ref.message_id)] = Result(
                         asset, settled, duplicate=False,
                         decision=decide(settled.status, allow_copy_media=policy.allow_copy_media))
+                    if settled.status == 'sent' and sent.message_id is not None and settled.ticket:
+                        settled_markers.append((sent.message_id, settled.ticket))
+                if settled_markers:
+                    cleaner = getattr(self.source, 'clear_copy_marker', None)
+                    if cleaner is not None:
+                        await cleaner(account, settled_markers)
             fallback = [m for m in batch if
                         (done[(m.ref.chat_id, m.ref.message_id)].receipt.lane == 'forward'
                          and done[(m.ref.chat_id, m.ref.message_id)].receipt.status == 'unsupported_form')
@@ -379,9 +390,19 @@ class IntakeService:
                         pass
                 raise
             answers = [failed(exc)] * len(batch)
-        return [Result(asset, self._settle(receipt, sent), duplicate=False,
-                       decision=decide(sent.outcome, allow_copy_media=True, already_resent=True))
-                for (_, asset, receipt, _), sent in zip(pending, answers)]
+        results = []
+        settled_markers = []
+        for (_, asset, receipt, _), sent in zip(pending, answers):
+            settled = self._settle(receipt, sent)
+            results.append(Result(asset, settled, duplicate=False,
+                                  decision=decide(sent.outcome, allow_copy_media=True, already_resent=True)))
+            if settled.status == 'sent' and sent.message_id is not None and settled.ticket:
+                settled_markers.append((sent.message_id, settled.ticket))
+        if settled_markers:
+            cleaner = getattr(self.source, 'clear_copy_marker', None)
+            if cleaner is not None:
+                await cleaner(account, settled_markers)
+        return results
 
     # ---- 入口二：Bot 私聊 ---------------------------------------------------------------
     async def receive_dm(self, message: BotMessage) -> Result:

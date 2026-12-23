@@ -54,6 +54,11 @@ class MemoryIntakeStore:
         with self._lock:
             return next((r for r in self._receipts.values() if r.ticket == ticket), None)
 
+    def receipt_for_relay(self, relay_chat: int, relay_message: int) -> Receipt | None:
+        with self._lock:
+            rid = self._by_relay.get((relay_chat, relay_message))
+            return self._receipts.get(rid) if rid is not None else None
+
     def register_title_copy(self, asset_id: uuid.UUID, key: str, ticket: str) -> Receipt:
         with self._lock:
             return self._insert(Receipt(uuid.uuid4(), asset_id, 'titlecopy', key, 'pending',
@@ -100,36 +105,35 @@ class MemoryIntakeStore:
                     first_born[key] = min(first_born.get(key, self._born[a.id][1]), self._born[a.id][1])
 
             parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
-            publication = query.chats is not None and len(query.chats) == 1
-            if publication:
-                publication = len({
-                    (a.ref.account or '') if a.ref is not None else ''
-                    for a in assets
-                }) <= 1
-            if parsed_cursor is not None:
-                publication = parsed_cursor[0] == '1'
+            relay_ids: dict[uuid.UUID, int] = {}
+            for a in assets:
+                delivered = next((r for r in self.receipts(a.id)
+                                  if r.status == 'sent' and r.lane != 'titlecopy' and r.relay), None)
+                if delivered is not None:
+                    relay_ids[a.id] = delivered.relay[1]
+            album_relay: dict[tuple[int, str, int], int] = {}
+            for a in assets:
+                if a.album is not None and a.id in relay_ids:
+                    key = (a.ref.chat_id, a.ref.account or '', a.album.group_id)
+                    album_relay[key] = min(album_relay.get(key, relay_ids[a.id]), relay_ids[a.id])
 
             def key(a: Asset) -> tuple[int, int, int, int, str]:
                 album_key = a.album.group_id if a.album is not None else 0
-                if publication:
-                    if a.ref is not None:
-                        sort_kind = 1
-                        sort_value = (first[(a.ref.chat_id, a.ref.account or '', a.album.group_id)]
-                                      if a.album else a.ref.message_id)
-                        rank = -a.ref.message_id if a.album else 0
-                    else:
-                        sort_kind = 0
-                        sort_value = int(self._born[a.id][1].timestamp() * 1_000_000)
-                        rank = 0
+                key_group = (a.ref.chat_id, a.ref.account or '', a.album.group_id) if a.album else None
+                album_id = album_relay.get(key_group) if key_group is not None else None
+                relay_id = album_id if album_id is not None else relay_ids.get(a.id)
+                if relay_id is not None:
+                    sort_kind = 1
+                    sort_value = -relay_id
+                    rank = -relay_ids.get(a.id, relay_id)
+                elif a.album is not None and a.ref is not None:
+                    sort_kind = 0
+                    sort_value = -int(first_born[key_group].timestamp() * 1_000_000)
+                    rank = -a.ref.message_id
                 else:
                     sort_kind = 0
-                    if a.album is not None and a.ref is not None:
-                        sort_at = first_born[(a.ref.chat_id, a.ref.account or '', a.album.group_id)]
-                        sort_value = int(sort_at.timestamp() * 1_000_000)
-                        rank = -a.ref.message_id
-                    else:
-                        sort_value = int(self._born[a.id][1].timestamp() * 1_000_000)
-                        rank = 0
+                    sort_value = -int(self._born[a.id][1].timestamp() * 1_000_000)
+                    rank = 0
                 return sort_kind, sort_value, album_key, rank, str(a.id)
 
             ranked = sorted(assets, key=key, reverse=True)
@@ -156,7 +160,7 @@ class MemoryIntakeStore:
             nxt = None
             if len(ranked) > query.limit and page:
                 k, s, album_key, r, i = key(page[-1])
-                nxt = f'{"1" if publication else "0"}|{k}|{s}|{album_key}|{r}|{i}'
+                nxt = f'2|{k}|{s}|{album_key}|{r}|{i}'
             return AssetPage(items, nxt, len(assets))
 
     @property

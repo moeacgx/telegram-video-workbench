@@ -109,6 +109,8 @@ class IntakeStore(Protocol):
 
     def delivery_receipt_for_ticket(self, ticket: str) -> Receipt | None: ...
 
+    def receipt_for_relay(self, relay_chat: int, relay_message: int) -> Receipt | None: ...
+
     def asset(self, asset_id: uuid.UUID) -> Asset | None: ...
 
     def album(self, chat_id: int, group_id: int, account: str | None = None) -> list[Asset]:
@@ -209,6 +211,14 @@ class PgIntakeStore:
         row = self.conn.execute(
             f'SELECT {_RECEIPT_COLUMNS} FROM intake_receipts WHERE lane = ANY(%s) AND ticket = %s',
             (lanes, ticket)).fetchone()
+        return None if row is None else receipt_from_row(row)
+
+    def receipt_for_relay(self, relay_chat: int, relay_message: int) -> Receipt | None:
+        row = self.conn.execute(
+            f'SELECT {_RECEIPT_COLUMNS} FROM intake_receipts '
+            'WHERE relay_chat_id = %s AND relay_message_id = %s '
+            "ORDER BY (lane <> 'titlecopy') DESC, updated_at DESC LIMIT 1",
+            (relay_chat, relay_message)).fetchone()
         return None if row is None else receipt_from_row(row)
 
     def receipts_by_keys(self, keys) -> dict[str, Receipt]:
@@ -321,49 +331,51 @@ class PgIntakeStore:
             'SELECT count(*) AS active '
             f'FROM intake_assets a WHERE {predicate}', params).fetchone()
         parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
-        publication = query.chats is not None and len(query.chats) == 1
-        if publication:
-            accounts = [row['source_account'] for row in self.conn.execute(
-                f'SELECT DISTINCT a.source_account FROM intake_assets a WHERE {predicate}',
-                params).fetchall()]
-            publication = len(accounts) <= 1
-        if parsed_cursor is not None:
-            publication = parsed_cursor[0] == '1'
-        if publication:
-            kind_expr = 'CASE WHEN a.source_message_id IS NULL THEN 0 ELSE 1 END'
-            value_expr = (
-                'CASE WHEN a.source_message_id IS NULL '
-                'THEN (extract(epoch from a.created_at) * 1000000)::bigint '
-                'WHEN a.album_group_id IS NULL THEN a.source_message_id '
-                'ELSE min(a.source_message_id) OVER '
-                '     (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id) END'
-            )
-        else:
-            kind_expr = '0'
-            value_expr = (
-                'CASE WHEN a.album_group_id IS NULL '
-                'THEN (extract(epoch from a.created_at) * 1000000)::bigint '
-                'ELSE (extract(epoch from min(a.created_at) OVER '
-                '     (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id)) * 1000000)::bigint END'
-            )
+        kind_expr = 'CASE WHEN relay_group_id IS NOT NULL THEN 1 ELSE 0 END'
+        value_expr = (
+            'CASE WHEN relay_group_id IS NOT NULL THEN -relay_group_id '
+            'ELSE -(extract(epoch from album_created) * 1000000)::bigint END'
+        )
         album_expr = 'CASE WHEN a.album_group_id IS NULL THEN 0 ELSE a.album_group_id END'
+        rank_expr = (
+            'CASE WHEN relay_group_id IS NOT NULL THEN -COALESCE(delivery_relay_id, relay_group_id) '
+            'WHEN a.album_group_id IS NOT NULL THEN -COALESCE(a.source_message_id, 0) ELSE 0 END'
+        )
         after = ''
         if parsed_cursor is not None:
             _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
             after = 'WHERE (sort_kind, sort_value, sort_album, rank, id) < (%s, %s, %s, %s, %s)'
             params += [int(sort_kind), int(sort_value), int(sort_album), int(rank), uuid.UUID(last)]
+        base_query = (
+            f'SELECT a.{_ASSET_READ.replace(", ", ", a.")}, a.created_at, '
+            '  delivery.relay_message_id AS delivery_relay_id, '
+            '  CASE WHEN a.album_group_id IS NULL THEN delivery.relay_message_id '
+            '       ELSE min(delivery.relay_message_id) OVER '
+            '            (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id) END AS relay_group_id, '
+            '  CASE WHEN a.album_group_id IS NULL THEN a.created_at '
+            '       ELSE min(a.created_at) OVER '
+            '            (PARTITION BY a.source_chat_id, a.source_account, a.album_group_id) END AS album_created '
+            'FROM intake_assets a '
+            'LEFT JOIN LATERAL ('
+            '  SELECT r.relay_message_id FROM intake_receipts r '
+            "  WHERE r.asset_id = a.id AND r.status = 'sent' AND r.lane <> 'titlecopy' "
+            '    AND r.relay_chat_id IS NOT NULL AND r.relay_message_id IS NOT NULL '
+            '  ORDER BY r.created_at, r.updated_at, r.id LIMIT 1'
+            ') delivery ON true '
+            f'{"WHERE " + " AND ".join(where) if where else ""}'
+        )
+        sort_query = (
+            f'SELECT a.*, computed.sort_kind, computed.sort_value, computed.sort_album, computed.rank '
+            f'FROM ({base_query}) a CROSS JOIN LATERAL ('
+            f'  SELECT {kind_expr} AS sort_kind, {value_expr} AS sort_value, '
+            f'         {album_expr} AS sort_album, {rank_expr} AS rank'
+            ') computed'
+        )
         rows = self.conn.execute(
-            f'SELECT a.*, {_PROJECT_ALBUM} FROM (SELECT * FROM ('
-            f'  SELECT a.{_ASSET_READ.replace(", ", ", a.")}, a.created_at, '
-            f'    {kind_expr} AS sort_kind, '
-            f'    {value_expr} AS sort_value, '
-            f'    {album_expr} AS sort_album, '
-            '    CASE WHEN a.album_group_id IS NULL THEN 0 ELSE -a.source_message_id END AS rank '
-            '  FROM intake_assets a'
-            f'  {"WHERE " + " AND ".join(where) if where else ""}'
-            f') page {after} '
-            'ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC LIMIT %s) a '
-            'ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC',
+            f'SELECT a.*, {_PROJECT_ALBUM} FROM ('
+            f'  SELECT * FROM ({sort_query}) page {after} '
+            '  ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC LIMIT %s'
+            ') a ORDER BY sort_kind DESC, sort_value DESC, sort_album DESC, rank DESC, id DESC',
             (*params, query.limit + 1)).fetchall()
         more = len(rows) > query.limit
         rows = rows[:query.limit]
@@ -379,7 +391,7 @@ class PgIntakeStore:
         nxt = None
         if more and rows:
             last = rows[-1]
-            nxt = f'{"1" if publication else "0"}|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
+            nxt = f'2|{last["sort_kind"]}|{last["sort_value"]}|{last["sort_album"]}|{last["rank"]}|{last["id"]}'
         return AssetPage(items, nxt, counts['active'])
 
     # -- 写入 --
@@ -733,7 +745,7 @@ class PgIntakeStore:
 
 def _parse_cursor(cursor: str) -> tuple[str, str, str, str, str, str]:
     parts = cursor.split('|')
-    if len(parts) != 6 or parts[0] not in ('0', '1'):
+    if len(parts) != 6 or parts[0] not in ('0', '1', '2'):
         raise ValueError('分页游标无效')
     try:
         int(parts[1])
