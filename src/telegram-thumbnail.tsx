@@ -1,23 +1,18 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {Film} from 'lucide-react';
 import type {PlaybackTrace} from './playback-trace';
+import {
+  createThumbnailEntry, disposeThumbnail, entries, releaseThumbnail, touchThumbnail, trimThumbnails,
+  type ThumbnailEntry,
+} from './thumbnail-cache';
 
 type Target = {assetId?: string; historyKey?: never} | {historyKey?: string; assetId?: never};
-type Entry = {
-  controller: AbortController;
-  users: Set<(url?: string) => void>;
-  url?: string;
-  retryAt?: number;
-  observers:Set<PlaybackTrace>;
-  loading?:number;
-};
-const entries = new Map<string, Entry>();
 const prefix = '/api/telegram/thumbnails/';
 let queue = Promise.resolve();
 const waiting = new Set<() => void>();
 let originalChecks = 0;
 // The serial queue has at most one in-flight fetch. Never expose its key.
-let inFlight:Entry|undefined;
+let inFlight:ThumbnailEntry|undefined;
 
 // Do not start background Telegram sessions while a player is opening the original.
 export function useOriginalPriority(active: boolean) {
@@ -39,23 +34,14 @@ function path(target: Target) {
   return '';
 }
 
-function dispose(key: string, entry: Entry) {
-  if (entries.get(key) !== entry) return;
-  entries.delete(key);
-  entry.controller.abort();
-  if (entry.url) URL.revokeObjectURL(entry.url);
-  entry.users.forEach(update => update());
-  entry.users.clear();
-}
-
 // Call on sign-out/account change, or pass the ID after successful removal.
 export function clearTelegramThumbnails(assetId?: string) {
-  for (const [key, entry] of entries) {
-    if (assetId === undefined || path({assetId}) === key) dispose(key, entry);
+  for (const [key, entry] of [...entries]) {
+    if (assetId === undefined || path({assetId}) === key) disposeThumbnail(key, entry);
   }
 }
 
-async function load(key: string, entry: Entry, attempt = 0) {
+async function load(key: string, entry: ThumbnailEntry, attempt = 0) {
   const {signal} = entry.controller;
   if (signal.aborted) return;
   if (originalChecks) {
@@ -134,7 +120,7 @@ async function load(key: string, entry: Entry, attempt = 0) {
 }
 
 // The same Telegram account cannot open parallel sessions. Yield the queue during backoff.
-function enqueue(key: string, entry: Entry, attempt = 0) {
+function enqueue(key: string, entry: ThumbnailEntry, attempt = 0) {
   queue = queue.then(() => load(key, entry, attempt)).catch(() => {});
 }
 
@@ -144,7 +130,7 @@ function useImage(key: string, trace?:PlaybackTrace) {
     if (!key) return;
     let entry = entries.get(key);
     if (!entry) {
-      entry = {controller:new AbortController(), users:new Set(),observers:new Set()};
+      entry = createThumbnailEntry();
       entries.set(key, entry);
       enqueue(key, entry);
     } else if (entry.retryAt !== undefined && entry.retryAt <= Date.now()) {
@@ -152,6 +138,7 @@ function useImage(key: string, trace?:PlaybackTrace) {
       enqueue(key, entry);
     }
     const current = entry;
+    touchThumbnail(key, current);
     if(trace){
       current.observers.add(trace);
       trace.mark('poster','start');
@@ -161,14 +148,14 @@ function useImage(key: string, trace?:PlaybackTrace) {
     }
     const update = (url?: string) => setImage({key, url});
     current.users.add(update);
+    trimThumbnails();
     update(current.url);
     return () => {
-      if(trace)current.observers.delete(trace);
-      current.users.delete(update);
-      if (!current.users.size) dispose(key, current);
+      releaseThumbnail(key, current, update, trace);
     };
   }, [key,trace]);
-  return image?.key === key && entries.get(key)?.url === image.url ? image.url : undefined;
+  const cached = key ? entries.get(key)?.url : undefined;
+  return image?.key === key && entries.get(key)?.url === image.url ? image.url : cached;
 }
 
 export function useTelegramPoster(assetId?: string,trace?:PlaybackTrace) {
@@ -177,9 +164,11 @@ export function useTelegramPoster(assetId?: string,trace?:PlaybackTrace) {
 
 export function TelegramThumbnail(props: Target & {className?: string; size?: number}) {
   const ref = useRef<HTMLSpanElement>(null);
+  const target = path(props);
+  const cached = target ? entries.get(target)?.url : undefined;
   const [visible, setVisible] = useState(false);
   const [failed, setFailed] = useState<string>();
-  const url = useImage(visible ? path(props) : '');
+  const url = useImage(visible || cached ? target : '');
   useEffect(() => {
     if (!ref.current || typeof IntersectionObserver === 'undefined') {
       setVisible(true);

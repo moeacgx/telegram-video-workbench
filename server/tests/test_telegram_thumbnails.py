@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from telethon import types, utils
@@ -11,7 +13,7 @@ from app.telegram.originals import (
     preview_target, relay_document,
 )
 from app.telegram.runtime import SourceDenied
-from app.telegram.thumbnails import Thumbnails, _asset_media, _media_size, _thumbnail
+from app.telegram.thumbnails import Thumbnails, _asset_media, _key, _media_size, _thumbnail
 from app.topics import Source, SourceRegistry
 
 RELAY = 22
@@ -152,3 +154,24 @@ def test_history_issuer_creates_ticket_for_photo_album_member():
     assert key
     ticket = thumbnails.tickets[key][1]
     assert ticket.document == p.id and ticket.message == 6
+
+
+def test_cached_asset_thumbnail_returns_persisted_jpeg_for_the_same_session():
+    class Connection:
+        def __init__(self, row):
+            self.row = row
+
+        def execute(self, sql, params):
+            return SimpleNamespace(fetchone=lambda: self.row)
+
+    stamp = datetime(2026, 12, 1, tzinfo=UTC)
+    row = {
+        'document_id': 7, 'document_size': 10,
+        'session_key': _key('user:7', stamp.timestamp()),
+        'digest': sha256(JPEG).hexdigest(), 'jpeg': JPEG,
+    }
+    identity = ('a' * 64, 3, 81, None, None, None, 7, 10)
+    assert Thumbnails._cached(Connection(row), uuid4(), identity, (('user:7', stamp),)) == JPEG
+    with pytest.raises(KeyError):
+        Thumbnails._cached(Connection(row), uuid4(), identity,
+                           (('user:7', datetime(2026, 12, 2, tzinfo=UTC)),))
