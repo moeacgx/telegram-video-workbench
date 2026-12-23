@@ -57,14 +57,18 @@ test('采集提交仅含明确选中的消息，完成任务仍保留逐条失�
   const initial={id:'job-1',source:'group',ids:[12,88],state:'queued',results:[],receipts:[],error:null};
   const results=[{messageId:12,status:'sent',receipt:'receipt-1',error:null},
     {messageId:88,status:'content_protected',receipt:null,error:'受保护'}];
-  const response=[initial,{...initial,state:'needs_reconcile'},{...initial,state:'finished',results,receipts:['receipt-1']}];
+  const selected=Array.from({length:101},(_,i)=>i+1);
+  const large={...initial,id:'job-2',ids:selected};
+  const response=[initial,{...initial,state:'needs_reconcile'},{...initial,state:'finished',results,receipts:['receipt-1']},large];
   const fetch=t.mock.method(globalThis,'fetch',async ()=>Response.json(response.shift()));
   assert.equal((await enqueueIntake('group',[88,12,88])).state,'queued');
   assert.deepEqual(JSON.parse(fetch.mock.calls[0].arguments[1].body),{source:'group',ids:[12,88]});
   assert.equal((await readIntakeJob('job-1')).state,'needs_reconcile');
   assert.deepEqual((await readIntakeJob('job-1')).results,results);
-  await assert.rejects(enqueueIntake('group',Array.from({length:101},(_,i)=>i+1)),/100/);
-  assert.equal(fetch.mock.callCount(),3);
+  assert.equal((await enqueueIntake('group',[...selected].reverse())).state,'queued');
+  assert.deepEqual(JSON.parse(fetch.mock.calls[3].arguments[1].body),{source:'group',ids:selected});
+  await assert.rejects(enqueueIntake('group',[]),/至少 1 条/);
+  assert.equal(fetch.mock.callCount(),4);
 });
 
 test('收件仅在显式请求后安排中转核对或确认补投',async t=>{

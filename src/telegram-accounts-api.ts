@@ -2,7 +2,9 @@ export type AccountSource={id:string;name:string;revision:number;fixed:boolean;p
 export type TelegramAccount={account:string;phone:string|null;displayName:string|null;username:string|null;
   sessionStatus:'unverified'|'authorized'|'invalid';checkedAt:string|null;snapshot:string;
   sources:AccountSource[];defaultAccount:boolean;selectedChannel:boolean;
-  jobs:{id:string;state:string;active:boolean}[];originalJobs:number;blockers:{message:string;href:string;label:string}[]};
+  jobs:{id:string;state:string;active:boolean}[];deferred?:number;originalJobs:number;
+  listenReset?:{chat:string;chatName?:string;topic:number;mode:'inherit'|'on'|'off';resetTo?:'inherit'|'off';revision:number}[];listenSignature?:string;
+  blockers:{message:string;href:string;label:string}[]};
 
 async function request<T>(path:string,signal:AbortSignal,body?:unknown):Promise<T>{
   const response=await fetch('/api/telegram/accounts'+path,{cache:'no-store',credentials:'same-origin',signal,

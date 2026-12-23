@@ -30,7 +30,7 @@ WINTER, CUT, NORTH, GONE = 7001, 7002, 100, 7999
 SOURCES = [
     {'id': 'ch-north', 'kind': 'channel', 'name': '北境频道', 'peer': NORTH, 'account': 'user:7200000001'},
     # Bot API 形式的超级群 ID；服务端统一成 Telethon 原始 ID 7001
-    {'id': 'g-winter', 'kind': 'group', 'name': '冬日外景', 'peer': -1007001, 'account': 'user:7200000001',
+    {'id': 'g-winter', 'kind': 'group', 'name': '冬日外景', 'peer': -1000000007001, 'account': 'user:7200000001',
      'forum': True},
     {'id': 'g-cut', 'kind': 'group', 'name': '北地剪辑', 'peer': CUT, 'account': 'user:7200000001', 'forum': True,
      'allowCopy': True},
@@ -79,9 +79,9 @@ class World:
 
 
 def msg(chat: int, message_id: int, *, topic: int | None = None, album: Album | None = None,
-        caption: str | None = None, name: str = 'clip.mp4') -> SourceMessage:
+        caption: str | None = None, name: str = 'clip.mp4', account: str | None = None) -> SourceMessage:
     media = Media(kind='video', file_name=name, size_bytes=1024, duration_ms=12_000, caption=caption)
-    return SourceMessage(ref=SourceRef(chat, message_id, topic), media=media, album=album)
+    return SourceMessage(ref=SourceRef(chat, message_id, topic, account=account), media=media, album=album)
 
 
 @pytest.fixture
@@ -311,8 +311,9 @@ def test_media_from_a_source_no_longer_configured_is_refused(tmp_path, monkeypat
     w.login()
     run(IntakeService(w.intake, relay_chat_id=RELAY, source=w.source).collect(
         policy_for(SourceRegistry(load_sources({'WVB_SOURCES': json.dumps(
-            [{'id': 'g-gone', 'kind': 'group', 'name': '已移除', 'peer': GONE, 'account': 'user:1'}])})).get('g-gone')),
-        [msg(GONE, 10)]))
+            [{'id': 'g-gone', 'kind': 'group', 'name': '已移除', 'peer': -GONE,
+              'account': 'user:1'}])})).get('g-gone')),
+        [msg(GONE, 10, account='user:1')]))
     asset_id = w.assets()[0]['id']
     cached(w, asset_id)
     response = w.client.get(f'/api/assets/{asset_id}/preview')

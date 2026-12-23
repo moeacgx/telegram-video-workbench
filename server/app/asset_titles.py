@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from .intake.model import Asset, Receipt
+from .intake.model import Asset, Receipt, same_chat_identity
 from .intake.store import IntakeConflict
 
 COPY_PREFIX = 'wvbtitle'
@@ -340,7 +340,10 @@ class TitleWorkflow:
             if receipt.status != 'sent' or not receipt.relay or receipt.relay[0] != relay:
                 continue
             message_id = receipt.relay[1]
-            if 0 < message_id < 2**31 and (not asset.ref or (asset.ref.chat_id, asset.ref.message_id) != receipt.relay):
+            same_as_relay = bool(
+                asset.ref and not asset.ref.account and asset.ref.message_id == message_id
+                and same_chat_identity(asset.ref.chat_id, relay))
+            if 0 < message_id < 2**31 and not same_as_relay:
                 if pinned in (None, message_id):
                     return receipt
                 break

@@ -15,10 +15,10 @@ from telethon import errors, types, utils
 
 from ..assets_api import CacheDirLocator
 from ..frames import video_timeline_ms
-from ..intake import Asset, forward_key, raw_chat_id, resend_key
+from ..intake import Asset, forward_key, resend_key, same_chat_identity
 from ..media_preview.retention import cache_files, try_cache_lock
 from ..media_preview.original import OriginalContent, OriginalDamaged, OriginalEvidenceConflict, expected_original
-from ..topics import Source
+from ..topics import Source, asset_chat_key, source_chat_key
 from .protection import media_rejection
 from .runtime import SourceDenied, resolve_source, source_topic, user_id
 from ..playback_trace import record
@@ -77,7 +77,8 @@ def configured_account(value):
 
 
 def allowed_source_chats(registry):
-    return {raw_chat_id(source.peer) for source in registry.all() if user_id(source.account) is not None}
+    return {source_chat_key(source.kind, source.forum, source.peer)
+            for source in registry.all() if user_id(source.account) is not None}
 
 
 def original_target(store, registry, relay, asset_id, *, verified=None):
@@ -92,7 +93,8 @@ def _copy_document_id(asset, receipt):
     if receipt.lane != 'forward' or not receipt.ticket:
         return None
     identity = copy_identity(receipt.ticket)
-    if not identity or not asset.ref or identity[:2] != (asset.ref.chat_id, asset.ref.message_id):
+    if (not identity or not asset.ref or identity[1] != asset.ref.message_id
+            or not same_chat_identity(identity[0], asset.ref.chat_id, asset.ref.account)):
         raise CacheConflict('独立副本票据与登记来源不符。')
     return identity[3]
 
@@ -101,7 +103,11 @@ def _target(store, registry, relay, asset_id, verified, *, preview):
     relay = utils.resolve_id(relay_channel(relay))[0]
     if not isinstance(asset_id, UUID) or (asset := store.asset(asset_id)) is None or asset.trashed:
         raise LookupError('没有这条已登记素材。')
-    source = next((source for source in registry.all() if asset.ref and raw_chat_id(source.peer) == asset.ref.chat_id
+    if asset.source_conflict:
+        raise SourceDenied('该消息的历史来源聊天类型存在冲突，请先在素材库核实并移除后再处理。')
+    key = asset_chat_key(asset.ref.chat_id, asset.ref.account) if asset.ref else None
+    source = next((source for source in registry.all() if asset.ref
+                   and source_chat_key(source.kind, source.forum, source.peer) == key
                    and (source.topic_id in (None,'all') or source.topic_id==str(asset.ref.topic_id))), None)
     if asset.origin == 'source' and (source is None or user_id(source.account) is None):
         raise SourceDenied('该素材的来源没有有效的账号绑定。')
@@ -116,7 +122,8 @@ def _target(store, registry, relay, asset_id, verified, *, preview):
     for receipt in receipts:
         if (receipt.asset_id == asset.id and receipt.status == 'sent' and receipt.relay and
                 receipt.relay[0] == relay and 0 < receipt.relay[1] < 2**31 and pinned in (None, receipt.relay[1]) and
-                (not asset.ref or receipt.relay != (asset.ref.chat_id, asset.ref.message_id))):
+                (not asset.ref or asset.ref.account
+                 or receipt.relay != (asset.ref.chat_id, asset.ref.message_id))):
             return OriginalTarget(asset, receipt.relay[1], source.account if source else None,
                                   copy_document_id=_copy_document_id(asset, receipt))
     if verified:
@@ -158,7 +165,7 @@ def _source_preview(store, registry, asset, receipts):
     ref = asset.ref
     if not ref or not 0 < ref.message_id < 2**31 or not asset.media.size_bytes:
         raise CacheConflict('中转未确认，来源消息编号或视频大小缺失，无法核验。')
-    keys = {'forward': forward_key(ref, asset.generation), 'resend': resend_key(ref)}
+    keys = {'forward': forward_key(ref, asset.generation), 'resend': resend_key(ref, asset.generation)}
     attempts = [r for r in receipts if r.asset_id == asset.id and keys.get(r.lane) == r.key]
     if any(r.status == 'content_protected' for r in attempts):
         raise ProtectedOriginal('来源视频受内容保护，不能预览。')
@@ -182,7 +189,8 @@ def _source_preview(store, registry, asset, receipts):
         raise CacheConflict('中转未确认，缺少采集时的来源、账号和话题快照。')
     scope = snapshot.get('intake_scope') or {}
     if (not source or not user_id(source.account) or (source.peer, source.account) != (row['source_peer'], row['account'])
-            or raw_chat_id(source.peer) != ref.chat_id or source.topic_id not in (None, 'all', str(ref.topic_id))
+            or source_chat_key(source.kind, source.forum, source.peer) != asset_chat_key(ref.chat_id, ref.account)
+            or source.topic_id not in (None, 'all', str(ref.topic_id))
             or any(snapshot.get(k) != getattr(source, k) for k in ('id', 'peer', 'account', 'kind', 'forum', 'topic_id'))
             or scope.get('topic') not in (None, ref.topic_id)):
         raise SourceDenied('中转未确认，来源、话题或账号绑定与采集快照不符。')
@@ -224,7 +232,8 @@ async def preview_document(tg, relay, target, *, bot=False):
 
 
 def require_distinct_relay(registry, relay):
-    if any(raw_chat_id(source.peer) == relay for source in registry.all()):
+    if any(source_chat_key(source.kind, source.forum, source.peer) == int(relay)
+           for source in registry.all()):
         raise SourceDenied('中转频道与已配置来源重叠，不能作为原片读取目标。')
 
 

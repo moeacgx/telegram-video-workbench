@@ -1,6 +1,7 @@
 const prefix='/api/telegram';
 const maxMessageId=2_147_483_647;
-export const intakeLimit=100;
+export const listenChangedEvent='wvb-listen-changed';
+function announceListenChanged(){if(typeof window!=='undefined')window.dispatchEvent(new Event(listenChangedEvent));}
 export function batchUrl(job:IntakeJob){return '#/library?'+new URLSearchParams({batch:job.id,source:job.source})}
 export function retryIds(job:IntakeJob){
   if(!['failed','finished'].includes(job.state))return [];
@@ -9,6 +10,11 @@ export function retryIds(job:IntakeJob){
 }
 export type ManagedSource={id:string;account:string;name:string;peer:string;revision:number;topic?:string|null;topicName?:string|null;kind?:string;forum?:boolean};
 export type DialogChoice={peer:string;name:string;kind:string;forum:boolean;username?:string;canPost?:boolean;applicationRevision?:number;topics?:{id:string;name:string}[]};
+export type ListenMode='inherit'|'on'|'off';
+export type ListenProgress={chat:string;topic:number;collectCursor:number;listenCursor:number;listenSeeded:boolean;
+  listenInherited?:boolean;
+  sourceAccount?:string;
+  listenMode:ListenMode;effectiveListen:boolean;groupListen:boolean;listenError:string|null;listenCheckedAt:string|null};
 type AccountProfile={account:string;phone:string|null;displayName:string|null;username:string|null};
 export function accountLabel(account:string,profiles:AccountProfile[]=[]){
   if(!account)return '未绑定账号';
@@ -23,6 +29,12 @@ export const sourceApi={
   resolve:(account:string,peer:string,relay=false,signal?:AbortSignal)=>request<DialogChoice>('/sources/resolve?'+new URLSearchParams({account,peer,relay:String(relay)}),signal),
   save:(data:Omit<ManagedSource,'id'>&{relay:string;applicationRevision:number})=>request<{id:string}>('/sources',undefined,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),
   jobs:(source='',topic='',state='')=>{const q=new URLSearchParams();if(source)q.set('source',source);if(topic)q.set('topic',topic);if(state)q.set('state',state);return request<{ids:string[];lastSent:number|null}>('/jobs'+(q.size?'?'+q:''))},
+  progress:(source:string,topic:string|undefined,signal?:AbortSignal)=>request<ListenProgress>('/listen/progress?'+new URLSearchParams({source,...(topic?{topic}: {})}),signal),
+  chatListen:(source:string,signal?:AbortSignal)=>request<{chat:string;group:ListenProgress;topics:Record<string,ListenProgress>}>('/listen/topics?'+new URLSearchParams({source}),signal),
+  listenOverview:(signal?:AbortSignal)=>request<{sources:Record<string,ListenProgress>;chats?:Record<string,{groupListen:boolean;overrides:number}>}>('/listen/overview',signal),
+  setGroupListen:async(peer:string,enabled:boolean,account?:string)=>{const value=await request<ListenProgress>('/listen/group',undefined,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({peer,enabled,account})});announceListenChanged();return value},
+  setTopicListen:async(peer:string,topic:number,mode:ListenMode,account?:string)=>{const value=await request<ListenProgress>('/listen/topic',undefined,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({peer,topic,mode,account})});announceListenChanged();return value},
+  followGroup:async(peer:string,account?:string)=>{const value=await request<{updated:number;group:ListenProgress}>('/listen/follow-group',undefined,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({peer,account})});announceListenChanged();return value},
 };
 
 export type RangeFields={first:string;last:string;start:string;end:string};
@@ -32,10 +44,11 @@ type HistoryQuery=HistoryRange&{source:string;topic?:string};
 type HistoryMedia={kind:'video'|'photo'|'document';file_name:string|null;size_bytes:number|null;duration_ms:number|null;caption:string|null};
 export type HistoryItem={messageId:number;date:string;media:HistoryMedia;topicId:number|null;albumGroupId:string|null;albumCaption?:string|null;thumbnailKey?:string;removed?:boolean};
 export type HistoryScan={messages:number;videos:number;media?:number;first:number|null;last:number|null;complete:boolean};
-type HistoryPage={source:string;topic?:string;items:HistoryItem[];next:number|null;scan?:HistoryScan};
+type HistoryPage={source:string;topic?:string;binding?:string;items:HistoryItem[];next:number|null;scan?:HistoryScan};
 
-export type IntakeJob={id:string;source:string;ids:number[];state:'queued'|'claimed'|'needs_reconcile'|'failed'|'finished';error:string|null;
-  results:{messageId:number;status:string;receipt:string|null;error:string|null}[];receipts:string[];scope?:IntakeScope|null;paused?:number[]};
+export type IntakeJob={id:string;source:string;ids:number[];state:'queued'|'claimed'|'needs_reconcile'|'failed'|'finished';error:string|null;autoListen?:boolean;
+  results:{messageId:number;status:string;receipt:string|null;error:string|null}[];receipts:string[];scope?:IntakeScope|null;paused?:number[];
+  binding?:string};
 export type RelayCheck={last_message_id:number;checked_at:string|null;next_check_at:string;error:string|null};
 export type RelayIssue={chat_id:number;message_id:number;state:string;error:string};
 type PrivateGap={id:string;possible_from:string|null;through_at:string;state:'needs_resubmit'};
@@ -159,6 +172,7 @@ export async function readHistory(query:HistoryQuery,before:number|null,signal?:
     (item.thumbnailKey!==undefined&&(typeof item.thumbnailKey!=='string'||! /^[\w-]{32}$/.test(item.thumbnailKey)))||
     (item.albumGroupId!==null&&(typeof item.albumGroupId!=='string'||! /^-?\d+$/.test(item.albumGroupId)))))throw Error('历史消息或相册身份无效，请重新读取。');
   if(query.topic&&page.topic!==query.topic)throw Error('服务端未确认所选话题，本页未应用。请重新读取。');
+  if(page.binding!==undefined&&!/^[0-9a-f]{64}$/.test(page.binding))throw Error('来源绑定版本无效，请重新读取历史。');
   if(page.next!==null&&(!messageId(page.next)||(before!==null&&page.next>=before)))throw Error('服务器返回了无效的历史游标。');
   if(page.next!==null&&((query.first!==undefined&&page.next<query.first)||(query.last!==undefined&&page.next>query.last)))throw Error('历史游标超出已应用消息范围，请重新读取。');
   return page;
@@ -173,17 +187,18 @@ function checkJob(job:IntakeJob){
 }
 
 export type RecollectPreview={removed:number[];unknown:number[];proof:string};
-export async function previewIntake(source:string,ids:number[],scope:IntakeScope,signal:AbortSignal){
-  const result=await request<RecollectPreview>('/jobs/preview',signal,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,ids,scope})});
-  if(!Array.isArray(result.removed)||!Array.isArray(result.unknown)||result.removed.some(id=>!ids.includes(id))||
-    result.unknown.some(id=>!result.removed.includes(id))||(result.removed.length&&!/^\d{10}:[a-f0-9]{64}$/.test(result.proof)))throw Error('重采预检结果无效，请重新选择。');
+export async function previewIntake(source:string,ids:number[],scope:IntakeScope,signal:AbortSignal,binding?:string){
+  const result=await request<RecollectPreview>('/jobs/preview',signal,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,ids,scope,binding})});
+  const wanted=new Set(ids),removed=new Set(result.removed);
+  if(!Array.isArray(result.removed)||!Array.isArray(result.unknown)||result.removed.some(id=>!wanted.has(id))||
+    result.unknown.some(id=>!removed.has(id))||(result.removed.length&&!/^\d{10}:[a-f0-9]{64}$/.test(result.proof)))throw Error('重采预检结果无效，请重新选择。');
   return result.removed.length?result:null;
 }
 
-export async function enqueueIntake(source:string,selected:number[],scope?:IntakeScope,proof?:string){
+export async function enqueueIntake(source:string,selected:number[],scope?:IntakeScope,proof?:string,binding?:string){
   const ids=[...new Set(selected)].sort((a,b)=>a-b);
-  if(!ids.length||ids.length>intakeLimit||ids.some(id=>!messageId(id)))throw Error('请选择 1 至 100 条有效视频消息。');
-  const job=checkJob(await request<IntakeJob>('/jobs',undefined,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,ids,scope,proof})}));
+  if(!ids.length||ids.some(id=>!messageId(id)))throw Error('请选择至少 1 条有效视频消息。');
+  const job=checkJob(await request<IntakeJob>('/jobs',undefined,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,ids,scope,proof,binding})}));
   if(job.source!==source||job.ids.length!==ids.length||job.ids.some((id,index)=>id!==ids[index])){
     throw new TelegramIntakeError('返回的任务与本次选择不符。',null);
   }

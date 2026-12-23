@@ -1,4 +1,15 @@
 .history-selection-bar{padding:10px 0;border-block:1px solid var(--line)}
+.listen-progress-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink-2)}
+.listen-progress-bar .button{min-height:32px;height:auto;padding:2px 8px}
+.listen-progress-bar .listen-state{font-weight:600;color:var(--ink)}
+.topic-listen-panel{margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);font-size:12px}
+.topic-listen-panel>summary{cursor:pointer;font-weight:600;color:var(--ink)}
+.topic-listen-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0;color:var(--ink-2)}
+.topic-listen-actions .button,.topic-listen-row .button{min-height:30px;height:auto;padding:2px 8px}
+.topic-listen-list{list-style:none;padding:0;margin:0;display:grid;gap:8px;max-height:320px;overflow:auto}
+.topic-listen-row{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);color:var(--ink-2)}
+.topic-listen-row strong{color:var(--ink)}
+.history-group.is-focused .history-pick{outline:2px solid var(--primary);outline-offset:-3px;border-radius:8px}
 .history-selection-bar>small{margin-right:auto}
 .history-pane{max-height:470px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:3px}
 .history-albums{align-items:start;list-style:none;margin:0}

@@ -38,7 +38,7 @@ docker compose --env-file server/.env -f server/compose.yaml ps -a
 | `WVB_TELEGRAM_BOT_INTERNAL_TOKEN` | API 和 Bot 持有，只允许 Bot 心跳。私聊收片和中转更新仍通过 Bot 的数据库角色写入 |
 | `WVB_TELEGRAM_ACCOUNT_ID` | 中转历史核对账号，也是原片「自动」中的用户回退账号。来源采集按 `WVB_SOURCES` 的各来源绑定账号执行 |
 | `WVB_TELEGRAM_RELAY` | 中转频道的 `-100…` 标记 ID |
-| `WVB_SOURCES` | 来源 JSON 数组，包含 `id`、`name`、`kind`、`peer`、`account`（如 `user:<ID>`）。论坛超级群组设 `forum:true`，可读取原片且允许复制的来源按需设 `allowCopy:true` |
+| `WVB_SOURCES` | 来源 JSON 数组，包含 `id`、`name`、`kind`、`peer`、`account`（如 `user:<ID>`）。`peer` 须使用负数标记 ID（普通群 `-群ID`，超级群/频道 `-100…`）；论坛超级群组设 `forum:true`，可读取原片且允许复制的来源按需设 `allowCopy:true` |
 | `WVB_TELEGRAM_BOT_TOKEN`, `WVB_TELEGRAM_BOT_SENDERS` | Bot token 和逗号分隔的私聊发送者 ID 白名单 |
 | `WVB_SITE_METADATA_TOKEN`, `WVB_BUNNY_DIRECTORY_ACCESS_KEY` | 只交给 API，分别用于读取站点目录和管理 Bunny 目录 |
 | `WVB_SITE_SCRIPT_TOKEN`, `WVB_BUNNY_ACCESS_KEY`, `WVB_R2_ACCOUNT`, `WVB_R2_KEY_ID`, `WVB_R2_SECRET_KEY` | 只交给发布进程。R2 凭据仅授予本部署使用的桶权限 |
@@ -89,7 +89,7 @@ GRANT UPDATE ON drafts, asset_field_sets, asset_fields TO wvb_api;
 GRANT UPDATE (account_key, key_version, nonce, ciphertext, updated_at) ON account_sessions TO wvb_api;
 GRANT UPDATE (sha256) ON attachments TO wvb_api;
 GRANT UPDATE (collection_id) ON bunny_person_collections TO wvb_api;
-GRANT UPDATE (state, lease_token, lease_until, results, error, available_at) ON telegram_intake_jobs TO wvb_api;
+GRANT UPDATE (state, lease_token, lease_until, results, error, available_at, source_snapshot) ON telegram_intake_jobs TO wvb_api;
 GRANT UPDATE (state, attempts, available_at, error) ON telegram_original_jobs TO wvb_api;
 GRANT UPDATE (trashed_at, cleanup_revision) ON intake_assets TO wvb_api;
 GRANT UPDATE (next_check_at) ON telegram_relay_progress TO wvb_api;
@@ -110,9 +110,14 @@ GRANT UPDATE (title, revision, state, queued, error, updated_at) ON asset_titles
 -- 用户会话只读，Agent 负责处理来源任务、原片和中转历史。
 GRANT SELECT (account_key, kind, key_version, nonce, ciphertext) ON account_sessions TO wvb_agent;
 GRANT SELECT ON telegram_intake_jobs, telegram_agent_accounts, telegram_original_jobs, telegram_relay_progress TO wvb_agent;
+GRANT INSERT ON telegram_intake_jobs TO wvb_agent;
+GRANT SELECT, INSERT, UPDATE ON telegram_listen_progress TO wvb_api, wvb_agent;
+GRANT SELECT, INSERT, UPDATE ON telegram_flood_waits TO wvb_api, wvb_agent;
+GRANT REFERENCES ON telegram_listen_progress TO wvb_publish;
+GRANT REFERENCES ON telegram_flood_waits TO wvb_publish;
 GRANT INSERT ON telegram_agent_accounts, telegram_relay_progress TO wvb_agent;
 GRANT UPDATE (claimable_until) ON telegram_agent_accounts TO wvb_agent;
-GRANT UPDATE (state, lease_token, lease_until, error, results) ON telegram_intake_jobs TO wvb_agent;
+GRANT UPDATE (state, lease_token, lease_until, error, results, source_snapshot) ON telegram_intake_jobs TO wvb_agent;
 GRANT UPDATE (state, lease_token, lease_until, attempts, verified, error, available_at) ON telegram_original_jobs TO wvb_agent;
 GRANT UPDATE (last_message_id, checked_at, next_check_at, error) ON telegram_relay_progress TO wvb_agent;
 -- Agent 从中转历史核实替换副本，重新排队等待 Bot 写入标题。
@@ -133,6 +138,7 @@ GRANT UPDATE (synced_revision, state, queued, attempt, error, updated_at) ON ass
 -- 两种工作进程都登记收片并归并回执。0009 的触发器以写回执者身份加入原片队列。
 GRANT SELECT, INSERT ON intake_assets, intake_receipts, telegram_intake_events TO wvb_agent, wvb_bot;
 GRANT UPDATE (source_topic_id, album_group_id, album_index, album_size) ON intake_assets TO wvb_agent, wvb_bot;
+GRANT UPDATE (source_account) ON intake_assets TO wvb_agent;
 GRANT UPDATE (status, relay_chat_id, relay_message_id, error, ticket, updated_at, attempt_started)
   ON intake_receipts TO wvb_agent, wvb_bot;
 GRANT DELETE ON intake_receipts TO wvb_agent, wvb_bot;

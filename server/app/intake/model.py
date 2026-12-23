@@ -57,12 +57,32 @@ class SourceRef:
     chat_id: int
     message_id: int
     topic_id: int | None = None
+    account: str | None = None
 
     def __post_init__(self) -> None:
         _positive('来源群 ID', self.chat_id)
         _positive('来源消息 ID', self.message_id)
         if self.topic_id is not None:
             _positive('话题 ID', self.topic_id)
+        if self.account is not None and (not isinstance(self.account, str) or not self.account):
+            raise ValueError('来源账号须为非空字符串')
+
+
+def chat_aliases(chat_id: int) -> tuple[int, ...]:
+    """Legacy prefix-stripped ordinary-group ids stored in old copy tickets."""
+    values = [int(chat_id)]
+    text = str(chat_id)
+    if text.startswith('100') and len(text) > 3:
+        values.append(int(text[3:]))
+    return tuple(values)
+
+
+def same_chat_identity(left: int, right: int, account: str | None = None) -> bool:
+    if left == right:
+        return True
+    if not account:
+        return False
+    return right in chat_aliases(left) or left in chat_aliases(right)
 
 
 @dataclass(frozen=True)
@@ -111,6 +131,7 @@ class SourcePolicy:
     account: str | None = None
     kind: SourceKind = 'channel'
     topic_id: int | None = None
+    ordinary_group: bool = False
 
     def __post_init__(self) -> None:
         _positive('来源群 ID', self.chat_id)
@@ -206,6 +227,7 @@ class Asset:
     album: Album | None = None
     trashed: bool = False
     generation: int = 0
+    source_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -270,12 +292,27 @@ class Registered:
 # 键的形式与 migrations/0003_intake.sql 里的 CHECK 一致：前缀 + 2..4 段数字 + 可选车道后缀。
 
 def forward_key(ref: SourceRef, generation: int = 0) -> str:
+    account = ''
+    if ref.account:
+        digits = ref.account.split(':', 1)[-1]
+        if not digits.isascii() or not digits.isdecimal():
+            raise ValueError('来源账号格式无效')
+        account = f':{int(digits)}'
     suffix = f':{generation}' if generation else ''
-    return f'src:{ref.chat_id}:{ref.message_id}{suffix}:fwd'
+    prefix = 'srcacct' if ref.account else 'src'
+    return f'{prefix}:{ref.chat_id}:{ref.message_id}{account}{suffix}:fwd'
 
 
-def resend_key(ref: SourceRef) -> str:
-    return f'src:{ref.chat_id}:{ref.message_id}:resend'
+def resend_key(ref: SourceRef, generation: int = 0) -> str:
+    account = ''
+    if ref.account:
+        digits = ref.account.split(':', 1)[-1]
+        if not digits.isascii() or not digits.isdecimal():
+            raise ValueError('来源账号格式无效')
+        account = f':{int(digits)}'
+    suffix = f':{generation}' if generation else ''
+    prefix = 'srcacct' if ref.account else 'src'
+    return f'{prefix}:{ref.chat_id}:{ref.message_id}{account}{suffix}:resend'
 
 
 def dm_key(bot: BotRef) -> str:

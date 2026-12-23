@@ -11,6 +11,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 
+from ..topics import asset_chat_key
 from .model import Asset, BotRef, Lane, NewAsset, Receipt, Registered, RelayEvent, SourceRef, Status, relay_key
 from .store import (
     OPEN, SEND_LANES, AssetPage, AssetQuery, IntakeConflict, ListedAsset, _parse_cursor, check_settle, observed_asset,
@@ -21,7 +22,7 @@ class MemoryIntakeStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()  # 一把锁 = 一个事务
         self._assets: dict[uuid.UUID, Asset] = {}
-        self._by_source: dict[tuple[int, int], uuid.UUID] = {}      # intake_assets_source_message
+        self._by_source: dict[tuple[int, int, str], uuid.UUID] = {}      # intake_assets_source_message
         self._by_bot: dict[tuple[int, int, int], uuid.UUID] = {}    # intake_bot_messages_identity
         self._receipts: dict[uuid.UUID, Receipt] = {}
         self._by_key: dict[str, uuid.UUID] = {}                     # intake_receipts_key
@@ -58,13 +59,27 @@ class MemoryIntakeStore:
             return self._insert(Receipt(uuid.uuid4(), asset_id, 'titlecopy', key, 'pending',
                                         ticket=ticket, attempt_started=True))
 
-    def album(self, chat_id: int, group_id: int) -> list[Asset]:
+    def album(self, chat_id: int, group_id: int, account: str | None = None) -> list[Asset]:
         with self._lock:
             members = [a for a in self._assets.values()
-                       if a.ref and a.album and a.ref.chat_id == chat_id and a.album.group_id == group_id]
+                       if a.ref and a.album and a.ref.chat_id == chat_id
+                       and a.album.group_id == group_id
+                       and (a.ref.account or '') == (account or '')]
             ordered = sorted(members, key=lambda a: a.ref.message_id)
             return [replace(a, album=replace(a.album, index=i, size=a.album.size if (a.album.size or 0) >= i else None))
                     for i, a in enumerate(ordered, 1)]
+
+    def album_groups(self, chat_id: int, account: str | None, message_ids) -> dict[int, int]:
+        wanted = {int(value) for value in message_ids}
+        with self._lock:
+            return {
+                a.ref.message_id: int(a.album.group_id)
+                for a in self._assets.values()
+                if a.ref is not None and a.album is not None
+                and a.ref.chat_id == chat_id
+                and (a.ref.account or '') == (account or '')
+                and a.ref.message_id in wanted
+            }
 
     def list_assets(self, query: AssetQuery) -> AssetPage:
         with self._lock:
@@ -73,22 +88,54 @@ class MemoryIntakeStore:
                       if query.received_from is None or (a.media.kind=='video' and query.received_from<=self._born[a.id][1]<query.received_until)
                       if query.search.casefold() in f'{a.media.file_name or ""} {a.media.caption or ""}'.casefold()
                       and (query.receipts is None or any(r.id in query.receipts and r.status=='sent' for r in self.receipts(a.id)))
-                      and (query.chats is None or (a.ref is not None and a.ref.chat_id in query.chats))
+                      and (query.chats is None or (a.ref is not None
+                           and asset_chat_key(a.ref.chat_id, a.ref.account) in query.chats))
                       and (query.topic_id is None or (a.ref is not None and a.ref.topic_id == query.topic_id))]
-            first: dict[tuple[int, int], int] = {}
+            first: dict[tuple[int, str, int], int] = {}
+            first_born: dict[tuple[int, str, int], datetime] = {}
             for a in assets:
                 if a.album is not None:
-                    key = (a.ref.chat_id, a.album.group_id)
-                    first[key] = min(first.get(key, self._born[a.id][0]), self._born[a.id][0])
+                    key = (a.ref.chat_id, a.ref.account or '', a.album.group_id)
+                    first[key] = min(first.get(key, a.ref.message_id), a.ref.message_id)
+                    first_born[key] = min(first_born.get(key, self._born[a.id][1]), self._born[a.id][1])
 
-            def key(a: Asset) -> tuple[int, int, str]:
-                sort_at = first[(a.ref.chat_id, a.album.group_id)] if a.album else self._born[a.id][0]
-                return sort_at, -(a.ref.message_id if a.album else 0), str(a.id)
+            parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
+            publication = query.chats is not None and len(query.chats) == 1
+            if publication:
+                publication = len({
+                    (a.ref.account or '') if a.ref is not None else ''
+                    for a in assets
+                }) <= 1
+            if parsed_cursor is not None:
+                publication = parsed_cursor[0] == '1'
+
+            def key(a: Asset) -> tuple[int, int, int, int, str]:
+                album_key = a.album.group_id if a.album is not None else 0
+                if publication:
+                    if a.ref is not None:
+                        sort_kind = 1
+                        sort_value = (first[(a.ref.chat_id, a.ref.account or '', a.album.group_id)]
+                                      if a.album else a.ref.message_id)
+                        rank = -a.ref.message_id if a.album else 0
+                    else:
+                        sort_kind = 0
+                        sort_value = int(self._born[a.id][1].timestamp() * 1_000_000)
+                        rank = 0
+                else:
+                    sort_kind = 0
+                    if a.album is not None and a.ref is not None:
+                        sort_at = first_born[(a.ref.chat_id, a.ref.account or '', a.album.group_id)]
+                        sort_value = int(sort_at.timestamp() * 1_000_000)
+                        rank = -a.ref.message_id
+                    else:
+                        sort_value = int(self._born[a.id][1].timestamp() * 1_000_000)
+                        rank = 0
+                return sort_kind, sort_value, album_key, rank, str(a.id)
 
             ranked = sorted(assets, key=key, reverse=True)
-            if query.cursor is not None:
-                sort_at, rank, last = _parse_cursor(query.cursor)
-                bound = (int(sort_at), int(rank), last)
+            if parsed_cursor is not None:
+                _, sort_kind, sort_value, sort_album, rank, last = parsed_cursor
+                bound = (int(sort_kind), int(sort_value), int(sort_album), int(rank), last)
                 ranked = [a for a in ranked if key(a) < bound]
             page = ranked[:query.limit]
             items = []
@@ -98,15 +145,18 @@ class MemoryIntakeStore:
                 sent = [r for r in mine if r.status == 'sent']
                 delivery = sent[0] if sent else (mine[-1] if mine else None)
                 if a.album:
-                    group = (a.ref.chat_id, a.album.group_id)
+                    group = (a.ref.chat_id, a.ref.account or '', a.album.group_id)
                     if group not in album_members:
-                        album_members[group] = {member.id: member for member in self.album(*group)}
+                        album_members[group] = {
+                            member.id: member
+                            for member in self.album(a.ref.chat_id, a.album.group_id, a.ref.account)
+                        }
                     a = album_members[group][a.id]
                 items.append(ListedAsset(a, delivery, self._born[a.id][1]))
             nxt = None
             if len(ranked) > query.limit and page:
-                s, r, i = key(page[-1])
-                nxt = f'{s}|{r}|{i}'
+                k, s, album_key, r, i = key(page[-1])
+                nxt = f'{"1" if publication else "0"}|{k}|{s}|{album_key}|{r}|{i}'
             return AssetPage(items, nxt, len(assets))
 
     @property
@@ -121,7 +171,8 @@ class MemoryIntakeStore:
     def _fill(self, asset: Asset, new: NewAsset) -> Asset:
         ref = asset.ref
         if ref is not None and ref.topic_id is None and new.ref is not None and new.ref.topic_id is not None:
-            ref = SourceRef(ref.chat_id, ref.message_id, new.ref.topic_id)
+            ref = SourceRef(ref.chat_id, ref.message_id, new.ref.topic_id,
+                            account=ref.account or (new.ref.account if new.ref else None))
         album = asset.album if asset.album is not None else new.album
         media = asset.media
         if not media.caption and new.media.caption:
@@ -145,7 +196,7 @@ class MemoryIntakeStore:
         if new.bot is not None:
             found = self._by_bot.get((new.bot.bot_id, new.bot.chat_id, new.bot.message_id))
         if found is None and new.ref is not None:
-            found = self._by_source.get((new.ref.chat_id, new.ref.message_id))
+            found = self._by_source.get((new.ref.chat_id, new.ref.message_id, new.ref.account or ''))
         if found is not None:
             asset = self._fill(self._assets[found], new)
             created = False
@@ -154,7 +205,7 @@ class MemoryIntakeStore:
             self._assets[asset.id] = asset
             self._born[asset.id] = (next(self._ticks), datetime.now(UTC))
             if new.ref is not None:
-                self._by_source[(new.ref.chat_id, new.ref.message_id)] = asset.id
+                self._by_source[(new.ref.chat_id, new.ref.message_id, new.ref.account or '')] = asset.id
             created = True
         if new.bot is not None:
             self._link_bot(asset.id, new.bot)
@@ -226,20 +277,43 @@ class MemoryIntakeStore:
                     self._delete(other)
             return self._update(replace(current, status=status, relay=relay,
                                         error=None if error is None else error[:500],
-                                        ticket=ticket if ticket is not None else current.ticket))
+                                        ticket=ticket if ticket is not None else current.ticket,
+                                        attempt_started=False if status == 'absent' else current.attempt_started))
 
-    def claim(self, receipt_id: uuid.UUID) -> Receipt | None:
+    def claim(self, receipt_id: uuid.UUID, *, generation=None, asset_id=None) -> Receipt | None:
         with self._lock:
             current = self._receipts.get(receipt_id)
-            if current is None or self._assets[current.asset_id].trashed:
+            asset = None if current is None else self._assets.get(current.asset_id)
+            allowed_trashed = (asset is not None and asset.trashed and generation is not None
+                               and asset_id is not None and asset.generation == generation
+                               and str(asset.id) == str(asset_id))
+            if current is None or asset is None or (asset.trashed and not allowed_trashed):
                 return None
-            if current.unstarted_forward:
+            if current.unstarted_forward or current.status == 'absent':
                 if any(r.id != current.id and (r.status == 'sent' or r.status in OPEN)
+                       and not r.unstarted_forward
                        for r in self.receipts(current.asset_id)):
                     return None
-            elif current.status != 'absent':
+            else:
                 return None
             return self._update(replace(current, status='pending', error=None, ticket=None, attempt_started=False))
+
+    def settle_unstarted(self, receipt_id: uuid.UUID, status: Status, *, error: str | None = None) -> Receipt | None:
+        with self._lock:
+            current = self._receipts.get(receipt_id)
+            if (current is None or current.status != 'pending' or current.attempt_started
+                    or current.ticket is not None or current.relay is not None):
+                return None
+            return self._update(replace(current, status=status, error=None if error is None else error[:500],
+                                        ticket=None, attempt_started=False))
+
+    def other_delivery(self, asset_id: uuid.UUID, *, exclude: uuid.UUID | None = None) -> Receipt | None:
+        with self._lock:
+            found = [r for r in self.receipts(asset_id)
+                     if r.id != exclude and r.status in ('sent', *OPEN) and not r.unstarted_forward]
+            if not found:
+                return None
+            return next((r for r in found if r.status == 'sent'), found[0])
 
     def start_delivery(self, receipt_ids: list[uuid.UUID], *, ticket: str | None = None,
                        atomic: bool = False, tickets: dict[uuid.UUID, str] | None = None) -> set[uuid.UUID]:

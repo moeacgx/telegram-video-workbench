@@ -9,7 +9,7 @@ import './style.css';
 import {useLibraryCleanup} from './library-cleanup';
 import {clearTelegramThumbnails,TelegramThumbnail} from './telegram-thumbnail';
 import type {LibraryCounts} from './persist';
-import {detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
+import {deleteServerDraft,detectMode,listAssets,listServerDrafts,listSources,loadDraftAssets,loadServerDraft,loadServerTopics,readIntakeStatus,saveServerDraft,slotOf} from './persist';
 import {readSession} from './admin-auth';
 import {useSyncExternalStore} from 'react';
 import {resolveRoute,subscribeRoute,writeRoute} from './app-routes';
@@ -47,7 +47,8 @@ const DELIVERY:Record<string,string>={pending:'投递中',unknown:'结果未知�
 function cardOfAsset(a:ServerAsset):Card{
   const d=a.delivery;
   return {id:a.id,title:a.title,source:a.sourceId??'',sourceName:a.sourceName??ORIGIN_LABEL[a.origin]??'来源不明',kind:a.sourceKind,
-    topicId:a.topicId??undefined,received:a.receivedAt?a.receivedAt.slice(0,10):'',still:'',
+    topicId:a.topicId??undefined,topicName:a.topicName??undefined,messageId:a.messageId??undefined,
+    received:a.receivedAt?a.receivedAt.slice(0,10):'',still:'',
     duration:(a.media.durationMs??0)/1000,real:true,mediaKind:a.media.kind as Card['mediaKind'],
     note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
 }
@@ -60,7 +61,7 @@ function sourceStrip(st:IntakeStatus|null){
     no_accounts:'在线，暂无可领取账号',partial:'在线，部分来源可领取',unavailable:'状态暂不可读'};
   return `素材来自服务器登记的收片（${st.store==='postgres'?'PostgreSQL':'进程内存储'}），已配置来源 ${st.sources.configured} 个 · 采集 Worker ${labels[st.transports.source]??on(st.transports.source)} · Bot ${labels[st.transports.bot]??on(st.transports.bot)} · 话题读取${on(st.transports.topics)}`;
 }
-import {targetForSlot,type DraftTarget as Target} from './persist';
+import {targetForSlot,type DraftTarget as Target,type Slot} from './persist';
 const targetKey=(t:Target)=>slotOf(t.kind==='single'?t.id:null,t.id);
 const resumeKey=`${storageKey}:open-editor`;
 
@@ -103,6 +104,9 @@ function App(){
   const [localGroup,setLocalGroup]=useState('');
   const [localTopic,setLocalTopic]=useState('');
   const [topicState,setTopicState]=useState<TopicState|null>(null);
+  const [assetTopicNames,setAssetTopicNames]=useState<Record<string,{binding:string;names:Record<string,string>}>>({});
+  const [assetTopicTick,setAssetTopicTick]=useState(0);
+  const assetTopicRetry=useRef<{key:string;count:number;failed:string[]}>({key:'',count:0,failed:[]});
   const [attempt,setAttempt]=useState(0);
   const [serverSources,setServerSources]=useState<ServerSource[]>([]);
   const [sourceError,setSourceError]=useState('');
@@ -256,6 +260,69 @@ function App(){
     }
     return ()=>controller.abort();
   },[topicKey,groupId,attempt,server]);
+  const sourceBinding=(source:ServerSource)=>`${source.kind}|${source.peer??''}|${source.account}`;
+  const assetTopicGroupsKey=server&&page==='library'?JSON.stringify([...new Set(assetIds.map(id=>known.get(id)?.asset).filter((a):a is ServerAsset=>!!a&&!!a.topicId&&a.sourceKind==='group'&&!!a.sourceId).map(a=>a.sourceId!))].filter(sourceId=>serverSources.some(s=>s.id===sourceId&&s.topics==='forum')).sort().map(sourceId=>{
+    const source=serverSources.find(s=>s.id===sourceId);
+    return [sourceId,source?sourceBinding(source):''];
+  })):'';
+  useEffect(()=>{
+    if(!formal||!assetTopicGroupsKey)return;
+    const controller=new AbortController();
+    let retry:ReturnType<typeof setTimeout>|undefined;
+    const allPairs=JSON.parse(assetTopicGroupsKey) as [string,string][];
+    const allGroups=allPairs.map(([sourceId])=>sourceId);
+    if(assetTopicRetry.current.key!==assetTopicGroupsKey){
+      assetTopicRetry.current={key:assetTopicGroupsKey,count:0,failed:[]};
+    }
+    const state=assetTopicRetry.current;
+    const groups=state.count>0?state.failed:allGroups;
+    const failed: string[]=[];
+    const load=async()=>{
+      let retryDelay=0;
+      for(const sourceId of groups){
+        if(controller.signal.aborted)return;
+        const binding=allPairs.find(([id])=>id===sourceId)?.[1]??'';
+        try{
+          const result=await loadServerTopics(sourceId,false,controller.signal);
+          if(controller.signal.aborted)return;
+          if(result.status!=='ok'){
+            failed.push(sourceId);
+            if(result.status==='no_permission'||result.status==='no_account'||result.status==='empty'){
+              setAssetTopicNames(previous=>{
+                if(!(sourceId in previous))return previous;
+                const next={...previous};
+                delete next[sourceId];
+                return next;
+              });
+            }
+            if(result.status==='error'||result.status==='rate_limited'){
+              retryDelay=Math.max(retryDelay,result.retryAfter?Math.min(60000,Math.max(4000,result.retryAfter*1000)):4000);
+            }
+            continue;
+          }
+          setAssetTopicNames(previous=>{
+            const names:Record<string,string>={};
+            for(const topic of result.topics)names[topic.id]=topic.name;
+            const current=previous[sourceId];
+            if(current&&current.binding===binding&&JSON.stringify(current.names)===JSON.stringify(names))return previous;
+            return {...previous,[sourceId]:{binding,names}};
+          });
+        }catch{
+          if(!controller.signal.aborted){
+            failed.push(sourceId);
+            retryDelay=Math.max(retryDelay,4000);
+          }
+        }
+      }
+      state.failed=failed;
+      if(retryDelay>0&&failed.length&&state.count<3&&!controller.signal.aborted){
+        state.count+=1;
+        retry=setTimeout(()=>setAssetTopicTick(value=>value+1),retryDelay);
+      }
+    };
+    void load();
+    return ()=>{controller.abort();if(retry)clearTimeout(retry)};
+  },[formal,assetTopicGroupsKey,page,sessionAttempt,assetTopicTick]);
 
   // The server filters by configured source id and stable topic id. A filter change starts a new query and the
   // guard drops whatever the old one still returns; "load more" checks the same key before appending.
@@ -352,8 +419,14 @@ function App(){
     if(it.source!==groupId)return false;
     return !topicId||it.topicId===topicId;
   }).map(it=>sampleCard(it.id));
-  const topicLabel=(sourceId:string,topicId?:string)=>
-    (sourceId===groupId?topics.find(t=>t.id===topicId)?.name:undefined)||(!server?topicName(sourceId,topicId):'')||(topicId?`话题 ${topicId}`:'');
+  const topicLabel=(sourceId:string,topicId?:string)=>{
+    const source=serverSources.find(item=>item.id===sourceId);
+    const bound=source&&source.topicId&&String(source.topicId)===topicId?source.topicName:undefined;
+    const cached=assetTopicNames[sourceId];
+    const live=cached&&source&&cached.binding===sourceBinding(source)?cached.names[topicId??'']:undefined;
+    return (sourceId===groupId?topics.find(t=>t.id===topicId)?.name:undefined)
+      ||live||bound||(!server?topicName(sourceId,topicId):'')||'';
+  };
 
   const ep=draft?.episodes.find(e=>e.id===active)||draft?.episodes[0];
   const number=(id:string)=>(draft?.episodes.findIndex(e=>e.id===id)??-1)+1;
@@ -474,15 +547,83 @@ function App(){
   };
 
   const refreshAssets=()=>setAssetAttempt(n=>n+1);
+  const removeDraft=async()=>{
+    if(!target||busy)return;
+    if(mode?.kind==='server'&&!mode.ok)throw Error(`服务器未就绪（${mode.reason}）：无法删除草稿。`);
+    setBusy(true);setIssue('');setNotice('');
+    const slot=targetKey(target) as Slot;
+    const removedEpisodeIds=draft?.episodes.map(episode=>episode.id)??[];
+    try{
+      if(mode?.kind==='server'){
+        const savedVersion=bases[slot]??serverDrafts.get(slot)?.version??null;
+        if(!draft?.id||savedVersion===null)throw Error('草稿尚未保存或已变化，请重新打开后再删除。');
+        await deleteServerDraft(slot,draft.id,savedVersion);
+      }else{
+        localStorage.removeItem(draftKey(target.kind==='single'?target.id:null));
+        rememberEditor(null);
+      }
+      setServerDrafts(current=>{const next=new Map(current);next.delete(slot);return next});
+      setDrafts(current=>{const next={...current};delete next[slot];return next});
+      setBases(current=>{const next={...current};delete next[slot];return next});
+      dirtyKeys.current.delete(slot);
+      if(removedEpisodeIds.length)setRaw(current=>{const next={...current};removedEpisodeIds.forEach(id=>delete next[id]);return next});
+      setDraft(null);setTarget(null);setDirty(false);
+      setNotice(mode?.kind==='server'?'草稿已删除，素材仍保留在素材库':'本机草稿已删除');
+      if(page==='library'){query.delete('slot');writeRoute('library',query)}else writeRoute('library');
+      refreshAssets();
+    }catch(e){setIssue((e as Error).message);throw e}
+    finally{setBusy(false)}
+  };
   const intakeProps={query,sources:serverSources,sourceError,sourcesLoading,reloadSources:()=>setSourceAttempt(n=>n+1),initialSource:query.get('source')??'',initialTopic:query.get('topic')??'',onAssetsChanged:refreshAssets,
     workerReady:['online','partial'].includes(intake?.transports.source??''),batch:query.get('batch')??''};
-  const localDraftIds=new Set(Object.entries(drafts).filter(([key,d])=>dirtyKeys.current.has(key)||d.episodes.some(e=>raw[e.id])).flatMap(([,d])=>d.episodes.map(ep=>ep.asset)));
+  const localDraftItems=new Map<string,{key:string;label:string}[]>();
+  const dirtyDrafts=Object.entries(drafts).filter(([key,value])=>dirtyKeys.current.has(key)||value.episodes.some(episode=>raw[episode.id]));
+  const draftLabel=(value:Draft)=>`「${value.title.trim()||'未命名作品'}」${value.episodes.length>1?`（合集 ${value.episodes.length} 集）`:''}`;
+  const draftLabelCounts=new Map<string,number>();
+  for(const [,value] of dirtyDrafts){const base=draftLabel(value);draftLabelCounts.set(base,(draftLabelCounts.get(base)??0)+1)}
+  for(const [key,value] of dirtyDrafts){
+    const base=draftLabel(value);
+    const suffix=key.startsWith('collection:')?key.slice(11,19):key.startsWith('single:')?key.slice(7,15):key;
+    const label=(draftLabelCounts.get(base)??0)>1?`${base}（草稿 ${suffix}）`:base;
+    for(const episode of value.episodes){
+      const current=localDraftItems.get(episode.asset)??[];
+      if(!current.some(item=>item.key===key))localDraftItems.set(episode.asset,[...current,{key,label}]);
+    }
+  }
+  const localDraftIds=new Set(localDraftItems.keys());
   const grid=mode?<Library
         counts={currentAssets?.counts} filtered={!!(source||filter.batch||filter.q||filter.received||dimension!=='all')}
-        describe={id=>({id,title:cardOf(id).title,localDraft:localDraftIds.has(id)})} cacheState={id=>known.get(id)?.asset?.cacheState}
-        afterCleanup={(ids,cacheOnly)=>{
+        describe={id=>({id,title:cardOf(id).title,localDraft:localDraftIds.has(id),localDrafts:localDraftItems.get(id)})} cacheState={id=>known.get(id)?.asset?.cacheState}
+        afterCleanup={(ids,effect='removed')=>{
           setPicked(previous=>previous.filter(id=>!ids.includes(id)));
-          if(!cacheOnly){refreshAssets();return}
+          if(effect==='reload'){
+            if(server)void listServerDrafts().then(list=>setServerDrafts(list)).catch(()=>{});
+            refreshAssets();return;
+          }
+          if(effect==='removed'){
+            const removed=new Set(ids);
+            const affectedKeys=new Set(Object.entries(drafts)
+              .filter(([,value])=>value.episodes.some(episode=>removed.has(episode.asset))).map(([key])=>key));
+            if(target&&draft?.episodes.some(episode=>removed.has(episode.asset)))affectedKeys.add(targetKey(target));
+            const removedEpisodeIds=new Set<string>();
+            for(const [key,value] of Object.entries(drafts))if(affectedKeys.has(key))value.episodes.forEach(episode=>removedEpisodeIds.add(episode.id));
+            if(target&&affectedKeys.has(targetKey(target)))draft?.episodes.forEach(episode=>removedEpisodeIds.add(episode.id));
+            if(removedEpisodeIds.size)setRaw(current=>{const next={...current};removedEpisodeIds.forEach(id=>delete next[id]);return next});
+            if(affectedKeys.size){
+              setDrafts(current=>{const next={...current};affectedKeys.forEach(key=>delete next[key]);return next});
+              setServerDrafts(current=>{const next=new Map(current);affectedKeys.forEach(key=>next.delete(key));return next});
+              affectedKeys.forEach(key=>{
+                dirtyKeys.current.delete(key);
+                if(!server)try{localStorage.removeItem(draftKey(key.startsWith('single:')?key.slice(7):null))}catch{/* optional local cleanup */}
+              });
+              if(target&&affectedKeys.has(targetKey(target))){
+                setTarget(null);setDraft(null);setDirty(false);
+                if(page==='library'){query.delete('slot');writeRoute('library',query)}
+              }
+            }
+            if(server)void listServerDrafts().then(list=>setServerDrafts(list)).catch(()=>{});
+            refreshAssets();return;
+          }
           setKnown(previous=>{
             const next=new Map(previous);
             for(const id of ids){
@@ -553,6 +694,7 @@ function App(){
           return updated;
         })}
         publicMode={publicMode} choosePublicMode={next=>{publishChoices.current.set(draft.id,next);setPublicMode(next)}}
+        onDeleteDraft={removeDraft}
         retrySharedSettings={()=>{setSharedSettingsError('');setSharedSettingsAttempt(n=>n+1)}}
         raw={raw} setRaw={setRaw} receive={saved=>{if(!dirty&&!busy)setDraft(old=>old?.id===saved.id?saved:old)}}
         {...{draft,target,server,formal:signedIn,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,setNotice,setIssue,save}}/>}
@@ -561,7 +703,7 @@ function App(){
 }
 
 type LibraryProps={visible:Card[];dimension:Dimension;setDimension:(d:Dimension)=>void;channelId:string;setChannelId:(v:string)=>void;
-  counts?:LibraryCounts;filtered:boolean;afterCleanup:(ids:string[],cacheOnly?:boolean)=>void;
+  counts?:LibraryCounts;filtered:boolean;afterCleanup:(ids:string[],effect?:'removed'|'cache'|'reload')=>void;
   describe:(id:string)=>{id:string;title:string;localDraft:boolean};cacheState:(id:string)=>ServerAsset['cacheState'];
   groupId:string;setGroupId:(v:string)=>void;topicId:string;setTopicId:(v:string)=>void;topics:Topic[];
   topicStatus:'idle'|'loading'|'ready'|TopicFetchStatus;topicError:string;topicStale:boolean;retry:()=>void;hasTopicPicker:boolean;
@@ -644,7 +786,8 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
             <p className="card-meta">{it.sourceName}{it.received&&` · ${it.received}`}</p>
             <div className="card-tags">
               {it.kind==='group'&&<span className="tag group">{it.sourceName}</span>}
-              {it.topicId&&<span className="tag"># {topicLabel(it.source,it.topicId)}</span>}
+              {it.topicId&&<span className="tag"># {topicLabel(it.source,it.topicId)||it.topicName||`话题 ${it.topicId}`}</span>}
+              {it.messageId&&<span className="tag">消息 #{it.messageId}</span>}
               {it.note&&<span className="tag">{it.note}</span>}
               {cache&&<span className="tag">{({ready:'已缓存',missing:'未缓存',queued:'等待下载',claimed:'下载中',failed:'缓存失败',unavailable:'缓存不可读'})[cache]}</span>}
               <AssetTitleStatus value={it.titleSync}/>
@@ -680,6 +823,7 @@ type EditorProps={
   server:boolean;formal:boolean;savedVersion:number|null;
   onQueued:(version:number)=>void;
   onSubmitted:()=>void;
+  onDeleteDraft:()=>Promise<void>|void;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
   updateAssetTitle:(id:string,title:AssetTitleSnapshot,sourceText:string|null)=>void;
   draft:Draft;target:Target;cardOf:(id:string)=>Card;ep:Draft['episodes'][number]|undefined;number:(id:string)=>number;
@@ -691,9 +835,17 @@ type EditorProps={
   setNotice:(s:string)=>void;setIssue:(s:string)=>void;
   save:(draft:Draft)=>Promise<number|undefined>;
 };
-function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
+function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,onDeleteDraft,publicMode,choosePublicMode,cardOf,updateAssetTitle,ep,number,edit,switchTo,moveEpisode,moveFrame,busy:saving,dirty,notice,issue,settings,sharedSettings,sharedSettingsError,retrySharedSettings,setNotice,setIssue,save,raw,setRaw,receive}:EditorProps){
   const single=target.kind==='single';
   const current=ep?cardOf(ep.asset):undefined;
+  const [deleteOpen,setDeleteOpen]=useState(false);
+  const [deleteError,setDeleteError]=useState('');
+  async function confirmDelete(){
+    if(saving)return;
+    setDeleteError('');
+    try{await onDeleteDraft();setDeleteOpen(false)}
+    catch(error){setDeleteError((error as Error).message)}
+  }
   const routes=server?null:summarizeDestination(D,settings);
   const imageSettings=server?sharedSettings:settings;
   const siteDirectory=useSiteDirectory(server);
@@ -900,6 +1052,13 @@ function Editor({draft:D,target,server,formal,savedVersion,onQueued,onSubmitted,
     <footer className="editor-actions">
       {(notice||issue)&&<Feedback notice={issue?'':notice} issue={issue}/>}
       <Button disabled={busy||(!unsaved&&!points.canResave)} onClick={()=>void points.commit(false)}><Save size={15}/>存工作台草稿</Button>
+      {server&&savedVersion!==null&&<Modal open={deleteOpen} onOpenChange={open=>{if(!saving){setDeleteOpen(open);if(open)setDeleteError('')}}} label="删除草稿？" description={`删除服务器上的这份工作台草稿；其中的分集、时间点和截图记录一并删除，素材、已发布记录、站点文件和已上传图片附件不受影响。${dirty||D.episodes.some(episode=>raw[episode.id])?' 当前尚未保存的编辑也会一并丢弃。':''}`}
+        trigger={<Button variant="ghost" disabled={busy}>删除草稿</Button>}>
+        <p>删除后无法恢复。删除的只是当前版本的工作台草稿，素材仍保留在素材库。</p>
+        {(dirty||D.episodes.some(episode=>raw[episode.id]))&&<p className="recollect-warning" role="alert">当前有尚未保存的编辑（分集、时间点或其他资料），删除后这些修改也会丢失。</p>}
+        {deleteError&&<p role="alert" className="recollect-warning">{deleteError}</p>}
+        <footer className="actions"><Button variant="primary" disabled={saving} onClick={()=>void confirmDelete()}>{saving?'正在删除…':'确认删除草稿'}</Button></footer>
+      </Modal>}
       {points.controls}
     </footer>
   </div>;

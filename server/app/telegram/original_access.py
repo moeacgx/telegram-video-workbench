@@ -123,13 +123,16 @@ def classify_read_failure(exc, bot):
 
 
 @contextmanager
-def translate_failures(bot):
+def translate_failures(bot, account=None, db=None):
     try:
         yield
     except (ProtectedOriginal, ChannelFailure):
         raise
     except (AccountBusy, AccountUnavailable, SourceDenied, CacheRejected, LookupError,
             ValueError, errors.RPCError, OSError) as exc:
+        if isinstance(exc, errors.FloodWaitError) and account and account != 'bot':
+            from .listen import record_flood_wait
+            record_flood_wait(account, exc.seconds, db=db)
         converted = classify_read_failure(exc, bot)
         if converted is exc:
             raise
@@ -137,10 +140,10 @@ def translate_failures(bot):
 
 
 @asynccontextmanager
-async def read_telegram(relay, target, verified, channel, open_account, *, offset=None, blocks=None):
+async def read_telegram(relay, target, verified, channel, open_account, *, offset=None, blocks=None, db=None):
     bot = channel == 'bot'
     async with AsyncExitStack() as stack:
-        with translate_failures(bot):
+        with translate_failures(bot, channel, db):
             async with asyncio.timeout(UPSTREAM_TIMEOUT):
                 tg = await stack.enter_async_context(open_account())
                 if target.source is not None and channel != target.source_account:
@@ -155,17 +158,18 @@ async def read_telegram(relay, target, verified, channel, open_account, *, offse
             media = MediaIdentity(document_id, document.size, (document.mime_type or '').lower(), channel)
             chunks = None
             if offset is not None and offset < media.size:
-                chunks = await stack.enter_async_context(aclosing(_read_chunks(tg, document, offset, blocks, bot)))
+                chunks = await stack.enter_async_context(
+                    aclosing(_read_chunks(tg, document, offset, blocks, bot, channel, db)))
         yield media, chunks
 
 
-async def _read_chunks(tg, document, offset, blocks, bot):
+async def _read_chunks(tg, document, offset, blocks, bot, channel=None, db=None):
     options = dict(offset=offset, chunk_size=BLOCK_SIZE, request_size=BLOCK_SIZE)
     remaining = document.size - offset
     if blocks is not None:
         options['limit'] = blocks
         remaining = min(remaining, blocks * BLOCK_SIZE)
-    with translate_failures(bot):
+    with translate_failures(bot, channel, db):
         async with download_original(tg, document, **options) as chunks:
             iterator = aiter(chunks)
             while remaining > 0:
@@ -186,47 +190,80 @@ class OriginalAccess:
         if target.source is not None:
             if choice.mode == 'bot' or (choice.mode == 'user' and choice.account != target.source_account):
                 raise SourceDenied('中转未确认，当前读取通道与采集账号不符，无法预览来源。')
-            return (target.source_account,)
-        if choice.mode == 'user':
-            return (choice.account,)
-        if choice.mode == 'bot':
-            return ('bot',)
-        channels = tuple(dict.fromkeys(channel for channel in
-                                       (self.default_account, target.source_account) if channel))
-        return ('bot', *channels) if self.open_bot else (*channels, 'bot')
+            channels = (target.source_account,)
+        elif choice.mode == 'user':
+            channels = (choice.account,)
+        elif choice.mode == 'bot':
+            channels = ('bot',)
+        else:
+            accounts = tuple(dict.fromkeys(channel for channel in
+                                           (self.default_account, target.source_account) if channel))
+            channels = ('bot', *accounts) if self.open_bot else (*accounts, 'bot')
+        channels = tuple(dict.fromkeys(channel for channel in channels if channel))
+        return channels
+
+    def _split_channels(self, channels):
+        available, blocked = [], []
+        for channel in channels:
+            delay = self._flood_remaining(channel)
+            if delay > 0:
+                blocked.append(delay)
+            else:
+                available.append(channel)
+        return tuple(available), blocked
+
+    @staticmethod
+    def _limited(blocked):
+        if not blocked:
+            return None
+        return ChannelFailure('limited', '原片通道账号正在等待 Telegram 限流恢复。',
+                              retry_after=max(1, int(min(blocked)) + 1))
+
+    def _flood_remaining(self, channel: str) -> float:
+        if not channel or channel == 'bot':
+            return 0.0
+        from .listen import flood_wait_remaining
+        return flood_wait_remaining(channel, db=self.db)
 
     def _open(self, channel, relay, target, verified, offset, blocks):
         if channel != 'bot':
             return read_telegram(relay, target, verified, channel, lambda: self.open_user(self.db, channel),
-                                 offset=offset, blocks=blocks)
+                                 offset=offset, blocks=blocks, db=self.db)
         if self.open_bot is None:
             raise bot_failure('offline')
         return self.open_bot(target, verified, offset=offset, blocks=blocks)
 
     async def metadata(self, channels, relay, target, verified):
         failures = []
-        for index, channel in enumerate(channels):
+        available, blocked = self._split_channels(channels)
+        for index, channel in enumerate(available):
             try:
                 async with self._open(channel, relay, target, verified, None, None) as (media, _):
-                    return media, channels[index:]
+                    return media, available[index:]
             except ChannelFailure as exc:
                 failures.append(exc)
+        if limited := self._limited(blocked):
+            failures.append(limited)
         raise _failure_summary(failures)
 
     async def cache(self, channels, relay, target, verified, fill):
         failures = []
-        for channel in channels:
+        available, blocked = self._split_channels(channels)
+        for channel in available:
             try:
                 return await fill(lambda: self._open(channel, relay, target, verified, 0, None))
             except ChannelFailure as exc:
                 failures.append(exc)
+        if limited := self._limited(blocked):
+            failures.append(limited)
         raise _failure_summary(failures)
 
     @asynccontextmanager
     async def stream(self, channels, relay, target, verified, expected, offset, blocks, prepare):
         failures = []
+        available, blocked = self._split_channels(channels)
         # 先从元数据已通过核验的通道读取，失败时仅在响应开始前尝试同一文档的替代通道。
-        for channel in channels:
+        for channel in available:
             started = False
             try:
                 async with self._open(channel, relay, target, verified, offset, blocks) as (media, chunks):
@@ -240,6 +277,8 @@ class OriginalAccess:
                 if started:
                     raise
                 failures.append(exc)
+        if limited := self._limited(blocked):
+            failures.append(limited)
         raise _failure_summary(failures)
 
 

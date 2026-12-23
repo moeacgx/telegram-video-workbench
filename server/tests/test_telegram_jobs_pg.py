@@ -283,6 +283,9 @@ def test_cleanup_after_failed_preparation_preserves_receipt_and_checks_live_use(
         conn.execute("INSERT INTO episodes (id,draft_id,asset_id,title,position) VALUES (%s,%s,%s,'测试',0)",
                      (uuid4(), work, str(aid)))
         if action == 'remove':
+            preview = _one(conn, auth, cache, Target(id=aid), action, False)
+            assert preview['status'] == 'ready' and '草稿' in preview.get('warning', '')
+        else:
             with pytest.raises(Skip, match='草稿'):
                 _one(conn, auth, cache, Target(id=aid), action, False)
         conn.execute("""INSERT INTO publish_preparations
