@@ -22,7 +22,7 @@ export function matchBunnyTitle(title:string, directory:BunnyDirectory|undefined
   const persons=personMatch.matches;
   const person=personMatch.best;
   // 人物已明确命中时，合集只精确/绑定/包含匹配，不靠编辑距离盲选近似名合集。
-  const rowMatch=matchModels(person?[...candidates,person.name]:candidates,collections,{fuzzy:!person});
+  const rowMatch=matchModels(person?[person.name]:candidates,collections,{fuzzy:!person});
   const rows=rowMatch.matches;
   const ambiguous=personMatch.ambiguous;
   const saved=person&&directory?.mappings[person.id];

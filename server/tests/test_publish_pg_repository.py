@@ -150,8 +150,9 @@ def test_list_versions_keeps_album_draft_unpublished(database):
             conn.execute('INSERT INTO publish_jobs (site, work_id, version, snapshot) VALUES (%s, %s, 1, %s)',
                          (site, work, Jsonb({'key': {'site': site, 'work_id': str(work), 'version': 1},
                                              'title': '作品', **snapshot})))
-            conn.execute("INSERT INTO publish_steps (site, work_id, version, kind, subject, status) "
-                         "VALUES (%s, %s, 1, 'publish', '', 'succeeded')", (site, work))
+            conn.execute("INSERT INTO publish_steps (site, work_id, version, kind, subject, status, receipt) "
+                         "VALUES (%s, %s, 1, 'publish', '', 'succeeded', %s)",
+                         (site, work, Jsonb({'published': True})))
         repo = PostgresPublishStore(conn)
         with repo.atomic(site, album):
             assert repo.list_versions(site, album, before=None, limit=1)[0]['published'] is False

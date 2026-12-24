@@ -118,6 +118,11 @@ test('人物已命中时 Bunny 合集只走精确、绑定或包含匹配', asyn
   assert.equal(contains.target?.id,'col-long');
   const bound=matchBunnyTitle('#小岚',{library:'lib',collections:[{id:'col-bound',name:'小兰'}],mappings:{'p-xiaolan':'col-bound'}},people);
   assert.equal(bound.target?.id,'col-bound');
+  const unrelated=matchBunnyTitle('#小岚 冬日外景',
+    {library:'lib',collections:[{id:'col-winter',name:'冬日外景'}],mappings:{}},people);
+  assert.equal(unrelated.person?.id,'p-xiaolan');
+  assert.equal(unrelated.target,undefined);
+  assert.deepEqual(unrelated.rows,[]);
   const approximate=matchBunnyTitle('胖爷的奇妙旅行 12分钟 冬装',
     {library:'lib',collections:[{id:'col-approx',name:'胖爷奇妙之旅'}],mappings:{}},
     [{id:'p-pang',name:'胖爷奇妙旅行'}]);
