@@ -54,7 +54,7 @@ function compareMatch(a: MatchQuality, b: MatchQuality) {
   return ratio ? ratio : a.distance - b.distance;
 }
 
-function pairMatch(candidate: string, model: string): MatchQuality | undefined {
+function pairMatch(candidate: string, model: string, fuzzy: boolean): MatchQuality | undefined {
   if (!candidate || !model) return undefined;
   const shorter = Math.min(Array.from(candidate).length, Array.from(model).length);
   if (candidate === model) return {tier: 1, numerator: 1, denominator: 1, distance: 0, shorter};
@@ -63,6 +63,8 @@ function pairMatch(candidate: string, model: string): MatchQuality | undefined {
   if (candidate.includes(model) || model.includes(candidate)) {
     return {tier: 2, numerator: shorter, denominator: longer, distance: 0, shorter};
   }
+  // 两字短名只允许精确或包含匹配，避免「小岚」被编辑距离 1 错配成「小兰」。
+  if (!fuzzy || shorter < 3) return undefined;
   const limit = shorter >= 4 ? 2 : 1;
   if (longer - shorter > limit) return undefined;
   const distance = editDistance(candidate, model, limit);
@@ -71,7 +73,8 @@ function pairMatch(candidate: string, model: string): MatchQuality | undefined {
 }
 
 /** 按精确、包含、编辑距离三档依次匹配，只返回最高档的唯一最优或并列候选。 */
-export function matchModels<T extends ModelOption>(candidates: string[], models: T[]): ModelMatch<T> {
+export function matchModels<T extends ModelOption>(candidates: string[], models: T[], options: {fuzzy?: boolean} = {}): ModelMatch<T> {
+  const fuzzy = options.fuzzy !== false;
   const normalized = [...new Set(candidates.map(normalizeModelText).filter(Boolean))];
   if (!normalized.length || !models.length) return {matches: [], ambiguous: false};
   const ranked: {model: T; quality: MatchQuality}[] = [];
@@ -80,7 +83,7 @@ export function matchModels<T extends ModelOption>(candidates: string[], models:
     if (!name) continue;
     let quality: MatchQuality | undefined;
     for (const candidate of normalized) {
-      const next = pairMatch(candidate, name);
+      const next = pairMatch(candidate, name, fuzzy);
       if (next && (!quality || compareMatch(next, quality) < 0)) quality = next;
     }
     if (quality) ranked.push({model, quality});

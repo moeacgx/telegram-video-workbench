@@ -61,6 +61,17 @@ test('单字不参与包含和容错匹配，防止误选', () => {
   assert.equal(matchModels(['蛋'],[{id:'dan',name:'旦'}]).best,undefined);
 });
 
+test('两字短名禁用编辑距离容错，只允许精确或包含匹配', () => {
+  assert.equal(matchModels(['小岚'],[{id:'lan',name:'小兰'}]).best,undefined);
+  assert.equal(matchModels(['小岚'],[{id:'lan',name:'小兰子'}]).best,undefined);
+  assert.equal(matchModels(['小岚'],[{id:'none',name:'小晴'}]).best,undefined);
+  assert.equal(matchModels(['小岚'],[{id:'same',name:'小岚'}]).tier,1);
+  assert.equal(matchModels(['小岚'],[{id:'prefix',name:'小岚KANA'}]).best?.id,'prefix');
+  assert.equal(matchModels(['小岚'],[{id:'prefix',name:'小岚KANA'}]).tier,2);
+  assert.equal(matchModels(['紫蛋儿'],[{id:'fuzzy',name:'紫蛋丹'}]).best?.id,'fuzzy');
+  assert.equal(matchModels(['紫蛋儿'],[{id:'fuzzy',name:'紫蛋丹'}]).tier,3);
+});
+
 test('并列最优或同名歧义时不自动选中', () => {
   const containment=matchModels(['白菜妹'],[{id:'a',name:'白菜妹妹'},{id:'b',name:'白菜妹夫'}]);
   assert.equal(containment.best,undefined);
@@ -92,4 +103,25 @@ test('视频编辑器的 Bunny 人物与合集匹配复用同一套算法', asyn
     [{id:'a',name:'白菜妹妹'},{id:'b',name:'白菜妹夫'}]);
   assert.equal(tie.person,undefined);
   assert.equal(tie.ambiguous,true);
+});
+
+test('人物已命中时 Bunny 合集只走精确、绑定或包含匹配', async () => {
+  const {matchBunnyTitle}=await load('src/bunny.ts');
+  const people=[{id:'p-xiaolan',name:'小岚'}];
+  const wrong=matchBunnyTitle('#小岚',{library:'lib',collections:[{id:'col-lan',name:'小兰'}],mappings:{}},people);
+  assert.equal(wrong.person?.id,'p-xiaolan');
+  assert.equal(wrong.target,undefined);
+  assert.deepEqual(wrong.rows,[]);
+  const exact=matchBunnyTitle('#小岚',{library:'lib',collections:[{id:'col-right',name:'小岚'}],mappings:{}},people);
+  assert.equal(exact.target?.id,'col-right');
+  const contains=matchBunnyTitle('#小岚',{library:'lib',collections:[{id:'col-long',name:'小岚KANA'}],mappings:{}},people);
+  assert.equal(contains.target?.id,'col-long');
+  const bound=matchBunnyTitle('#小岚',{library:'lib',collections:[{id:'col-bound',name:'小兰'}],mappings:{'p-xiaolan':'col-bound'}},people);
+  assert.equal(bound.target?.id,'col-bound');
+  const approximate=matchBunnyTitle('胖爷的奇妙旅行 12分钟 冬装',
+    {library:'lib',collections:[{id:'col-approx',name:'胖爷奇妙之旅'}],mappings:{}},
+    [{id:'p-pang',name:'胖爷奇妙旅行'}]);
+  assert.equal(approximate.person?.id,'p-pang');
+  assert.equal(approximate.target,undefined);
+  assert.deepEqual(approximate.rows,[]);
 });

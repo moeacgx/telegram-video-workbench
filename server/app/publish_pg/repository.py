@@ -201,7 +201,7 @@ class PostgresPublishStore:
     def list_versions(self, site: str, work_id: UUID, *, before: int | None, limit: int) -> list[dict]:
         self._require_work(site, work_id)
         return self.conn.execute('''SELECT j.version, j.snapshot->>'title' AS title, j.confirmed_at,
-            coalesce(s.status = 'succeeded', false) AS published
+            coalesce(s.status = 'succeeded' AND (j.snapshot->'make_public' IS DISTINCT FROM 'false'::jsonb), false) AS published
             FROM publish_jobs AS j LEFT JOIN publish_steps AS s
               ON (s.site, s.work_id, s.version) = (j.site, j.work_id, j.version) AND s.kind = 'publish' AND s.subject = ''
             WHERE j.site = %s AND j.work_id = %s AND (%s::integer IS NULL OR j.version < %s)

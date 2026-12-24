@@ -171,6 +171,13 @@ class AlbumPublication:
 
     def _reconcile(self, snapshot, claim, save, body, digest, receipts):
         phase = claim.checkpoint.get('phase') == SITE_WRITE_PHASES['publish']
+        recorded = claim.checkpoint.get('request_digest')
+        if snapshot.make_public and recorded != digest:
+            # 升级前历史公开相册的请求体不含 status；摘要完全匹配旧格式时按旧请求体重放。
+            legacy = {key: value for key, value in body.items() if key != 'status'}
+            legacy_digest = request_digest(snapshot, claim.step, legacy)
+            if recorded == legacy_digest:
+                body, digest = legacy, legacy_digest
         replayable = (phase and claim.checkpoint.get('request_digest') == digest
                       and replay_authorized(claim))
         if replayable:

@@ -22,12 +22,13 @@ from app.drafts import (
 from app.publish_capability import PublishAccess, PublishCapability, PublishTarget
 from app.publish_executor import PublishExecutor
 from app.publish_jobs import FrozenAlbumSnapshot, JobService, Receipt, Settings as FreezeSettings, SnapshotKey, StepKey, StepState
-from app.publish_jobs.service import SITE_PREFLIGHT_CONTRACT, _graph
+from app.publish_jobs.service import SITE_PREFLIGHT_CONTRACT, _graph, request_digest
 from app.publish_jobs.snapshot import freeze, freeze_album, resolve_album_images, snapshot_images
 from app.publish_media import PublishMedia
 from app.publish_runtime import missing_album_config, missing_config
 from app.publish_api import publish_router
 from app.site_publish.draft import HttpResponse, SiteCapabilities
+from app.site_publish.album import album_body
 from app.site_publish.script import ScriptSiteActions
 from app.config import Settings as AppSettings
 from tests.test_publish_jobs_flow import JsonStore
@@ -388,6 +389,44 @@ def test_album_uncommitted_timeout_can_replay_once_after_recovery(monkeypatch):
     assert status.published is True
     assert status.by_step(publish_step).state.checkpoint.get('site_replayed') is True
     assert len(transport.publishes) == 2  # 原请求 + 一次条件重放
+
+
+def test_legacy_public_album_replays_without_status_in_request_body(monkeypatch):
+    transport = AlbumSiteTransport()
+    transport.fail_before_store = True
+    executor, jobs, store, snapshot, _ = album_executor(monkeypatch, transport)
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    state = jobs.status(snapshot.key).by_step(publish_step).state
+    legacy = album_body(snapshot)
+    assert legacy.pop('status') == 'published'
+    legacy_digest = request_digest(snapshot, publish_step, legacy)
+    store.put(snapshot.key, state.model_copy(update={
+        'checkpoint': {**state.checkpoint, 'request_digest': legacy_digest}, 'retry_at': None}))
+    jobs.request_recovery(snapshot.key, publish_step)
+    assert jobs.status(snapshot.key).by_step(publish_step).state.checkpoint.get('site_replay_requested') is True
+    transport.fail_before_store = False
+    drain(executor, snapshot.key)
+    status = jobs.status(snapshot.key)
+    assert status.published is True
+    assert len(transport.publishes) == 2
+    assert transport.publishes[0].get('status') == 'published'
+    assert 'status' not in transport.publishes[1]
+
+
+def test_album_reconcile_does_not_replay_unmatched_digest(monkeypatch):
+    transport = AlbumSiteTransport()
+    transport.fail_before_store = True
+    executor, jobs, store, snapshot, _ = album_executor(monkeypatch, transport)
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    state = jobs.status(snapshot.key).by_step(publish_step).state
+    store.put(snapshot.key, state.model_copy(update={
+        'checkpoint': {**state.checkpoint, 'request_digest': 'f' * 64}, 'retry_at': None}))
+    jobs.request_recovery(snapshot.key, publish_step)
+    drain(executor, snapshot.key)
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    assert len(transport.publishes) == 1
 
 
 def test_mixed_video_draft_accepts_telegram_photo_frames_and_freezes_gallery(monkeypatch):

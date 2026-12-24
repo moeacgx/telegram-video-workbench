@@ -706,7 +706,7 @@ function App(){
       if(!result.photos.length){setNotice('');setIssue('没有可用的图片素材。');return}
       const title=((items[0]?.title??'').trim()||`${result.photos.length} 张图片`).slice(0,200);
       const draft:Draft={id:crypto.randomUUID(),mode:'album',title,note:'',date:'',permission:'公开',episodes:[],frames:[],cover:null,
-        photos:result.photos,coverIndex:0,metadata:{personIds:[]}};
+        photos:result.photos,coverIndex:0};
       const slot=`album:${draft.id}` as Slot;
       const saved=await saveNewDraft(slot,draft,null);
       setNotice('');

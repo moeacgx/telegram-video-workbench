@@ -19,10 +19,11 @@ export function matchBunnyTitle(title:string, directory:BunnyDirectory|undefined
   const collections=directory?.collections??[];
   const candidates=title?modelCandidates([title]):[];
   const personMatch=matchModels(candidates,people);
-  const rowMatch=matchModels(candidates,collections);
   const persons=personMatch.matches;
-  const rows=rowMatch.matches;
   const person=personMatch.best;
+  // 人物已明确命中时，合集只精确/绑定/包含匹配，不靠编辑距离盲选近似名合集。
+  const rowMatch=matchModels(person?[...candidates,person.name]:candidates,collections,{fuzzy:!person});
+  const rows=rowMatch.matches;
   const ambiguous=personMatch.ambiguous;
   const saved=person&&directory?.mappings[person.id];
   const bound=saved?collections.find(row=>row.id===saved):undefined;
