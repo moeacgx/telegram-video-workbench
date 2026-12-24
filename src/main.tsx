@@ -540,7 +540,7 @@ function App(){
     value={...value,mode:next.kind};
     const savedCopy=server?(inMemory?null:stored):readSlotDraft(slot);
     if(!server)rememberEditor(savedCopy?next:null);
-    setPublicMode(next.kind==='album'?false:publishChoices.current.get(value.id)??(server&&!restored&&base===null));
+    setPublicMode(publishChoices.current.get(value.id)??(next.kind==='album'?false:server&&!restored&&base===null));
     setDraft(value);setDirty(inMemory?dirtyKeys.current.has(key):!savedCopy||JSON.stringify(savedCopy)!==JSON.stringify(value));
     setActive('');setIssue('');
     setNotice(inMemory?'已回到上次的编辑内容':restored?(server?`已从服务器读回草稿（第 ${base} 版）`:'已恢复本机草稿'):'');
@@ -886,7 +886,7 @@ function App(){
 
     <Modal open={!!target} onOpenChange={o=>{if(!o)closeEditor()}} className="workbench-dialog"
       label={target?.kind==='album'?'编辑相册':target?.kind==='single'?'编辑单片':'编辑合集'}
-      description={target?.kind==='album'?'填写相册资料、博主与图片顺序，保存草稿或提交并公开。':'填写分集时间点和作品资料，保存草稿或提交处理。'}>
+      description={target?.kind==='album'?'填写相册资料、博主与图片顺序，可保存草稿、提交并存为站点草稿或提交并公开。':'填写分集时间点和作品资料，保存草稿或提交处理。'}>
       {draft&&target&&(target.kind==='album'?<AlbumEditor key={targetKey(target)} draft={draft} target={target}
         server={server} formal={signedIn} savedVersion={bases[targetKey(target)]??null}
         busy={busy} dirty={dirty} notice={notice} issue={issue} cardOf={cardOf}
@@ -898,7 +898,8 @@ function App(){
           updated.delete(key);
           return updated;
         })}
-        onSubmittedAssets={dropSubmittedAssets} onDeleteDraft={removeDraft}/>:
+        onSubmittedAssets={dropSubmittedAssets} onDeleteDraft={removeDraft}
+        publicMode={publicMode} choosePublicMode={next=>{publishChoices.current.set(draft.id,next);setPublicMode(next)}}/>:
       <Editor key={targetKey(target)} savedVersion={bases[targetKey(target)]??null}
         importOptions={(draft.episodes?.length??0)?photoImportOptions(draft):[]}
         onSubmitted={()=>{

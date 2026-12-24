@@ -13,6 +13,10 @@ from .script import replay_authorized
 ALBUM_PUBLISH_PATH = '/api/script/albums/publish'
 
 
+def album_status(snapshot) -> str:
+    return 'published' if snapshot.make_public else 'draft'
+
+
 def album_body(snapshot) -> dict:
     body = {
         'sourceKey': snapshot.source_key,
@@ -22,8 +26,9 @@ def album_body(snapshot) -> dict:
         'coverIndex': snapshot.cover_index,
         'personIds': list(snapshot.person_ids),
         'forceNoindex': bool(snapshot.force_noindex),
+        'status': album_status(snapshot),
     }
-    if snapshot.published_at:
+    if snapshot.make_public and snapshot.published_at:
         body['publishedAt'] = snapshot.published_at
     return body
 
@@ -90,7 +95,7 @@ class AlbumPublication:
 
     def _publish_result(self, snapshot, result):
         if (not isinstance(result, dict) or result.get('sourceKey') != snapshot.source_key
-                or result.get('status') != 'published' or result.get('imageCount') != len(snapshot.images)):
+                or result.get('status') != album_status(snapshot) or result.get('imageCount') != len(snapshot.images)):
             raise DraftOutcomeUnknown('站点相册发布回执与冻结版本不一致。')
         return _identifier(result.get('id'))
 
@@ -129,9 +134,15 @@ class AlbumPublication:
 
     def _published(self, snapshot, album_id, *, reconcile=False, preflight_disposition=None):
         row = self._read_source(snapshot)
-        if (row is None or _identifier(row.get('id')) != album_id or row.get('status') != 'published'
+        if (row is None or _identifier(row.get('id')) != album_id or row.get('status') != album_status(snapshot)
                 or row.get('imageCount') != len(snapshot.images)):
             raise DraftOutcomeUnknown('站点相册来源、状态或图片数量与冻结版本不符。')
+        if not snapshot.make_public:
+            if reconcile and preflight_disposition != 'absent':
+                # 此前已有同来源相册时，草稿脚本记录无法证明新版内容已写入，保持待对账。
+                raise DraftOutcomeUnknown('此前已有同来源相册，草稿写入无法证明新版内容已写入，保持待对账。')
+            return MediaResult.success(published=False, draft_version=snapshot.key.version, album_id=album_id,
+                                       site_work_id=album_id)
         planned = _parse_time(snapshot.published_at) if snapshot.published_at else None
         returned = _parse_time(row.get('publishedAt'))
         if snapshot.published_at is not None and (planned is None or returned is None or returned != planned):

@@ -263,9 +263,10 @@ class AlbumSiteTransport:
                 raise OSError('timeout before store')
             self.counter += 1
             album_id = f'album-{self.counter}'
-            record = {'id': album_id, 'sourceKey': body['sourceKey'], 'status': 'published',
-                      'publishedAt': (self.override_published_at or body.get('publishedAt')
-                                      or '2026-01-01T00:00:00.000Z'),
+            status = body.get('status', 'published')
+            record = {'id': album_id, 'sourceKey': body['sourceKey'], 'status': status,
+                      'publishedAt': ((self.override_published_at or body.get('publishedAt')
+                                       or '2026-01-01T00:00:00.000Z') if status == 'published' else None),
                       'imageCount': len(body['images'])}
             self.albums[body['sourceKey']] = {'record': record, 'body': body}
             if self.lose_after_store:
@@ -283,6 +284,8 @@ class AlbumSiteTransport:
             item = next((value for value in self.albums.values() if value['record']['id'] == album_id), None)
             if item is None:
                 return HttpResponse(404, json.dumps({'code': -1003, 'data': None, 'message': 'album not found'}).encode())
+            if item['record']['status'] != 'published':
+                return HttpResponse(404, json.dumps({'code': -1003, 'data': None, 'message': 'album not found'}).encode())
             body = item['body']
             published = item['record']['publishedAt']
             if published and datetime.fromisoformat(published.replace('Z', '+00:00')) > datetime.now(UTC):
@@ -298,13 +301,13 @@ class AlbumSiteTransport:
         raise AssertionError(f'unexpected {method} {path}')
 
 
-def album_executor(monkeypatch, transport, *, draft=None):
+def album_executor(monkeypatch, transport, *, draft=None, make_public=True):
     draft = draft or album_draft(photos=2, cover_index=1)
     store = AlbumStore()
     jobs = JobService(store, store, require_publication_approval=True, require_verified_originals=True,
                       require_verified_site_preflight=True)
     snapshot = jobs.confirm('site.example.test', 1, draft, {}, album_settings(image_defaults_revision=0),
-                            photo_origins=album_origins(draft))
+                            photo_origins=album_origins(draft), make_public=make_public)
     site = ScriptSiteActions(transport.origin, 'token', transport=transport,
                              capabilities=SiteCapabilities(draft=True, download_registration=True,
                                                            publication=True))
@@ -336,6 +339,7 @@ def test_album_publication_publishes_once_and_verifies_readback(monkeypatch):
     assert status.published is True
     assert len(transport.publishes) == 1
     body = transport.publishes[0]
+    assert snapshot.make_public is True and body['status'] == 'published'
     assert body['sourceKey'] == snapshot.source_key
     assert body['title'] == '冬日相册' and body['description'] == '一组雪景'
     assert body['personIds'] == ['person-1'] and body['coverIndex'] == 1
@@ -515,6 +519,8 @@ def test_album_preflight_wires_cover_webp_and_requires_r2(monkeypatch):
                image['objectKey'].endswith('.webp') for image in preflight['images'])
     assert preflight['mediaEffects']['siteDraft'] is False and preflight['mediaEffects']['bunnyUpload'] is False
     assert preflight['mediaEffects']['publicRequiresApproval'] is False
+    draft_preflight = client.post(f'/api/publish/{draft.id}/1/preflight?makePublic=false').json()
+    assert draft_preflight['canQueue'] is True and draft_preflight['blockers'] == []
 
     site_client, _ = preflight_client(
         monkeypatch, draft, cover_route=Route(mode='site', directory='work', path='covers/{workId}'))
@@ -679,7 +685,67 @@ def test_album_recover_uses_album_capability_without_bunny(monkeypatch):
     assert response.status_code == 404, response.text  # 配置检查已通过；缺少该步骤回执而不是 503
 
 
-def test_album_prepare_and_confirm_reject_make_public_false(monkeypatch):
+def album_confirm_client(monkeypatch, draft):
+    from types import SimpleNamespace
+
+    settings = AppSettings(database_url='offline-only', attachment_dir='/tmp/unused',
+                           site_base_url='https://site.example.test', site_script_token='token',
+                           bunny_library='mock-library', bunny_access_key=None,
+                           r2_account='a' * 32, r2_key_id='key', r2_secret_key='secret',
+                           r2_image_bucket='pictures', r2_image_domain='img.example.test')
+    target = PublishTarget.from_settings(settings)
+    worker = PublishCapability(target=target, revision=0, configured=False, draft=False, download=False,
+                               publication=False, album_configured=True, album_missing=(), r2_credentials=True,
+                               r2_account='a' * 32, url_routes=())
+    route = Route(mode='r2', directory='work', path='unused', quality=82)
+    routes = Routes(cover=route, shots=route)
+
+    class Repo(AlbumStore):
+        def __init__(self):
+            super().__init__()
+            self.conn = _PreflightConn()
+
+        def capability(self, instance_id=None):
+            return worker
+
+        def saved_draft(self, key):
+            return draft
+
+        def lock_service_revision(self):
+            return 0
+
+        def image_defaults(self, *, lock=False):
+            return 0, routes
+
+        def job_service(self, **options):
+            return JobService(self, self, **options)
+
+        def confirm_saved(self, site, work_id, version, originals, settings, *, make_public=True, **options):
+            key = SnapshotKey(site=site, work_id=work_id, version=version)
+            prior = self.get(key)
+            if prior is not None:
+                return prior
+            snapshot = freeze_album(key, draft, settings, album_origins(draft), make_public=make_public)
+            self.insert(snapshot)
+            return snapshot
+
+    repo = Repo()
+    monkeypatch.setattr('app.publish_api.store.photo_origins', lambda conn, current: album_origins(current))
+    monkeypatch.setattr('app.publish_api.store.mark_assets_submitted', lambda conn, work_id: None)
+    monkeypatch.setattr('app.publish_api.r2_resolver.valid_job', lambda *a: True)
+
+    def authorize(request: Request):
+        return None
+
+    conn = _PreflightConn()
+    app = FastAPI()
+    app.include_router(publish_router(settings, lambda: nullcontext(conn), authorize, repository=lambda _: repo,
+                                      load_originals=lambda conn, draft: {}, preparation=SimpleNamespace(),
+                                      album_reader=lambda: None))
+    return TestClient(app), repo
+
+
+def test_album_prepare_and_confirm_accept_draft_mode(monkeypatch):
     from types import SimpleNamespace
 
     draft = album_draft(photos=2, cover_index=0)
@@ -688,14 +754,87 @@ def test_album_prepare_and_confirm_reject_make_public_false(monkeypatch):
     prepared = client.post(f'/api/publish/{draft.id}/1/prepare', json={
         'site': 'https://site.example.test', 'defaultsRevision': 0, 'serviceRevision': 0,
         'makePublic': False, 'retry': False})
-    assert prepared.status_code == 422, prepared.text
-    assert '公开' in prepared.json()['detail']
+    assert prepared.status_code == 202, prepared.text
+    assert prepared.json() == {'state': 'active', 'version': 1}
 
-    confirm_client, _ = preflight_client(monkeypatch, draft, cover_route=route)
-    confirmed = confirm_client.post(f'/api/publish/{draft.id}/1/confirm', json={
-        'defaultsRevision': 0, 'serviceRevision': 0, 'makePublic': False})
-    assert confirmed.status_code == 422, confirmed.text
-    assert '公开' in confirmed.json()['detail']
+    for make_public in (False, True):
+        confirm_client, repo = album_confirm_client(monkeypatch, draft)
+        confirmed = confirm_client.post(f'/api/publish/{draft.id}/1/confirm', json={
+            'defaultsRevision': 0, 'serviceRevision': 0, 'makePublic': make_public})
+        assert confirmed.status_code == 202, confirmed.text
+        assert confirmed.json()['makePublic'] is make_public
+        snapshot = repo.get(SnapshotKey(site='https://site.example.test', work_id=draft.id, version=1))
+        assert snapshot.make_public is make_public
+
+
+def test_album_snapshot_records_make_public_and_defaults_legacy_true():
+    draft = album_draft(photos=2)
+    key = SnapshotKey(site='site', work_id=draft.id, version=1)
+    assert freeze_album(key, draft, album_settings(), album_origins(draft)).make_public is True
+    private = freeze_album(key, draft, album_settings(), album_origins(draft), make_public=False)
+    assert private.make_public is False
+    legacy = private.model_dump(mode='json')
+    legacy.pop('make_public')
+    assert FrozenAlbumSnapshot.model_validate(legacy).make_public is True
+
+
+def test_album_draft_publication_posts_draft_status_and_skips_public_detail(monkeypatch):
+    draft = album_draft(photos=2, cover_index=1, published_at='2099-12-25T02:00:00Z')
+    transport = AlbumSiteTransport()
+    executor, jobs, _, snapshot, _ = album_executor(monkeypatch, transport, draft=draft, make_public=False)
+    drain(executor, snapshot.key)
+    status = jobs.status(snapshot.key)
+    assert status.published is False
+    assert len(transport.publishes) == 1
+    body = transport.publishes[0]
+    assert body['status'] == 'draft' and 'publishedAt' not in body
+    record = transport.albums[snapshot.source_key]['record']
+    assert record['status'] == 'draft' and record['publishedAt'] is None
+    assert transport.detail_calls == 0
+    publish = status.by_step(StepKey(kind='publish'))
+    assert publish.state.status == 'succeeded'
+    assert publish.state.receipt.data['published'] is False
+    assert publish.state.receipt.data['album_id'] == 'album-1' and 'url' not in publish.state.receipt.data
+
+
+def test_album_draft_timeout_reconcile_uses_script_row_without_public_detail(monkeypatch):
+    draft = album_draft(photos=2, cover_index=1, published_at='2099-12-25T02:00:00Z')
+    transport = AlbumSiteTransport()
+    transport.lose_after_store = True
+    executor, jobs, store, snapshot, _ = album_executor(monkeypatch, transport, draft=draft, make_public=False)
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    assert jobs.status(snapshot.key).published is False
+    transport.lose_after_store = False
+    state = jobs.status(snapshot.key).by_step(publish_step).state
+    store.put(snapshot.key, state.model_copy(update={'retry_at': None}))
+    drain(executor, snapshot.key)
+    status = jobs.status(snapshot.key)
+    assert status.published is False
+    assert status.by_step(publish_step).status == 'succeeded'
+    assert status.by_step(publish_step).state.receipt.data['published'] is False
+    assert transport.detail_calls == 0 and len(transport.publishes) == 1
+
+
+def test_album_draft_reconcile_of_existing_album_stays_unknown(monkeypatch):
+    draft = album_draft(photos=2, cover_index=1, published_at=None)
+    transport = AlbumSiteTransport()
+    transport.lose_after_store = True
+    executor, jobs, store, snapshot, _ = album_executor(monkeypatch, transport, draft=draft, make_public=False)
+    transport.albums[snapshot.source_key] = {
+        'record': {'id': 'album-old', 'sourceKey': snapshot.source_key, 'status': 'draft',
+                   'publishedAt': None, 'imageCount': 2},
+        'body': {},
+    }
+    publish_step = StepKey(kind='publish')
+    drain(executor, snapshot.key, stop=lambda: step_status(jobs, snapshot.key).get('publish') == 'unknown')
+    preflight = jobs.status(snapshot.key).by_step(StepKey(kind='site_preflight'))
+    assert preflight.state.receipt.data['disposition'] == 'managed_album'
+    drain(executor, snapshot.key)
+    assert step_status(jobs, snapshot.key)['publish'] == 'unknown'
+    assert jobs.status(snapshot.key).published is False
+    assert transport.detail_calls == 0 and len(transport.publishes) == 1
 
 
 def test_effective_draft_photos_prunes_unreferenced_video_photos():

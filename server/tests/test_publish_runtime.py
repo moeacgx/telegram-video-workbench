@@ -75,13 +75,14 @@ class Repository(JsonStore):
         return self.draft
 
     def confirm_saved(self, site, work_id, version, originals, settings, *, write_allowed=None, reload_originals=None,
-                      media_cache_dir=None):
+                      media_cache_dir=None, make_public=True):
         self.confirm_count += 1
         if reload_originals is not None:
             originals = reload_originals(self.draft)
             self.check_original_cache(self.draft, originals, media_cache_dir)
         settings = settings.model_copy(update={'bunny_collections': self.bunny_collections(settings.bunny_library)})
-        return self.job_service(write_allowed=write_allowed).confirm(site, version, self.draft, originals, settings)
+        return self.job_service(write_allowed=write_allowed).confirm(site, version, self.draft, originals, settings,
+                                                                     make_public=make_public)
 
     approve_publication = PostgresPublishStore.approve_publication
 

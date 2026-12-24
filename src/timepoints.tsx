@@ -38,7 +38,7 @@ function PreparationReview({workId,version,makePublic,defaults,serviceRevision,d
   if(result.serviceRevision!==serviceRevision||result.defaultsRevision!==defaults)return <p role="alert">配置已更新，请重新打开作品核对去向。</p>;
   const blockers=result.preparationBlockers??result.blockers;
   if(blockers.length)return <ul className="publish-checklist" role="alert">{blockers.map(reason=><li key={reason}>{reason}</li>)}</ul>;
-  return <Button variant="primary" disabled={disabled||!result.images.length} onClick={confirm}>{makePublic?'确认提交并公开':'确认提交站点草稿'}</Button>;
+  return <Button variant="primary" disabled={disabled||!result.images.length} onClick={confirm}>{makePublic?'确认提交并公开':'确认提交并存为站点草稿'}</Button>;
 }
 
 export function useTimepoints(options:Options){
@@ -215,7 +215,7 @@ export function useTimepoints(options:Options){
 
   const blocked=!!problem||!!target&&(!target.ready||!target.site||defaults===undefined);
   const cannotSubmit=busy||sending||active||blocked||!target||!!savedVersion&&!status;
-  const action=mode?'提交并公开':'提交站点草稿';
+  const action=mode?'提交并公开':'提交并存为站点草稿';
   const confirm=()=>{setConfirming(false);void commit(true)};
   const controls=formal&&<>
     <select aria-label="站点发布方式" disabled={busy||sending||active||retry||submitted} value={mode?'public':'draft'} onChange={e=>{setConfirming(false);choosePublicMode(e.target.value==='public')}}>
