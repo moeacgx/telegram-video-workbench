@@ -717,8 +717,10 @@ main.auth-screen{min-height:100dvh;display:grid;place-items:center;padding:20px}
 /* ============================== Album editor ============================== */
 .album-workbench .editor-group{grid-template-columns:repeat(2,minmax(0,1fr))}
 .album-people-panel,.album-publish-panel{min-width:0}
-.album-people-panel .push-options{max-height:260px}
-.album-people-list label.stale{color:var(--danger)}
+.album-people-panel{--site-blue:color-mix(in oklch,var(--primary) 70%,var(--ink))}
+.album-people-tools{position:static;padding:2px 0 8px;background:transparent}
+.album-people-list{max-height:260px;overflow:auto;align-content:start;padding:3px;scrollbar-gutter:stable}
+.album-people-list .site-choice.stale[aria-pressed=true]{color:var(--danger);border-color:currentColor;background:var(--surface)}
 .album-photos{grid-column:1/-1;min-width:0}
 .album-photos .section-title small{font-weight:400;color:var(--ink-3)}
 .album-photo-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}

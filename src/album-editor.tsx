@@ -1,11 +1,12 @@
 import {useEffect,useRef,useState} from 'react';
 import type {DragEvent} from 'react';
-import {AlertCircle,ArrowDown,ArrowUp,Check,GripVertical,Images,Pencil,Save,Send,SlidersHorizontal,Trash2} from 'lucide-react';
+import {AlertCircle,ArrowDown,ArrowUp,Check,GripVertical,Images,Pencil,Save,Search,Send,SlidersHorizontal,Trash2,X} from 'lucide-react';
 import {reorder} from './model';
 import type {Card,Draft,DraftPhoto} from './model';
 import {Button,Modal} from './ui';
 import {WorkTitleInput} from './work-title-input';
-import {workTitleParts} from './work-title';
+import {modelCandidates,workTitleParts} from './work-title';
+import {matchModels,normalizeModelText} from './model-match';
 import {useSiteDirectory} from './push';
 import {readPreflight,readPreparation,readPublishCapability,submitPreparation} from './publication-api';
 import type {Preparation,PublishCapability} from './publication-api';
@@ -60,8 +61,10 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
   const [capSite,setCapSite]=useState<string|undefined>();
   const [deleteOpen,setDeleteOpen]=useState(false);
   const [deleteError,setDeleteError]=useState('');
+  const [personQuery,setPersonQuery]=useState('');
   const notified=useRef(false);
   const submitAbort=useRef<AbortController|null>(null);
+  const personTouched=useRef(false),autoMatched=useRef(false);
   useEffect(()=>()=>{submitAbort.current?.abort()},[]);
 
   const {directory,refreshCatalog}=useSiteDirectory(formal);
@@ -76,6 +79,28 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
   const locked=saving||submitting||active;
   const titleParts=workTitleParts([D.title]);
   const selectedPeople=personOptions.filter(option=>personIds.includes(option.id)).map(option=>option.name);
+  const personFilter=normalizeModelText(personQuery);
+  const personSearch=personQuery.trim().toLowerCase();
+  const filteringPeople=!!personSearch;
+  const visiblePeople=personOptions.filter(option=>!filteringPeople
+    ||normalizeModelText(option.name).includes(personFilter)
+    ||option.id.toLowerCase().includes(personSearch)
+    ||(option.slug?.toLowerCase().includes(personSearch)??false));
+  const visibleStale=stalePersonIds.filter(id=>!filteringPeople||id.toLowerCase().includes(personSearch));
+
+  // 只为尚未选择博主的草稿自动匹配一次；手动改选或清空后不再回填。
+  useEffect(()=>{
+    if(autoMatched.current||personTouched.current||locked||directory.kind!=='ready'||personIds.length)return;
+    const texts=[D.title];
+    for(const photo of photos){
+      const card=cardOf(photo.asset);
+      texts.push(card.title,card.sourceName,card.topicName??'',card.sourceText??'');
+    }
+    const matched=matchModels(modelCandidates(texts),personOptions).best;
+    if(!matched)return;
+    autoMatched.current=true;
+    edit({metadata:{...D.metadata,personIds:[matched.id]}});
+  },[locked,directory.kind,personOptions,personIds.length,D.metadata,D.title,photos,cardOf,edit]);
 
   useEffect(()=>{
     if(!formal||savedVersion===null)return;
@@ -215,6 +240,7 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
     return title&&!title.startsWith('素材 ')?title:photo.name||title||'图片';
   }
   function togglePerson(id:string,checked:boolean){
+    personTouched.current=true;
     const next=checked?[...personIds.filter(value=>value!==id),id]:personIds.filter(value=>value!==id);
     if(next.length>50){setIssue('相册最多选择 50 位博主。');return}
     edit({metadata:{...D.metadata,personIds:next}});
@@ -245,16 +271,27 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
           {directory.kind==='loading'&&<p role="status">正在读取博主选项…</p>}
           {directory.kind==='error'&&<div className="push-line"><p role="alert">博主选项读取失败：{directory.message}</p><Button className="small" onClick={refreshCatalog}>重试</Button></div>}
           {directory.kind==='ready'&&!personOptions.length&&!stalePersonIds.length&&<p role="status">站点目录暂无可选的博主。</p>}
-          {(!!personOptions.length||!!stalePersonIds.length)&&<div className="push-options album-people-list" role="group" aria-label="选择博主">
-            {personOptions.map(option=><label key={option.id}>
-              <input type="checkbox" disabled={locked} checked={personIds.includes(option.id)} onChange={event=>togglePerson(option.id,event.target.checked)}/>
-              <span>{option.name}</span>
-            </label>)}
-            {stalePersonIds.map(id=><label key={id} className="stale">
-              <input type="checkbox" disabled={locked} checked onChange={()=>togglePerson(id,false)}/>
-              <span>已失效：{id}</span>
-            </label>)}
-          </div>}
+          {(!!personOptions.length||!!stalePersonIds.length)&&<>
+            {!!personOptions.length&&<div className="site-tools album-people-tools">
+              <label><Search size={15} aria-hidden="true"/><input type="search" aria-label="搜索博主" placeholder="搜索博主名称或 ID" value={personQuery} onChange={event=>setPersonQuery(event.target.value)}/></label>
+              {filteringPeople&&<Button className="small" variant="ghost" disabled={locked} onClick={()=>setPersonQuery('')}>清空</Button>}
+            </div>}
+            <div className="site-choices album-people-list" role="group" aria-label="选择博主">
+              {visiblePeople.map(option=>{
+                const checked=personIds.includes(option.id);
+                return <Button key={option.id} className="site-choice" title={`${option.name} · ${option.id}`} aria-pressed={checked} disabled={locked}
+                  onClick={()=>togglePerson(option.id,!checked)}>
+                  {checked&&<Check size={13} aria-hidden="true"/>}
+                  <span>{option.name}</span>
+                </Button>;
+              })}
+              {visibleStale.map(id=><Button key={id} className="site-choice stale" title={`已失效：${id}`} aria-pressed disabled={locked}
+                onClick={()=>togglePerson(id,false)}>
+                <X size={13} aria-hidden="true"/><span>已失效：{id}</span>
+              </Button>)}
+            </div>
+            {filteringPeople&&!visiblePeople.length&&!visibleStale.length&&<p role="status">没有匹配的博主。</p>}
+          </>}
           {!personIds.length&&directory.kind==='ready'&&!!personOptions.length&&<small role="status">请至少勾选一位博主后再提交发布。</small>}
         </section>
         <section className="album-photos">

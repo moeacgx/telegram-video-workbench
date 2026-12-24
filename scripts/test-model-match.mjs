@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {test} from 'node:test';
+import {build} from 'esbuild';
+import {editDistance,matchModels,normalizeModelText} from '../src/model-match.ts';
+import {modelCandidates,workTitleParts} from '../src/work-title.ts';
+
+async function load(entry){
+  const {outputFiles}=await build({entryPoints:[entry],bundle:true,platform:'node',write:false,format:'cjs',loader:{'.jpg':'empty','.css':'empty','.webm':'empty'}});
+  const module={exports:{}};
+  Function('require','module',outputFiles[0].text)(createRequire(import.meta.url),module);
+  return module.exports;
+}
+
+const picked=result=>({best:result.best?.id,tier:result.tier,matches:result.matches.map(item=>item.id),ambiguous:result.ambiguous});
+
+test('归一化去空白、标点、井号并忽略大小写后精确匹配', () => {
+  assert.equal(normalizeModelText('  ＃ 紫蛋 | Zidan-670  '),'紫蛋zidan670');
+  assert.deepEqual(picked(matchModels(['  紫 蛋  '],[{id:'a',name:'紫蛋'},{id:'b',name:'紫蛋儿'}])),
+    {best:'a',tier:1,matches:['a'],ambiguous:false});
+});
+
+test('相册标题的话题名与整段标题都能命中紫蛋', () => {
+  const title='#紫蛋 | zidan670【zhou063】2024年09月12日更新付费群内资源';
+  assert.equal(workTitleParts([title]).author,'紫蛋');
+  const candidates=modelCandidates([title]);
+  assert.ok(candidates.includes('紫蛋'));
+  const extracted=matchModels(candidates,[{id:'uid',name:'zidan670'},{id:'zidan',name:'紫蛋'}]);
+  assert.equal(extracted.best?.id,'zidan');
+  assert.equal(extracted.tier,1);
+  const whole=matchModels([title],[{id:'zidan',name:'紫蛋'}]);
+  assert.equal(whole.best?.id,'zidan');
+  assert.equal(whole.tier,2);
+});
+
+test('包含匹配：西野加奈命中西野加奈KANA，反向也成立', () => {
+  const short=matchModels(['西野加奈'],[{id:'kana',name:'西野加奈KANA'}]);
+  assert.equal(short.best?.id,'kana');
+  assert.equal(short.tier,2);
+  const long=matchModels(['西野加奈KANA'],[{id:'kana',name:'西野加奈'}]);
+  assert.equal(long.best?.id,'kana');
+  assert.equal(long.tier,2);
+});
+
+test('差一两个字容错匹配，且唯一最优者优先', () => {
+  assert.equal(matchModels(['白菜妹'],[{id:'cabbage',name:'白菜妹妹'}]).best?.id,'cabbage');
+  const pang=matchModels(modelCandidates(['胖爷的奇妙旅行 12分钟 冬装']),[{id:'pang',name:'胖爷奇妙旅行'}]);
+  assert.equal(pang.best?.id,'pang');
+  assert.equal(pang.tier,3);
+  assert.equal(matchModels(modelCandidates(['紫蛋儿']),[{id:'zidan',name:'紫蛋'}]).best?.id,'zidan');
+  assert.equal(editDistance('白菜妹妹','白菜小弟'),2);
+  assert.equal(matchModels(['白菜妹妹'],[{id:'bb',name:'白菜小弟'}]).tier,3);
+  const unique=matchModels(['胖爷的奇妙旅行'],[{id:'near',name:'胖爷奇妙旅行'},{id:'far',name:'胖爷真真的奇妙旅行'}]);
+  assert.equal(unique.best?.id,'near');
+  assert.equal(unique.tier,3);
+});
+
+test('单字不参与包含和容错匹配，防止误选', () => {
+  assert.equal(matchModels(['紫蛋'],[{id:'zi',name:'紫'}]).best,undefined);
+  assert.equal(matchModels(['紫'],[{id:'zidan',name:'紫蛋'}]).best,undefined);
+  assert.equal(matchModels(['蛋'],[{id:'dan',name:'旦'}]).best,undefined);
+});
+
+test('并列最优或同名歧义时不自动选中', () => {
+  const containment=matchModels(['白菜妹'],[{id:'a',name:'白菜妹妹'},{id:'b',name:'白菜妹夫'}]);
+  assert.equal(containment.best,undefined);
+  assert.equal(containment.ambiguous,true);
+  assert.deepEqual(containment.matches.map(item=>item.id).sort(),['a','b']);
+  const fuzzy=matchModels(['胖爷的奇妙旅行'],[{id:'a',name:'胖爷奇妙旅行'},{id:'b',name:'胖爷真奇妙旅行'}]);
+  assert.equal(fuzzy.best,undefined);
+  assert.equal(fuzzy.ambiguous,true);
+  assert.deepEqual(fuzzy.matches.map(item=>item.id).sort(),['a','b']);
+  const duplicate=matchModels(['紫蛋'],[{id:'a',name:'紫蛋'},{id:'b',name:'紫蛋'}]);
+  assert.equal(duplicate.best,undefined);
+  assert.equal(duplicate.ambiguous,true);
+});
+
+test('视频编辑器的 Bunny 人物与合集匹配复用同一套算法', async () => {
+  const {matchBunnyTitle}=await load('src/bunny.ts');
+  const directory={library:'lib',collections:[{id:'col-pang',name:'胖爷奇妙旅行'}],mappings:{}};
+  const people=[{id:'p-pang',name:'胖爷奇妙旅行'},{id:'p-kana',name:'西野加奈KANA'}];
+  const pang=matchBunnyTitle('胖爷的奇妙旅行 12分钟 冬装',directory,people);
+  assert.equal(pang.person?.id,'p-pang');
+  assert.equal(pang.target?.id,'col-pang');
+  assert.equal(pang.ambiguous,false);
+  const kana=matchBunnyTitle('#西野加奈',{library:'lib',collections:[],mappings:{}},people);
+  assert.equal(kana.person?.id,'p-kana');
+  const zidan=matchBunnyTitle('#紫蛋 | zidan670【zhou063】2024年09月12日更新付费群内资源',
+    {library:'lib',collections:[],mappings:{}},[{id:'p-zidan',name:'紫蛋'}]);
+  assert.equal(zidan.person?.id,'p-zidan');
+  const tie=matchBunnyTitle('白菜妹',{library:'lib',collections:[],mappings:{}},
+    [{id:'a',name:'白菜妹妹'},{id:'b',name:'白菜妹夫'}]);
+  assert.equal(tie.person,undefined);
+  assert.equal(tie.ambiguous,true);
+});

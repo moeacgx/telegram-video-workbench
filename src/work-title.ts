@@ -47,6 +47,30 @@ export function workTitleParts(sources: string[]) {
   return {author, month, suggested: author && month ? author + ' ' + month : ''};
 }
 
+// 从标题、来源名、话题名等文本中提取可用于匹配博主/合集的候选名。
+export function modelCandidates(sources: string[]) {
+  const names = new Set<string>();
+  const add = (value?: string | null) => {
+    const text = value?.trim();
+    if (text) names.add(text);
+  };
+  for (const raw of sources) {
+    if (!raw) continue;
+    const line = raw.normalize('NFKC').trim().split(/\r?\n/, 1)[0];
+    if (!line) continue;
+    add(line);
+    add(workTitleParts([line]).author);
+    for (const tag of titleTags(line)) add(tag);
+    // 去掉开头井号后，取第一个分隔符/空白之前的名称（如「#紫蛋 | zidan670…」→「紫蛋」）。
+    const head = line.replace(/^[#\s]+/, '');
+    add(head.split(/[\s|｜/\\【[(（]+/u, 1)[0].replace(/^#+/, ''));
+    // 带年月、时长或张数的标题，取这些字段之前的名称（如「胖爷的奇妙旅行 12分钟」→「胖爷的奇妙旅行」）。
+    const prefix = head.match(/^(.{1,48}?)\s*(?=(?:19|20)\d{2}\s*年|\d+\s*(?:分钟|张))/u);
+    add(prefix?.[1]);
+  }
+  return [...names];
+}
+
 export function isUpdateTitle(title: string) {
   const line = title.normalize('NFKC').trim();
   const date = updateDate.exec(line);
