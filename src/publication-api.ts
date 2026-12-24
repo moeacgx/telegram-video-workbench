@@ -22,6 +22,7 @@ export type PlannedImage=PublishImage|(ImageIdentity&{blocker:string});
 export type PublishJob={
   site?:string;readonly?:boolean;slot?:string;
   workId:string;title:string;version:number;superseded:boolean;published:boolean;canPublish:boolean;
+  makePublic?:boolean;
   defaultsRevision:number|null;
   publicApproved:boolean;workUrl:string|null;sourceDateUnsynced:boolean;configurationMissing:string[];contractBlockers:string[];routeBlockers:string[];
   steps:PublishStep[];episodes:PublishEpisode[];images:PublishImage[];
@@ -203,6 +204,10 @@ export async function requestSiteWriteFence(job:PublishJob,step:PublishStep,sign
 }
 
 export function isSavedSiteDraft(job:PublishJob){
+  if(job.makePublic!==undefined){
+    return job.makePublic===false&&!job.published
+      &&job.steps.some(step=>step.kind==='publish'&&step.status==='succeeded');
+  }
   return !job.published && !job.publicApproved
     && job.steps.some(step=>step.kind==='site_ready' && step.status==='succeeded')
     && job.steps.some(step=>step.kind==='publish' && step.status==='pending' && step.attempts===0);
@@ -210,12 +215,15 @@ export function isSavedSiteDraft(job:PublishJob){
 
 export function getJobStatus(job:PublishJob){
   if(job.published)return '已公开';
+  if(job.makePublic===false&&job.steps.some(step=>step.kind==='publish'&&step.status==='succeeded'))return '已保存为站点草稿，未公开';
   if(job.steps.some(step=>step.status==='unknown'||step.action==='reconcile'))return '待对账';
   if(job.superseded)return '已由新版本替代';
   if(job.steps.some(step=>step.status==='failed'&&step.kind!=='bunny_ready'))return '发布步骤失败';
   if(job.steps.some(step=>step.status==='failed'))return 'Bunny 处理失败';
   if(job.steps.some(step=>step.status==='retry'))return '等待重试';
   if(job.publicApproved)return '已授权公开，等待回执';
+  if(job.makePublic===false)return '等待保存为站点草稿';
+  if(job.makePublic===true)return '等待公开发布';
   if(job.steps.some(step=>step.kind==='site_ready'&&step.status==='succeeded'))return '已保存为站点草稿，未公开';
   return '已确认入队';
 }

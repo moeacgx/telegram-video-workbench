@@ -178,6 +178,7 @@ class FrozenAlbumSnapshot(FrozenModel):
     person_ids: tuple[str, ...] = Field(min_length=1, max_length=50)
     published_at: str | None = None
     force_noindex: bool = False
+    make_public: bool = True
     images: tuple[FrozenImage, ...] = Field(min_length=1, max_length=500)
     cover_index: int = Field(ge=0, le=499)
     image_account: str | None = None
@@ -476,7 +477,7 @@ def resolve_album_images(draft: Draft, settings: Settings):
 
 
 def freeze_album(key: SnapshotKey, draft: Draft, settings: Settings,
-                 photo_origins: Mapping[UUID, PhotoOrigin] | None = None) -> FrozenAlbumSnapshot:
+                 photo_origins: Mapping[UUID, PhotoOrigin] | None = None, *, make_public: bool = True) -> FrozenAlbumSnapshot:
     draft = Draft.model_validate(draft.doc())
     if draft.mode != 'album':
         raise ValueError('只有相册草稿可以确认相册发布。')
@@ -512,6 +513,7 @@ def freeze_album(key: SnapshotKey, draft: Draft, settings: Settings,
     return FrozenAlbumSnapshot(
         key=key, title=title, description=description, person_ids=tuple(dict.fromkeys(person_ids)),
         published_at=draft.publishedAt, force_noindex=bool(draft.forceNoindex), images=tuple(images),
+        make_public=bool(make_public),
         cover_index=cover_index, work_root=f'albums/{key.work_id}',
         image_account=target.account if target else settings.image_account,
         image_bucket=(r2_bucket(settings.image_bucket) if settings.image_bucket else (cover.bucket if target else None)),

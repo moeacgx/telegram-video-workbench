@@ -77,3 +77,41 @@ def test_console_flow(tmp_path,monkeypatch):
         check=c.post('/api/publish/'+draft['id']+'/1/preflight').json()
         assert not check['canQueue'] and check['blockers']
         assert c.get('/api/console/summary').json()['drafts']==1
+
+
+def test_console_summary_does_not_mark_album_draft_published():
+    from contextlib import nullcontext
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.console_api import console_router
+
+    queries=[]
+    class Rows:
+        def __init__(self,rows):self.rows=rows
+        def fetchone(self):return self.rows[0] if self.rows else None
+        def __iter__(self):return iter(self.rows)
+    class Conn:
+        def execute(self,sql,params=None):
+            queries.append(sql)
+            if 'SELECT count(*) FILTER(WHERE state IN' in sql:
+                return Rows([{'pending':0,'reconcile':0,'failed':0}])
+            if 'FROM telegram_intake_jobs ORDER BY' in sql:
+                return Rows([])
+            if 'FROM intake_assets WHERE media_kind' in sql:
+                return Rows([{'total':0,'today':0}])
+            if 'SELECT count(*) AS pending' in sql and 'FROM drafts' in sql:
+                return Rows([{'pending':0}])
+            if 'count(*) FILTER(WHERE pending)' in sql:
+                return Rows([{'pending':0,'failed':0,'reconcile':0}])
+            if "snapshot->>'title' AS title" in sql:
+                return Rows([{'site':'site','work_id':uuid4(),'version':1,'title':'相册','confirmed_at':datetime.now(UTC),
+                              'failed':False,'reconcile':False,'pending':False,'published':False}])
+            raise AssertionError(sql)
+    conn=Conn()
+    app=FastAPI()
+    app.include_router(console_router(lambda:nullcontext(conn),lambda request:None))
+    summary=TestClient(app).get('/api/console/summary').json()
+    publication=[query for query in queries if 'WITH latest AS' in query]
+    assert len(publication)==2 and all('make_public' in query for query in publication)
+    assert summary['sections']['publication']['status']=='ok'
+    assert summary['sections']['publication']['recent'][0]['published'] is False

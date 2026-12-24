@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
-  canConfirmVersion, getJobStatus, getStepRecovery, listPublishJobs, listPublishVersions, readPreflight, readPublishCapability, readPublishJob,
-  readImageDefaults, requestSiteWriteFence, requestStepRecovery, saveImageDefaults, submitPublication,
+  canConfirmVersion, getJobStatus, getStepRecovery, isSavedSiteDraft, listPublishJobs, listPublishVersions, readPreflight,
+  readPublishCapability, readPublishJob, readImageDefaults, requestSiteWriteFence, requestStepRecovery, saveImageDefaults,
+  submitPublication, submitPreparation,
 } from '../src/publication-api.ts';
 
 const effects = {privateR2Originals: true, bunnyUpload: true, publicR2Images: ['gallery'], siteUploadedImages: ['cover'],
@@ -130,6 +131,34 @@ test('Bunny 处理失败可重新核验，保留独立的待对账状态', () =>
     assert.equal(getStepRecovery(original), 'retry');
     assert.equal(getJobStatus({...job, steps: [original]}), '发布步骤失败');
   }
+});
+
+test('相册站点草稿任务显示站点草稿文案，提交准备可显式传 makePublic false', async t => {
+  const ready = {kind: 'site_ready', subject: '', status: 'succeeded', action: 'skip', recoveryAction: null};
+  const queued = {kind: 'publish', subject: '', status: 'pending', action: 'execute', recoveryAction: null};
+  const publish = {...queued, status: 'succeeded', action: 'skip'};
+  const pendingDraft = {...job, published: false, publicApproved: false, makePublic: false, steps: [ready, queued]};
+  assert.equal(isSavedSiteDraft(pendingDraft), false);
+  assert.equal(getJobStatus(pendingDraft), '等待保存为站点草稿');
+  const albumDraft = {...pendingDraft, steps: [ready, publish]};
+  assert.equal(isSavedSiteDraft(albumDraft), true);
+  assert.equal(getJobStatus(albumDraft), '已保存为站点草稿，未公开');
+  const pendingPublic = {...pendingDraft, makePublic: true};
+  assert.equal(isSavedSiteDraft(pendingPublic), false);
+  assert.equal(getJobStatus(pendingPublic), '等待公开发布');
+  assert.equal(getJobStatus({...pendingPublic, published: true, steps: [ready, publish]}), '已公开');
+  const videoDraft = {...job, published: false, publicApproved: false, steps: [ready, {...queued, attempts: 0}]};
+  assert.equal(isSavedSiteDraft(videoDraft), true);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    requests.push([path, JSON.parse(init.body)]);
+    return Response.json({state: 'active', version: 1});
+  });
+  const target = {site: 'https://site.example.test', serviceRevision: 0, defaultsRevision: 0};
+  assert.deepEqual(await submitPreparation('album-1', 1, target, 0, false, false), {state: 'active', version: 1});
+  assert.deepEqual(requests, [['/api/publish/album-1/1/prepare', {
+    site: 'https://site.example.test', serviceRevision: 0, defaultsRevision: 0, makePublic: false, retry: false,
+  }]]);
 });
 
 test('跨作品使用游标分页，选中详情固定工作与版本，只有最新版本查询将 404 视作空', async t => {

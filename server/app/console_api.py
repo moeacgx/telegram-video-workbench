@@ -48,7 +48,8 @@ def console_router(db,authorize):
                     SELECT j.site,j.work_id,j.version,j.snapshot,j.confirmed_at,
                     bool_or(s.status='failed') AS failed,bool_or(s.status='unknown') AS reconcile,
                     bool_or({PENDING_PUBLISH_STEP}) AS pending,
-                    bool_or(s.kind='publish' AND s.status='succeeded') AS published
+                    bool_or(s.kind='publish' AND s.status='succeeded'
+                            AND (j.snapshot->'make_public' IS DISTINCT FROM 'false'::jsonb)) AS published
                     FROM latest j JOIN publish_steps s USING(site,work_id,version)
                     GROUP BY j.site,j.work_id,j.version,j.snapshot,j.confirmed_at) """
             counts=dict(c.execute(base+""", current_versions AS (

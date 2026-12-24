@@ -201,7 +201,7 @@ class PostgresPublishStore:
     def list_versions(self, site: str, work_id: UUID, *, before: int | None, limit: int) -> list[dict]:
         self._require_work(site, work_id)
         return self.conn.execute('''SELECT j.version, j.snapshot->>'title' AS title, j.confirmed_at,
-            coalesce(s.status = 'succeeded', false) AS published
+            coalesce(s.status = 'succeeded' AND (j.snapshot->'make_public' IS DISTINCT FROM 'false'::jsonb), false) AS published
             FROM publish_jobs AS j LEFT JOIN publish_steps AS s
               ON (s.site, s.work_id, s.version) = (j.site, j.work_id, j.version) AND s.kind = 'publish' AND s.subject = ''
             WHERE j.site = %s AND j.work_id = %s AND (%s::integer IS NULL OR j.version < %s)
@@ -254,7 +254,7 @@ class PostgresPublishStore:
     def confirm_saved(self, site: str, work_id: UUID, version: int, originals: Mapping[str, Original],
                       settings: Settings, *, metadata: Mapping | None = None,
                       bunny_directory: tuple[str, str, list[dict]] | None = None, write_allowed=None,
-                      reload_originals=None, media_cache_dir=None) -> FrozenSnapshot:
+                      reload_originals=None, media_cache_dir=None, make_public: bool = True) -> FrozenSnapshot:
         """Return the existing job even if its draft was edited or removed later.
 
         Originals and mapped site metadata are trusted, version-specific inputs.
@@ -293,7 +293,8 @@ class PostgresPublishStore:
                 settings = settings.model_copy(update={'bunny_collections': mappings})
             return self.job_service(write_allowed=write_allowed).confirm(key.site, key.version, draft, originals, settings,
                                                                          metadata=metadata, origins=store.frame_origins(self.conn, draft),
-                                                                         photo_origins=store.photo_origins(self.conn, draft))
+                                                                         photo_origins=store.photo_origins(self.conn, draft),
+                                                                         make_public=make_public)
 
     def get(self, key: SnapshotKey) -> FrozenSnapshot | FrozenAlbumSnapshot | None:
         self._require_work(key.site, key.work_id)

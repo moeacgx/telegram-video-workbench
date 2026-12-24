@@ -349,8 +349,9 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
         steps={job.steps.filter(step=>step.subject===episode.id&&step.kind!=='image')} disabled={blocked} onRecover={recover} onFence={fence}/>)}
       {job.images.length>0&&<ImageSteps key={job.version} images={job.images} steps={job.steps.filter(step=>step.kind==='image')}
         disabled={blocked} onRecover={recover}/>}
-      <ul>{job.steps.filter(step=>!step.subject&&!(draftSaved&&step.kind==='publish')).map(step=>
-        <StepLine key={`${job.version}:${step.kind}`} step={step} disabled={blocked} onRecover={recover} onFence={fence}/>)}</ul>
+      <ul>{job.steps.filter(step=>!step.subject&&!(draftSaved&&job.makePublic===undefined&&step.kind==='publish')).map(step=>
+        <StepLine key={`${job.version}:${step.kind}`} step={step} label={job.makePublic===false&&step.kind==='publish'?'保存为站点草稿':undefined}
+          disabled={blocked} onRecover={recover} onFence={fence}/>)}</ul>
       {canPublish&&(review===job.version?<div className="push-line">
         <p>{awaitingPublicWrite
           ?'补录批准后，可通过「请求对账」核验原公开请求。'

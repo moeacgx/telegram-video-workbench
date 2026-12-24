@@ -236,7 +236,7 @@ class JobService:
 
     def confirm(self, site: str, version: int, draft: Draft, originals: Mapping[str, Original], settings: Settings,
                 *, metadata: Mapping | None = None, origins: Mapping[UUID, FrameOrigin] | None = None,
-                photo_origins=None) -> FrozenSnapshot:
+                photo_origins=None, make_public: bool = True) -> FrozenSnapshot:
         key = SnapshotKey(site=site, work_id=draft.id, version=version)
         with self.snapshots.atomic(key.site, key.work_id):
             existing = self.snapshots.get(key)
@@ -245,7 +245,7 @@ class JobService:
             latest = self.snapshots.latest(key.site, key.work_id)
             if latest is not None and latest > version:
                 raise ValueError('cannot confirm an older version')
-            snapshot = (freeze_album(key, draft, settings, photo_origins) if draft.mode == 'album'
+            snapshot = (freeze_album(key, draft, settings, photo_origins, make_public=make_public) if draft.mode == 'album'
                         else freeze(key, draft, originals, settings, metadata, origins=origins))
             if not self._allows_writes(snapshot):
                 raise ValueError('发布能力状态已变化，请重新预检。')
@@ -373,8 +373,9 @@ class JobService:
         with self.snapshots.atomic(key.site, key.work_id):
             snapshot, states, superseded = self._load(key)
             approved_at = self._approval(key)
+            publish_done = _done(states.get((key, _s('publish'))))
             return JobStatus(key=key, superseded=superseded, approved_at=approved_at,
-                             published=_done(states.get((key, _s('publish')))),
+                             published=publish_done and (not is_album(snapshot) or snapshot.make_public),
                              states=tuple(self._decisions(snapshot, states, superseded, self.clock(), approved_at)))
 
     def can_approve_publication(self, key: SnapshotKey) -> bool:
@@ -937,10 +938,11 @@ def _validate(snapshot, states, state, data):
                 return
             if kind == 'download':
                 raise ValueError('相册没有逐集下载登记步骤。')
-            _expect(data, published=True, draft_version=key.version)
-            url = urlsplit(_required_text(data, 'url'))
-            if url.scheme != 'https' or not url.hostname or url.username is not None:
-                raise ValueError('publish receipt needs an HTTPS album URL')
+            _expect(data, published=snapshot.make_public, draft_version=key.version)
+            if snapshot.make_public:
+                url = urlsplit(_required_text(data, 'url'))
+                if url.scheme != 'https' or not url.hostname or url.username is not None:
+                    raise ValueError('publish receipt needs an HTTPS album URL')
             return
         site = _data(states, key, _s('site_draft'))
         _expect(data, site_work_id=site['site_work_id'])

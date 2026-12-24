@@ -287,6 +287,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 'progress': progress(part.state),
                 'evidence': evidence(part.state),
             } for part in status.states],
+            **({'makePublic': snapshot.make_public} if album else {}),
         }
 
     @router.get('/local-sites')
@@ -464,7 +465,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                           (work_id,version)).fetchone()
                     try:
                         config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
-                        r2_resolver.require_delivery_mode(config, True if album else (intent['make_public'] if intent else makePublic))
+                        r2_resolver.require_delivery_mode(config, intent['make_public'] if intent else makePublic)
                     except ValueError as exc:
                         return preview_result(current, [], has_episodes=bool(draft.episodes), use_originals=False,
                                               defaults_revision=revision,
@@ -504,9 +505,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 except store.Conflict:
                     raise HTTPException(409, '草稿版本已变化，请重新加载。') from None
                 album = draft.mode == 'album'
-                if album and not body.makePublic:
-                    raise HTTPException(422, '图片相册只支持公开发布，请通过携带明确公开意图的入口提交。')
-                make_public = True if album else body.makePublic
+                make_public = body.makePublic
                 prior = conn.execute('SELECT * FROM publish_preparations WHERE work_id=%s AND version=%s FOR UPDATE',
                                      (work_id, version)).fetchone()
                 if prior:
@@ -585,15 +584,19 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                     if album:
                         explicit = body.makePublic if body is not None else (
                             intent['make_public'] if intent is not None else None)
-                        if (explicit is not True or (intent is not None and not intent['make_public'])
-                                or (body is not None and body.makePublic is False)):
-                            raise HTTPException(422, '图片相册只支持公开发布，请通过携带明确公开意图的入口提交。')
+                        if explicit is not True and explicit is not False:
+                            raise HTTPException(422, '图片相册请明确选择公开发布或保存为站点草稿。')
+                        if intent is not None and explicit != intent['make_public']:
+                            raise HTTPException(409, '本版已按其他方式提交，请核对任务。')
+                        make_public = explicit
+                    else:
+                        make_public = bool(intent and intent['make_public'])
                     try:
                         revision, defaults = repo.image_defaults(lock=True)
                         if intent is None and body.defaultsRevision != revision:
                             raise HTTPException(409, '请重新预检共享图片默认值，核对图片去向后再确认。')
                         config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
-                        r2_resolver.require_delivery_mode(config, True if album else bool(intent and intent['make_public']))
+                        r2_resolver.require_delivery_mode(config, make_public)
                         if not album and any(not frame.image or (prepared is not None and frame.source not in ('upload', 'photo') and not frame.originId) for frame in draft.frames):
                             raise ValueError('仍有待截帧时间点，请提交后台处理。')
                         originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
@@ -604,7 +607,8 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         repo.confirm_saved(key.site, work_id, version, originals, config,
                                            reload_originals=lambda saved: load_originals(conn, saved),
                                            media_cache_dir=settings.media_cache_dir,
-                                            write_allowed=lambda snapshot: access(repo).allows(snapshot)
+                                           make_public=make_public,
+                                           write_allowed=lambda snapshot: access(repo).allows(snapshot)
                                             and r2_resolver.valid_job(conn,snapshot,settings))
                         store.mark_assets_submitted(conn,work_id)
                     except (store.Conflict, PublicationUnsettled):

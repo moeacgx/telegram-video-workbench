@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 from psycopg import sql
 
 from app import store
@@ -136,6 +137,27 @@ def test_capability_fences_replaced_and_expired_instances_and_keeps_history(data
             row, = repo.list_versions(site, draft.id, before=None, limit=1)
             assert (row['version'], row['title'], row['published']) == (1, draft.title, False)
             assert repo.list_versions(site, draft.id, before=1, limit=1) == []
+
+
+def test_list_versions_keeps_album_draft_unpublished(database):
+    site = 'https://site.example.test'
+    album, video = uuid4(), uuid4()
+    with database() as conn:
+        for work, snapshot in (
+            (album, {'kind': 'album', 'make_public': False}),
+            (video, {'kind': 'video'}),
+        ):
+            conn.execute('INSERT INTO publish_jobs (site, work_id, version, snapshot) VALUES (%s, %s, 1, %s)',
+                         (site, work, Jsonb({'key': {'site': site, 'work_id': str(work), 'version': 1},
+                                             'title': '作品', **snapshot})))
+            conn.execute("INSERT INTO publish_steps (site, work_id, version, kind, subject, status, receipt) "
+                         "VALUES (%s, %s, 1, 'publish', '', 'succeeded', %s)",
+                         (site, work, Jsonb({'published': True})))
+        repo = PostgresPublishStore(conn)
+        with repo.atomic(site, album):
+            assert repo.list_versions(site, album, before=None, limit=1)[0]['published'] is False
+        with repo.atomic(site, video):
+            assert repo.list_versions(site, video, before=None, limit=1)[0]['published'] is True
 
 
 def test_confirmation_is_idempotent_after_edit_and_pins_independent_orders(database, sample):
