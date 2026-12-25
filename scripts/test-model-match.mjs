@@ -6,7 +6,7 @@ import {editDistance,matchModels,normalizeModelText} from '../src/model-match.ts
 import {modelCandidates,workTitleParts} from '../src/work-title.ts';
 
 async function load(entry){
-  const {outputFiles}=await build({entryPoints:[entry],bundle:true,platform:'node',write:false,format:'cjs',loader:{'.jpg':'empty','.css':'empty','.webm':'empty'}});
+  const {outputFiles}=await build({entryPoints:[entry],bundle:true,platform:'node',packages:'external',write:false,format:'cjs',loader:{'.jpg':'empty','.css':'empty','.webm':'empty'}});
   const module={exports:{}};
   Function('require','module',outputFiles[0].text)(createRequire(import.meta.url),module);
   return module.exports;
@@ -129,4 +129,41 @@ test('人物已命中时 Bunny 合集只走精确、绑定或包含匹配', asyn
   assert.equal(approximate.person?.id,'p-pang');
   assert.equal(approximate.target,undefined);
   assert.deepEqual(approximate.rows,[]);
+});
+
+test('合集总时长统计兼容缺失集，占位标题与完整快捷词均可用于合集', async () => {
+  const {summarizeDurations,workTitleDuration,isPlaceholderCollectionTitle,modelCandidates,workTitleParts}=await load('src/work-title.ts');
+  const {WorkTitleInput}=await load('src/work-title-input.tsx');
+  const {createElement}=await import('react');
+  const {renderToStaticMarkup}=await import('react-dom/server');
+
+  assert.deepEqual(summarizeDurations([90.4, 150.6, 0]), {
+    totalSeconds: 241,
+    knownCount: 2,
+    missingCount: 1,
+    totalMinutesText: '4分钟',
+  });
+  assert.equal(workTitleDuration([90.4, 150.6, 0]), '4分钟');
+  assert.equal(isPlaceholderCollectionTitle('17 条素材的小合集'), true);
+  assert.equal(isPlaceholderCollectionTitle('紫蛋 46分钟'), false);
+  assert.ok(modelCandidates(['# | zidan670【zhou063】2024年09月12日更新付费群内资源']).includes('zidan670'));
+
+  const html=renderToStaticMarkup(createElement(WorkTitleInput,{
+    title:'17 条素材的小合集',
+    busy:false,
+    original:'',
+    parts:workTitleParts(['#紫蛋 | zidan670 2024年09月12日更新付费群内资源']),
+    single:false,
+    durations:[1200,1560],
+    people:['紫蛋'],
+    outfits:['黑丝','旗袍'],
+    playstyles:['剧情'],
+    onChange(){},
+  }));
+  assert.match(html,/合集标题/);
+  assert.match(html,/博主 · 紫蛋/);
+  assert.match(html,/年月 · 24年9月作品/);
+  assert.match(html,/时长 · 46分钟/);
+  assert.match(html,/服装 · 黑丝、旗袍/);
+  assert.match(html,/玩法 · 剧情/);
 });

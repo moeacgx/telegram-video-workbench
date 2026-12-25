@@ -38,7 +38,7 @@ import {PublishOptions,PushSettings,selectedSiteOptions,useBunnyDirectory,useSit
 import {PointInput,PointSource,useTimepoints,type PointInputs} from './timepoints';
 import {AssetTitleEditor,AssetTitleStatus} from './asset-title';
 import {WorkTitleInput} from './work-title-input';
-import {workTitleParts} from './work-title';
+import {summarizeDurations,workTitleParts} from './work-title';
 import {AssetFieldsEditor} from './asset-fields-editor';
 import {FieldRulesBatch,FieldRulesSettings} from './field-rules';
 import {latestAssetTitle,startAssetTitleRequest,updateKnownAssetTitle} from './asset-title-state';
@@ -418,8 +418,9 @@ function App(){
     if(next.kind==='collection'){
       if(!picked.length){setIssue('先勾选一条或多条素材，再创建小合集。');return}
       const id=crypto.randomUUID();
-      const value:Draft={id,mode:'collection',title:`${picked.length} 条素材的小合集`,note:'',date:server?'':'2026-12-06',permission:'公开',
-        episodes:picked.map(asset=>({id:crypto.randomUUID(),asset,title:cardOf(asset).title})),frames:[],cover:null};
+      const title=`${picked.length} 条素材的小合集`;
+      const value:Draft={id,mode:'collection',title,note:'',date:server?'':'2026-12-06',permission:'公开',
+        episodes:picked.map(asset=>({id:crypto.randomUUID(),asset,title})),frames:[],cover:null};
       openEditor({kind:'collection',id},value,server);
     }
   };
@@ -481,9 +482,9 @@ function App(){
     if(!uniqueVideos.length||!uniquePhotos.length)return;
     if(uniquePhotos.length>200){setIssue('视频作品最多支持 200 张图片，请减少勾选后重试。');return}
     const id=crypto.randomUUID();
-    const episodes=uniqueVideos.map(asset=>({id:crypto.randomUUID(),asset,title:cardOf(asset).title||asset}));
     const photos=pendingPhotosFromItems(photoItems(uniquePhotos));
     const title=(cardOf(uniqueVideos[0]).title||`图文视频帖子（${photos.length} 张图片）`).slice(0,300);
+    const episodes=uniqueVideos.map(asset=>({id:crypto.randomUUID(),asset,title}));
     const base:Draft={id,mode:'collection',title,note:'',date:'',permission:'公开',episodes,frames:[],photos:[],cover:null};
     const merged=mergePhotos(base,photos,episodes[0].id).draft;
     openEditor({kind:'collection',id},merged,server);
@@ -930,15 +931,41 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const routes=server?null:summarizeDestination(D,settings);
   const imageSettings=server?sharedSettings:settings;
   const siteDirectory=useSiteDirectory(server);
-  const original=single?current?.sourceText?.trim().split(/\r?\n/,1)[0]??'':'';
-  const assetTitle=single?current?.title??'':'';
+  const episodeCards=D.episodes.map(episode=>cardOf(episode.asset));
+  const orderedCards=current?[current,...episodeCards.filter(card=>card!==current)]:episodeCards;
+  const originalLines=orderedCards.map(card=>card.sourceText?.trim().split(/\r?\n/,1)[0]??'').filter(Boolean);
+  const original=originalLines[0]??'';
+  const assetTitles=orderedCards.map(card=>card.title).filter(Boolean);
   const initialTitle=single?ep?.title??'':'';
   const openedTitle=useRef(D.title);
-  const parts=workTitleParts([original,assetTitle,initialTitle,openedTitle.current]);
-  const sourceTitle=parts.author?'#'+parts.author:original||initialTitle||assetTitle;
+  const parts=workTitleParts([...originalLines,...assetTitles,initialTitle,openedTitle.current]);
+  const sourceTitle=parts.author?'#'+parts.author:original||assetTitles[0]||initialTitle;
   const bunny=useBunnyDirectory(server,D,siteDirectory,sourceTitle);
   const fields=selectedSiteOptions(D.metadata,siteDirectory);
   const selectedNames=(key:string)=>fields.find(field=>field.key===key)?.activeNames??[];
+  const durations=episodeCards.map(card=>card.duration);
+  const durationSummary=summarizeDurations(durations);
+  const [customEpisodeTitles,setCustomEpisodeTitles]=useState<string[]>([]);
+  useEffect(()=>{setCustomEpisodeTitles([])},[D.id]);
+  const changeWorkTitle=(nextTitle:string)=>{
+    if(single){edit({title:nextTitle});return}
+    const custom=new Set(customEpisodeTitles);
+    edit({
+      title:nextTitle,
+      episodes:D.episodes.map(item=>!custom.has(item.id)||item.title===D.title?{...item,title:nextTitle}:item),
+    });
+  };
+  const changeEpisodeTitle=(episodeId:string,nextTitle:string)=>{
+    const follows=!nextTitle.trim()||nextTitle===D.title;
+    setCustomEpisodeTitles(prev=>follows?prev.filter(id=>id!==episodeId):prev.includes(episodeId)?prev:[...prev,episodeId]);
+    edit({episodes:D.episodes.map(item=>item.id===episodeId?{...item,title:nextTitle}:item)});
+  };
+  const syncAllEpisodeTitles=()=>{
+    setCustomEpisodeTitles([]);
+    edit({episodes:D.episodes.map(item=>({...item,title:D.title}))});
+    setNotice('全部视频分集已同步为合集标题。');
+  };
+  const hasCustomEpisodeTitles=!single&&D.episodes.some(item=>item.title!==D.title);
   const [readingImages,setReadingImages]=useState(false);
   const [dropZone,setDropZone]=useState('');
   const imageOperation=useRef(false),alive=useRef(true),latest=useRef(D);
@@ -1066,12 +1093,14 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   return <div className="workbench" onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()}} onDrop={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()}}>
     <div className="workbench-head">
       {busy&&<span className="badge warn" role="status">处理中</span>}
-      <small>{D.frames.length} 张图或时间点 · 手传 {D.frames.filter(f=>f.source==='upload').length} 张</small>
+      <small>{!single&&`共 ${D.episodes.length} 集${durationSummary.totalSeconds>0?` · 总时长 ${time(durationSummary.totalSeconds*1000)}（${durationSummary.totalMinutesText}）`:' · 总时长未知'}${durationSummary.missingCount?`（含 ${durationSummary.missingCount} 集未知）`:''} · `}{D.frames.length} 张图或时间点 · 手传 {D.frames.filter(f=>f.source==='upload').length} 张</small>
     </div>
     <div className="editor-scroll">
       <article className="panel editor-group">
       {!single&&<aside className="bin" aria-label="分集列表" inert={busy}>
-        <div className="section-title"><Film size={15}/><h2>分集</h2><span>{D.episodes.length} 集</span></div>
+        <div className="section-title"><Film size={15}/><h2>分集</h2><span>{D.episodes.length} 集{durationSummary.totalSeconds>0?` · 总时长 ${time(durationSummary.totalSeconds*1000)}（${durationSummary.totalMinutesText}）`:' · 时长未知'}{durationSummary.missingCount?` · 含 ${durationSummary.missingCount} 集未知`:''}</span>
+          {hasCustomEpisodeTitles&&<Button className="small" variant="ghost" disabled={busy} onClick={syncAllEpisodeTitles}>同步合集标题</Button>}
+        </div>
         <p className="hint">拖动把手或用箭头调集序，不改变图序与对象键。</p>
         <ol data-testid="episodes">{D.episodes.map((e,i)=><li key={e.id} data-asset={e.asset} data-episode={e.id} className={`episode ${ep?.id===e.id?'current':''}`} {...sortable('episode',e.id,from=>moveEpisode(D.episodes.findIndex(x=>x.id===from),i))}><span draggable={!busy} className="handle" title="拖动分集"><GripVertical size={14}/></span><button className="episode-pick" disabled={busy} aria-pressed={ep?.id===e.id} onClick={()=>selectEpisode(e.id)}>
           {cardOf(e.asset).real?<TelegramThumbnail assetId={e.asset} className="thumb-blank small" size={14}/>:cardOf(e.asset).still?<img alt="" src={cardOf(e.asset).still}/>:<span className="thumb-blank small"><Film size={14}/></span>}
@@ -1087,7 +1116,13 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
             <AssetFieldsEditor assetId={current.id}/>
           </>}
           </details>
-          {!single&&<label>第 {number(ep.id)} 集 · 分集标题<input value={ep.title} disabled={busy} onChange={e=>edit({episodes:D.episodes.map(x=>x.id===ep.id?{...x,title:e.target.value}:x)})}/></label>}
+          {!single&&<div className="episode-title-field"><label>第 {number(ep.id)} 集 · 分集标题
+            <input value={ep.title} disabled={busy} placeholder={D.title} onChange={e=>changeEpisodeTitle(ep.id,e.target.value)}/>
+          </label>
+          <div className="push-line">
+            <small>{customEpisodeTitles.includes(ep.id)&&ep.title!==D.title?'已自定义独立标题':'默认跟随合集标题'}</small>
+            {ep.title!==D.title&&<Button className="small" variant="ghost" disabled={busy} onClick={()=>changeEpisodeTitle(ep.id,D.title)}>采用合集标题</Button>}
+          </div></div>}
         </section>
         <section className="point-editor">
           <PointInput value={input?.text??''} onChange={text=>points.changeInput(ep.id,text,input?.frameId)}
@@ -1121,8 +1156,8 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
           <div className="section-title"><SlidersHorizontal size={15}/><h2>作品资料</h2></div>
           <div className="inspector-body">
             <WorkTitleInput key={D.id} title={D.title} busy={busy} original={original} parts={parts}
-              single={single} durations={D.episodes.map(episode=>cardOf(episode.asset).duration)}
-              onChange={title=>edit({title})} people={selectedNames('person')} outfits={selectedNames('outfit')}/>
+              single={single} durations={durations}
+              onChange={changeWorkTitle} people={selectedNames('person')} outfits={selectedNames('outfit')} playstyles={selectedNames('playstyle')}/>
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
             <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')?'Telegram 原图':D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片</small></span></Button>
