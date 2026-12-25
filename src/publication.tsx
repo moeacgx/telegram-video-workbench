@@ -1,14 +1,15 @@
 import {useEffect,useRef,useState} from 'react';
+import {Eye} from 'lucide-react';
 import type {Draft} from './model';
 import {originalCachePath,observeOriginalCache,type CacheState} from './original-cache';
 import {canConfirmVersion,getJobStatus,getStepRecovery,isPublicImageUrl,isSavedSiteDraft,listPublishJobs,listPublishVersions,listLocalSites,
-  readPreflight,readPublishCapability,readPublishJob,requestSiteWriteFence,requestStepRecovery,submitPublication} from './publication-api';
+  readPreflight,readPublishCapability,readPublishJob,requestSiteWriteFence,requestStepRecovery,submitPreparation,submitPublication} from './publication-api';
 import type {PlannedImage,Preflight,PublishCapability,PublishEpisode,PublishImage,PublishJob,PublishStep,PublishVersion,StepKind} from './publication-api';
 import {Button,Modal} from './ui';
 import {useSyncExternalStore} from 'react';
 import {publicationSelection,resolveRoute,subscribeRoute,writeRoute} from './app-routes';
 import {listPreparations,type PendingPreparation} from './publication-api';
-import {PreparationError} from './submission-preview';
+import {PreparationError,PublishedRecordPreview} from './submission-preview';
 
 const stepNames:Record<StepKind,string>={source:'核验素材',r2_original:'R2 原片',bunny_upload:'Bunny 上传',bunny_ready:'Bunny 播放',
   image:'图片核验',site_preflight:'站点来源核对',site_draft:'站点草稿与图片',download:'下载登记',
@@ -264,6 +265,7 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
   const [notice,setNotice]=useState('');
   const [pending,setPending]=useState(false);
   const [review,setReview]=useState<number|null>(null);
+  const [previewOpen,setPreviewOpen]=useState(false);
   const [refresh,setRefresh]=useState(0);
   const reading=useRef<AbortController|null>(null);
   const writing=useRef<AbortController|null>(null);
@@ -344,7 +346,14 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
         {blockers.map((reason,i)=><li key={`${i}:${reason}`}>{reason}</li>)}
       </ul>}
       {job.sourceDateUnsynced&&<p>源内容更新日已保存在工作台。</p>}
-      {job.published&&job.workUrl&&<a href={job.workUrl} target="_blank" rel="noreferrer">打开站点作品</a>}
+      <div className="push-line">
+        <Button className="small" onClick={()=>setPreviewOpen(true)}><Eye size={13}/>发布预览</Button>
+        {job.published&&job.workUrl&&<a href={job.workUrl} target="_blank" rel="noreferrer">打开站点作品</a>}
+      </div>
+      <Modal open={previewOpen} onOpenChange={setPreviewOpen} className="submission-review" label="发布预览"
+        description={`${job.preview?.kind==='album'?'图片相册':'视频作品'} · 第 ${job.version} 版 · ${jobStatus}`}>
+        {previewOpen&&<PublishedRecordPreview job={job} close={()=>setPreviewOpen(false)}/>}
+      </Modal>
       {job.episodes.map(episode=><EpisodeSteps key={`${job.version}:${episode.id}`} episode={episode}
         steps={job.steps.filter(step=>step.subject===episode.id&&step.kind!=='image')} disabled={blocked} onRecover={recover} onFence={fence}/>)}
       {job.images.length>0&&<ImageSteps key={job.version} images={job.images} steps={job.steps.filter(step=>step.kind==='image')}
@@ -426,6 +435,9 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
   const setCurrent=(value:typeof current)=>{const q=new URLSearchParams(frozenSite?{site:frozenSite}:{});if(stateFilter)q.set('state',stateFilter);if(value){q.set('work',value.workId);q.set('version',String(value.version))}writeRoute(history?'publishing/history':'publishing/queue',q)};
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
+  const [previewJob,setPreviewJob]=useState<PublishJob|null>(null);
+  const [retryingPrep,setRetryingPrep]=useState('');
+  const [retryPrepError,setRetryPrepError]=useState('');
   const request=useRef<AbortController|null>(null);
 
   useEffect(()=>{
@@ -478,6 +490,22 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
     }
   }
 
+  async function retryPreparation(task:PendingPreparation){
+    if(!task.workId||task.defaultsRevision==null||task.serviceRevision==null||retryingPrep)return;
+    setRetryingPrep(task.slot);setRetryPrepError('');
+    try{
+      await submitPreparation(task.workId,task.version,{
+        site:task.site??frozenSite,serviceRevision:task.serviceRevision,enabled:true,ready:true,
+        configurationMissing:[],contractBlockers:[],
+      },task.defaultsRevision,!!task.makePublic,true);
+      await load(null);
+    }catch(e){
+      setRetryPrepError(message(e));
+    }finally{
+      setRetryingPrep('');
+    }
+  }
+
   return <div className="push-form">
     <div className="push-line"><strong>目标站点</strong>
       {sites.length<=1&&(!frozenSite||sites.includes(frozenSite))?<span>{frozenSite||sites[0]||'暂无记录'}</span>:
@@ -495,6 +523,7 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
       {error&&<div role="alert"><p>本地记录未读到。{error}</p>
         <p>请重读并核对数据库和管理员会话。未读到不代表历史为空，当前发布配置不影响此处的历史读取。</p></div>}
       {!loading&&!error&&!items.length&&!preparing.length&&<p>还没有已确认的发布任务。</p>}
+      {retryPrepError&&<p role="alert">重试准备失败：{retryPrepError}</p>}
       {!!preparing.length&&<ul className="route-list">{preparing.map(task=>{
         const download=task.download;
         const remaining=download?.downloadSize&&download.downloadSpeedBps
@@ -509,21 +538,31 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
           :download?.state==='failed'?'原片下载失败，正在更新任务状态。'
           :task.waitingFor?'正在请求原片，随后会开始下载。'
           :'后台正在准备素材。';
+        const canRetry=task.state==='failed'&&!!task.workId&&task.defaultsRevision!=null&&task.serviceRevision!=null;
         return <li key={task.slot}>
           <strong>{task.title}</strong>
-          <span>第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
+          <span>{task.isAlbum?'相册 · ':''}第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
           <p role={task.state==='failed'?'alert':'status'}>{progress}</p>
           {task.error&&<PreparationError message={task.error}/>}
-          <Button onClick={()=>writeRoute('library',new URLSearchParams({slot:task.slot}))}>{task.state==='failed'?'打开编辑台重试':'查看处理进度'}</Button>
+          {canRetry&&<Button className="small" disabled={retryingPrep===task.slot} onClick={()=>void retryPreparation(task)}>
+            {retryingPrep===task.slot?'正在重试…':'重试准备'}
+          </Button>}
         </li>;
       })}</ul>}
       <ul className="route-list">{items.map(item=><li key={item.workId}>
-        <strong>{item.title}</strong><span>第 {item.version} 版 · {getJobStatus(item)}</span>
+        <strong>{item.title}</strong><span>{item.preview?.kind==='album'?'相册 · ':''}第 {item.version} 版 · {getJobStatus(item)}</span>
           {history&&<VersionHistory workId={item.workId} latest={item.version} frozenSite={frozenSite} onSelect={version=>setCurrent({workId:item.workId,version})}/>}
-          <div><Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
-          aria-label={`查看 ${item.title} 第 ${item.version} 版任务`}>查看任务</Button>
-          {item.slot&&<Button className="small" onClick={()=>writeRoute('library',new URLSearchParams({slot:item.slot!}))}>打开编辑台</Button>}</div>
+          <div className="push-line">
+            <Button className="small" onClick={()=>setPreviewJob(item)}
+              aria-label={`查看 ${item.title} 第 ${item.version} 版发布预览`}><Eye size={13}/>发布预览</Button>
+            <Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
+              aria-label={`查看 ${item.title} 第 ${item.version} 版任务`}>查看任务</Button>
+          </div>
       </li>)}</ul>
+      <Modal open={!!previewJob} onOpenChange={open=>{if(!open)setPreviewJob(null)}} className="submission-review" label="发布预览"
+        description={previewJob?`${previewJob.preview?.kind==='album'?'图片相册':'视频作品'} · 第 ${previewJob.version} 版 · ${getJobStatus(previewJob)}`:''}>
+        {previewJob&&<PublishedRecordPreview job={previewJob} close={()=>setPreviewJob(null)}/>}
+      </Modal>
       {next&&<div><Button disabled={loading} onClick={()=>void load(next)}>载入更多任务</Button></div>}
     </>}
   </div>;

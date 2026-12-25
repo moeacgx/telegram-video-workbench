@@ -84,6 +84,15 @@ export function mergePhotos(draft:Draft,incoming:DraftPhoto[],episodeId?:string)
   };
 }
 
+export function pendingPhotosFromItems(items:PhotoImportItem[]):DraftPhoto[]{
+  return items.map(item=>({
+    id:crypto.randomUUID(),
+    asset:item.id,
+    image:'',
+    name:(item.title||'图片').slice(0,300),
+  }));
+}
+
 export function exportFailed(failed:PhotoPullFailure[]){
   const shown=failed.slice(0,4).map(item=>`${item.item.title}（${item.message}）`).join('；');
   return `${shown}${failed.length>4?` 等 ${failed.length} 张`:''}`;

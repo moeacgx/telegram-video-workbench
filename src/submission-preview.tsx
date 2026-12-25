@@ -1,12 +1,15 @@
 import {useEffect,useRef,useState} from 'react';
 import type {ReactNode} from 'react';
-import {Clock,Play} from 'lucide-react';
-import type {Draft,Frame} from './model';
+import {Clock,ExternalLink,Images,Play} from 'lucide-react';
+import type {Card,Draft,DraftPhoto,Frame} from './model';
 import {time} from './model';
 import {Button} from './ui';
 import {TelegramThumbnail} from './telegram-thumbnail';
+import {PhotoLightbox,type PhotoLightboxItem} from './photo-lightbox';
 import {observeOriginalCache,readOriginalCache,type CacheState} from './original-cache';
 import type {ImageRoute,ImageRoutes} from './routes';
+import {getJobStatus,type PublishJob} from './publication-api';
+import {selectedSiteOptions,useSiteDirectory} from './push';
 
 export type ReviewDetails={
   bunnyName?:string;
@@ -17,6 +20,14 @@ export type ReviewDetails={
 
 type SourceCheck={ready:boolean;downloading?:boolean;error?:string};
 type PreviewState={sources:Record<string,SourceCheck>;pictures:Record<string,string>;errors:Record<string,string>};
+
+const PERMISSION_LABELS:Record<string,string>={FREE:'公开',VIP:'会员',PAY:'付费'};
+
+function formatTime(value?:string|null){
+  if(!value)return '';
+  const date=new Date(value);
+  return Number.isNaN(date.getTime())?value:date.toLocaleString('zh-CN',{hour12:false});
+}
 
 // 只在打开预览时检查。相同素材共用一次检查，封面和图集共用同一张截帧。
 function usePreviewMedia(draft:Draft){
@@ -49,7 +60,7 @@ function usePreviewMedia(draft:Draft){
     }
     async function preview(){
       await Promise.all([check(),check()]);
-      const frames=draft.frames.filter(f=>!f.image&&f.ms!==null&&ready.has(f.asset));
+      const frames=draft.frames.filter(f=>!f.image&&f.ms!==null&&f.source!=='photo'&&f.source!=='upload'&&ready.has(f.asset));
       frames.sort((a,b)=>Number(b.id===draft.cover?.frameId)-Number(a.id===draft.cover?.frameId));
       for(const frame of frames){
         if(signal.aborted)return;
@@ -124,42 +135,69 @@ function destination(route?:ImageRoute){
 
 type PreviewProps=ReviewDetails&{
   draft:Draft;
-  children:(blocked:boolean)=>ReactNode;
+  makePublic?:boolean;
+  issues?:string[];
+  children?:(blocked:boolean)=>ReactNode;
   close:()=>void;
 };
 
-export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,children,close}:PreviewProps){
+export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,makePublic,issues,children,close}:PreviewProps){
   const {media,refresh,retrieve,retrieving,retrievalError}=usePreviewMedia(draft);
   const [playing,setPlaying]=useState('');
   const [playError,setPlayError]=useState(false);
   const [expanded,setExpanded]=useState('');
+  const [lightbox,setLightbox]=useState<{items:PhotoLightboxItem[];index:number}|null>(null);
   const cover=draft.frames.find(f=>f.id===draft.cover?.frameId);
+  const coverPhoto=draft.cover?.photoId?(draft.photos??[]).find(p=>p.id===draft.cover?.photoId):undefined;
   const episodeNumbers=new Map(draft.episodes.map((episode,index)=>[episode.id,index+1]));
   const checking=draft.episodes.some(e=>!media.sources[e.asset]);
   const failed=Object.values(media.sources).some(s=>s.error);
-  const pending=draft.frames.filter(f=>!f.image&&!media.pictures[f.id]&&!media.errors[f.id]);
+  const pending=draft.frames.filter(f=>!f.image&&f.source!=='photo'&&f.source!=='upload'&&!media.pictures[f.id]&&!media.errors[f.id]);
+  const pendingPhotos=draft.frames.filter(f=>f.source==='photo'&&!f.image).length+(coverPhoto&&!draft.cover?.image?1:0);
   const frameErrors=Object.keys(media.errors).length>0;
   const coverRoute=draft.routes?.cover??images?.cover;
   const shotRoute=draft.routes?.shots??images?.shots;
+  const photoLightboxList:PhotoLightboxItem[]=(draft.photos??[]).map(p=>({assetId:p.asset,title:p.name||'Telegram 图片'}));
+
+  function openPhotoZoom(assetId:string,title:string){
+    const index=photoLightboxList.findIndex(item=>item.assetId===assetId);
+    if(index>=0)setLightbox({items:photoLightboxList,index});
+    else setLightbox({items:[{assetId,title}],index:0});
+  }
+
   function picture(frame:Frame|undefined,alt:string){
     const url=frame?frame.image||media.pictures[frame.id]:draft.cover?.image;
-    if(url)return <button className="review-photo" aria-label={`放大${alt}`} onClick={()=>setExpanded(url)}>
+    if(url)return <button type="button" className="review-photo" aria-label={`放大${alt}`} onClick={()=>setExpanded(url)}>
       <img src={url} alt={alt} loading="lazy"/>
     </button>;
+    if(frame?.source==='photo'){
+      return <button type="button" className="review-photo" aria-label={`查看大图 ${alt}`} onClick={()=>openPhotoZoom(frame.asset,frame.name||alt)}>
+        <TelegramThumbnail assetId={frame.asset}/>
+        <small>Telegram 原图</small>
+      </button>;
+    }
+    if(!frame&&coverPhoto){
+      return <button type="button" className="review-photo" aria-label={`查看大图 ${alt}`} onClick={()=>openPhotoZoom(coverPhoto.asset,draft.cover?.name||alt)}>
+        <TelegramThumbnail assetId={coverPhoto.asset}/>
+        <small>Telegram 原图</small>
+      </button>;
+    }
     if(!frame)return <span className="review-placeholder">未选封面</span>;
     return <span className="review-placeholder">
       <TelegramThumbnail assetId={frame.asset}/>
       <small><Clock size={12}/>{time(frame.ms,true)} · {media.errors[frame.id]?'预览失败':media.sources[frame.asset]?.ready?'正在截帧':'待截帧'}</small>
     </span>;
   }
+
   return <>
     <div className="review-content">
       <section className="review-summary">
         <figure>{picture(cover,'作品封面')}<figcaption>封面{cover&&` · 第 ${episodeNumbers.get(cover.episode)} 集`}</figcaption></figure>
         <div>
-          <h3>{draft.title}</h3>
+          <h3>{draft.title.trim()||'未填写标题'}</h3>
           <p className="review-note">{draft.note||'未填写简介'}</p>
           <dl>
+            {makePublic!==undefined&&<><dt>发布方式</dt><dd>{makePublic?'公开发布':'保存为站点草稿'}</dd></>}
             <dt>观看权限</dt><dd>{draft.permission}{draft.permission==='付费'&&` · ${draft.metadata?.price||'未填价格'}`}</dd>
             {draft.date&&<><dt>源更新日</dt><dd>{draft.date}</dd></>}
             <dt>Bunny 合集</dt><dd>{bunnyName||'未选择'}</dd>
@@ -169,7 +207,7 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,chil
           </dl>
         </div>
       </section>
-      {expanded&&<button className="review-large" onClick={()=>setExpanded('')} aria-label="收起大图">
+      {expanded&&<button type="button" className="review-large" onClick={()=>setExpanded('')} aria-label="收起大图">
         <img src={expanded} alt="大图预览"/><span>点击收起</span>
       </button>}
       <section>
@@ -202,6 +240,7 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,chil
       <section>
         <h3>图集 · {draft.frames.length} 张</h3>
         {pending.length>0&&<p role="status">还有 {pending.length} 张待截帧。带时间标记的缩略图为素材预览，提交后按标注时间截取。</p>}
+        {pendingPhotos>0&&<p role="status">含 {pendingPhotos} 张 Telegram 图片，提交后由后台自动拉取原图。</p>}
         <ol className="review-gallery">{draft.frames.map((frame,index)=><li key={frame.id}>
           {picture(frame,`图 ${index+1}`)}
           <small>图 {index+1} · 第 {episodeNumbers.get(frame.episode)} 集{frame.id===cover?.id&&' · 封面'}</small>
@@ -215,11 +254,212 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,chil
       </section>
     </div>
     <div className="review-actions">
-      {bunnyIssue&&<p role="alert">{bunnyIssue}</p>}
+      {!!issues?.length&&<ul className="publish-checklist" role="alert">{issues.map(item=><li key={item}>{item}</li>)}</ul>}
+      {bunnyIssue&&!issues?.includes(bunnyIssue)&&<p role="alert">{bunnyIssue}</p>}
       {failed&&<p role="alert">有分集无法取得原片，请查看上方原因，处理后重新检查。</p>}
       {frameErrors&&<p role="alert">部分时间点无法预览，请核对图集中的提示。</p>}
       <div className="push-line"><Button onClick={close}>返回编辑</Button>
-        {children(checking||failed||!!bunnyIssue)}
+        {children?.(checking||failed||!!bunnyIssue)}
+      </div>
+    </div>
+    <PhotoLightbox items={lightbox?.items??[]} index={lightbox?.index??0} open={!!lightbox}
+      onOpenChange={open=>{if(!open)setLightbox(null)}}
+      onIndexChange={index=>setLightbox(current=>current?{...current,index}:current)}/>
+  </>;
+}
+
+type AlbumPreviewProps={
+  draft:Draft;
+  people:string[];
+  stalePeople?:string[];
+  images:ImageRoutes|null;
+  makePublic:boolean;
+  site?:string;
+  cardOf:(id:string)=>Card;
+  issues?:string[];
+  children?:ReactNode;
+  close:()=>void;
+};
+
+export function AlbumSubmissionPreview({draft,people,stalePeople=[],images,makePublic,site,cardOf,issues,children,close}:AlbumPreviewProps){
+  const photos=draft.photos??[];
+  const coverIndex=Math.min(Math.max(draft.coverIndex??0,0),Math.max(photos.length-1,0));
+  const coverPhoto=photos[coverIndex];
+  const [expanded,setExpanded]=useState('');
+  const [lightbox,setLightbox]=useState<number|null>(null);
+  const coverRoute=draft.routes?.cover??images?.cover;
+  const pendingCount=photos.filter(photo=>!photo.image).length;
+
+  const titleOf=(photo:DraftPhoto)=>{
+    const title=cardOf(photo.asset).title;
+    return title&&!title.startsWith('素材 ')?title:photo.name||title||'图片';
+  };
+  const lightboxItems:PhotoLightboxItem[]=photos.map(photo=>({
+    assetId:photo.asset,
+    title:titleOf(photo),
+    sourceName:cardOf(photo.asset).sourceName,
+  }));
+
+  function renderPhoto(photo:DraftPhoto|undefined,index:number,alt:string){
+    if(!photo)return <span className="review-placeholder">暂无图片</span>;
+    if(photo.image){
+      return <button type="button" className="review-photo" aria-label={`放大${alt}`} onClick={()=>setExpanded(photo.image)}>
+        <img src={photo.image} alt={alt} loading="lazy"/>
+      </button>;
+    }
+    return <button type="button" className="review-photo" aria-label={`查看大图 ${alt}`} onClick={()=>setLightbox(index)}>
+      <TelegramThumbnail assetId={photo.asset}/>
+    </button>;
+  }
+
+  return <>
+    <div className="review-content">
+      <section className="review-summary">
+        <figure>
+          {renderPhoto(coverPhoto,coverIndex,'相册封面')}
+          <figcaption>封面 · 第 {photos.length?coverIndex+1:0} / {photos.length} 张</figcaption>
+        </figure>
+        <div>
+          <div className="review-badges">
+            <span className="tag primary">图片相册</span>
+            <span className="tag">{makePublic?'公开发布':'保存为站点草稿'}</span>
+          </div>
+          <h3>{draft.title.trim()||'未填写相册标题'}</h3>
+          <p className="review-note">{draft.note||'未填写简介'}</p>
+          <dl>
+            <dt>博主</dt><dd>{[...people,...stalePeople.map(id=>`已失效：${id}`)].join('、')||'未选择'}</dd>
+            <dt>定时公开</dt><dd>{!makePublic?'保存为站点草稿时不定时':draft.publishedAt?formatTime(draft.publishedAt):'立即公开'}</dd>
+            <dt>搜索引擎</dt><dd>{draft.forceNoindex?'禁止索引（forceNoindex）':'默认允许'}</dd>
+            {site&&<><dt>目标站点</dt><dd>{site}</dd></>}
+            <dt>图片去向</dt><dd>{destination(coverRoute)}</dd>
+          </dl>
+        </div>
+      </section>
+      {expanded&&<button type="button" className="review-large" onClick={()=>setExpanded('')} aria-label="收起大图">
+        <img src={expanded} alt="大图预览"/><span>点击收起</span>
+      </button>}
+      <section>
+        <h3>相册图片 · {photos.length} 张</h3>
+        {pendingCount>0&&<p role="status">共 {pendingCount} 张图片待拉取原图；提交后由后台自动下载 Telegram 原图并上传至 Cloudflare R2。点击任意图片可看清晰大图。</p>}
+        <ol className="review-gallery">{photos.map((photo,index)=>{
+          const label=titleOf(photo);
+          return <li key={photo.id}>
+            {renderPhoto(photo,index,`第 ${index+1} 张 ${label}`)}
+            <small>图 {index+1}{index===coverIndex&&' · 封面'}</small>
+            <small>{label}</small>
+          </li>;
+        })}</ol>
+      </section>
+      <section>
+        <p>相册图片将统一上传到公开的 Cloudflare R2 图片桶；上传后可在相册公开前通过图片地址访问。</p>
+      </section>
+    </div>
+    <div className="review-actions">
+      {!!issues?.length&&<ul className="publish-checklist" role="alert">{issues.map(item=><li key={item}>{item}</li>)}</ul>}
+      <div className="push-line">
+        <Button onClick={close}>返回编辑</Button>
+        {children}
+      </div>
+    </div>
+    <PhotoLightbox items={lightboxItems} index={lightbox??0} open={lightbox!==null}
+      onOpenChange={open=>{if(!open)setLightbox(null)}}
+      onIndexChange={index=>setLightbox(index)}/>
+  </>;
+}
+
+export function PublishedRecordPreview({job,close}:{job:PublishJob;close:()=>void}){
+  const [expanded,setExpanded]=useState('');
+  const siteDirectory=useSiteDirectory(true);
+  const preview=job.preview;
+  const isAlbum=preview?.kind==='album'||job.makePublic!==undefined&&job.episodes.length===0;
+  const statusText=getJobStatus(job);
+  const coverImage=job.images.find(img=>img.id==='cover'||img.role==='cover')??job.images[0];
+  const coverSrc=coverImage?.previewUrl||coverImage?.url||null;
+  const galleryImages=isAlbum?job.images:job.images.filter(img=>img!==coverImage);
+  const fields=selectedSiteOptions(preview?.metadata,siteDirectory);
+  const resolvedMetadata=fields.length?fields:Object.entries(preview?.metadata??{}).flatMap(([key,val])=>{
+    if(key==='auxiliary'&&val&&typeof val==='object'){
+      return Object.entries(val as Record<string,string[]>).filter(([,ids])=>ids?.length)
+        .map(([auxKey,ids])=>({key:auxKey,name:auxKey,values:ids,activeNames:ids}));
+    }
+    if(Array.isArray(val)&&val.length){
+      const names:Record<string,string>={personIds:'博主',categoryIds:'分类',tagIds:'标签'};
+      return [{key,name:names[key]??key,values:val,activeNames:val}];
+    }
+    return [];
+  });
+  const episodeMap=new Map(job.episodes.map(ep=>[ep.id,ep]));
+
+  return <>
+    <div className="review-content">
+      <section className="review-summary">
+        <figure>
+          {coverSrc?<button type="button" className="review-photo" aria-label="放大作品封面" onClick={()=>setExpanded(coverSrc)}>
+            <img src={coverSrc} alt="作品封面" loading="lazy"/>
+          </button>:<span className="review-placeholder"><Images size={20}/></span>}
+          <figcaption>{isAlbum?'相册封面':'作品封面'}</figcaption>
+        </figure>
+        <div>
+          <div className="review-badges">
+            <span className="tag primary">{isAlbum?'图片相册':'视频作品'}</span>
+            <span className="tag">第 {job.version} 版</span>
+            <span className="tag">{statusText}</span>
+          </div>
+          <h3>{job.title}</h3>
+          <p className="review-note">{preview?.note||'无简介'}</p>
+          <dl>
+            {job.site&&<><dt>目标站点</dt><dd>{job.site}</dd></>}
+            {job.confirmedAt&&<><dt>提交时间</dt><dd>{formatTime(job.confirmedAt)}</dd></>}
+            {isAlbum?<>
+              <dt>发布方式</dt><dd>{(preview?.makePublic??job.makePublic)===false?'保存为站点草稿':'公开发布'}</dd>
+              {preview?.publishedAt&&<><dt>定时公开</dt><dd>{formatTime(preview.publishedAt)}</dd></>}
+              {preview?.forceNoindex&&<><dt>搜索引擎</dt><dd>禁止索引（forceNoindex）</dd></>}
+            </>:<>
+              {preview?.permission&&<><dt>观看权限</dt><dd>{PERMISSION_LABELS[preview.permission]??preview.permission}{preview.permission==='PAY'&&preview.price&&` · ${preview.price}`}</dd></>}
+              {preview?.sourceUpdatedOn&&<><dt>源更新日</dt><dd>{preview.sourceUpdatedOn}</dd></>}
+              {preview?.bunnyCollectionId&&<><dt>Bunny 合集</dt><dd><code>{preview.bunnyCollectionId}</code></dd></>}
+            </>}
+            {resolvedMetadata.map(field=><div className="review-field" key={field.name}>
+              <dt>{field.name}</dt><dd>{field.values.join('、')}</dd>
+            </div>)}
+            {preview?.imageDomain&&<><dt>图片域名</dt><dd>{preview.imageDomain}</dd></>}
+          </dl>
+        </div>
+      </section>
+      {expanded&&<button type="button" className="review-large" onClick={()=>setExpanded('')} aria-label="收起大图">
+        <img src={expanded} alt="大图预览"/><span>点击收起</span>
+      </button>}
+      {!isAlbum&&job.episodes.length>0&&<section>
+        <h3>视频 · {job.episodes.length} 集</h3>
+        <ol className="review-episodes">{job.episodes.map(episode=><li key={episode.id}>
+          <div className="review-heading">
+            <span>第 {episode.number} 集 · {episode.title}</span>
+            <small>{episode.assetId.slice(0,8)}</small>
+          </div>
+        </li>)}</ol>
+      </section>}
+      <section>
+        <h3>{isAlbum?`相册图片 · ${galleryImages.length} 张`:`图集 · ${galleryImages.length} 张`}</h3>
+        {!galleryImages.length?<p>无图集图片。</p>:
+          <ol className="review-gallery">{galleryImages.map((img,index)=>{
+            const src=img.previewUrl||img.url;
+            const ep=img.episodeId?episodeMap.get(img.episodeId):undefined;
+            const isCover=img.id==='cover'||img.role==='cover';
+            const caption=img.ms!=null?time(img.ms,true):img.name||(isCover?'封面':`图 ${index+1}`);
+            return <li key={`${img.id}:${img.imageId}`}>
+              {src?<button type="button" className="review-photo" aria-label={`放大第 ${index+1} 张图片`} onClick={()=>setExpanded(src)}>
+                <img src={src} alt={caption} loading="lazy"/>
+              </button>:<span className="review-placeholder"><Images size={18}/></span>}
+              <small>图 {index+1}{ep&&` · 第 ${ep.number} 集`}{isCover&&' · 封面'} · {img.mode==='r2'?'R2':'站点'}</small>
+              <small>{caption}</small>
+            </li>;
+          })}</ol>}
+      </section>
+    </div>
+    <div className="review-actions">
+      <div className="push-line">
+        {job.published&&job.workUrl&&<Button variant="ghost" asChild><a href={job.workUrl} target="_blank" rel="noreferrer"><ExternalLink size={14}/>打开站点作品</a></Button>}
+        <Button variant="primary" onClick={close}>关闭预览</Button>
       </div>
     </div>
   </>;

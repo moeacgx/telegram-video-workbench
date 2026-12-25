@@ -394,7 +394,7 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
     entries = []
     if draft.cover:
         cover_frame = next((f for f in draft.frames if f.id == draft.cover.frameId), None)
-        cover_id = draft.cover.id or (cover_frame.id if cover_frame else attachment_id(draft.cover.image))
+        cover_id = draft.cover.id or (cover_frame.id if cover_frame else (draft.cover.photoId if not draft.cover.image else attachment_id(draft.cover.image)))
         entries.append(('cover', cover_id, draft.cover.image, cover_route, cover_frame, None, draft.cover.name))
     entries.extend(('shot', f.id, f.image, shot_route, f, position, f.name) for position, f in enumerate(draft.frames, 1))
     known = dict(originals)
@@ -405,6 +405,12 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
                 yield None, {'id': 'cover' if role == 'cover' else str(image_id), 'imageId': str(image_id),
                              'position': position, 'mode': route.mode, 'pendingFrame': True,
                              'blocker': '时间点已保存，等待后台截帧。'}
+                continue
+            if not attachment and ((frame and frame.source == 'photo') or (role == 'cover' and draft.cover and draft.cover.photoId is not None)):
+                validate_image_route_template(route)
+                yield None, {'id': 'cover' if role == 'cover' else str(image_id), 'imageId': str(image_id),
+                             'position': position, 'mode': route.mode, 'pendingFrame': True,
+                             'blocker': '图片原图已登记，等待后台拉取。'}
                 continue
             origin = (origins or {}).get(frame.originId) if frame and frame.originId else None
             original = known.get(frame.asset) if frame else None
@@ -436,6 +442,22 @@ def resolve_album_images(draft: Draft, settings: Settings):
             validate_image_route_template(route)
             if cover_index >= len(draft.photos):
                 raise ValueError('封面索引超出图片列表范围。')
+            target = settings.image_targets.get('cover')
+            if target is not None:
+                if target.purpose != 'image_write' or target.access != 'public':
+                    raise ValueError('相册图片需要可公开读取的 R2 图片桶。')
+                bucket = target.bucket
+                domain = image_domain(target.domain)
+            else:
+                bucket = r2_bucket(settings.image_bucket)
+                if not bucket or bucket == settings.download_bucket:
+                    raise ValueError('请选择独立且可公开读取的 R2 图片桶。')
+                domain = image_domain(settings.image_domain)
+            if not photo.image:
+                yield None, {'id': 'cover' if index == cover_index else str(photo.id), 'imageId': str(photo.id),
+                             'position': None if role == 'cover' else index + 1, 'mode': route.mode,
+                             'pendingFrame': True, 'blocker': '相册图片原图等待后台拉取。'}
+                continue
             att_id = attachment_id(photo.image)
             extension = photo.image.rsplit('.', 1)[1]
             follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
@@ -449,17 +471,6 @@ def resolve_album_images(draft: Draft, settings: Settings):
             else:
                 upload_directory = prefix
                 upload_name = f'img-{photo.id}-{revision}.webp'
-            target = settings.image_targets.get('cover')
-            if target is not None:
-                if target.purpose != 'image_write' or target.access != 'public':
-                    raise ValueError('相册图片需要可公开读取的 R2 图片桶。')
-                bucket = target.bucket
-                domain = image_domain(target.domain)
-            else:
-                bucket = r2_bucket(settings.image_bucket)
-                if not bucket or bucket == settings.download_bucket:
-                    raise ValueError('请选择独立且可公开读取的 R2 图片桶。')
-                domain = image_domain(settings.image_domain)
             key = f'{upload_directory}/{upload_name}'
             url = f'https://{domain}/' + quote(key, safe='/')
             if len(key.encode()) > 1024 or len(url) > 2048:

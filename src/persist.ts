@@ -93,7 +93,7 @@ export async function withAttachments(draft:Draft):Promise<Draft>{
   let cover=draft.cover;
   if(cover){
     const source=cover.frameId?frames.find(f=>f.id===cover!.frameId):null;
-    cover={...cover,image:source?source.image:await uploadImage(cover.image)};
+    cover={...cover,image:source?source.image:(cover.image?await uploadImage(cover.image):'')};
   }
   const photos=[];
   for(const photo of draft.photos??[])photos.push({...photo,image:photo.image?await uploadImage(photo.image):''});

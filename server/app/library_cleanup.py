@@ -124,11 +124,7 @@ def _check_use(conn, asset_id, row, *, removing, drop_drafts=False):
         raise Skip('发布任务尚未完成')
     pending_drafts = []
     for draft in references:
-        if draft['pending']:
-            if draft['prepared'] or draft['queued']:
-                raise Skip(f"草稿「{draft['title']}」已有发布任务或记录，不能随素材删除。")
-            if not drop_drafts:
-                raise Skip(f"草稿「{draft['title']}」正在使用此素材，请在素材库点「继续编辑」查看。")
+        if draft['pending'] and drop_drafts and not (draft['prepared'] or draft['queued']):
             pending_drafts.append((draft['id'], draft['version'], draft['title']))
     return [(d['id'], d['version']) for d in references if d['failed']], pending_drafts
 
@@ -296,16 +292,6 @@ def _one(conn, auth, cache, target, action, apply, *, expected_drafts=None, dele
         if not apply:
             result = {'status': 'ready', 'bytes': size, 'proof': proof}
             warnings = []
-            if pending_drafts:
-                unique = list({draft_id: (version, title)
-                               for draft_id, version, title in pending_drafts}.items())
-                labels = [
-                    f'{title}（草稿 {str(draft_id)[:8]}）'
-                    for draft_id, (_, title) in unique
-                ]
-                warnings.append(
-                    f'将同时删除 {len(unique)} 份关联草稿：{"、".join(labels)}'
-                    '（含其分集、时间点、截图和相册图片记录，已上传图片附件仍保留）。')
             if affected:
                 warnings.append('移除后，关联的失败任务会退出发布队列，无法直接重试。')
             if warnings:

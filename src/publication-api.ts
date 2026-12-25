@@ -13,14 +13,33 @@ export type PublishStep={
   recoveryAction:Recovery|null;progress:{offset?:number;uploaded_bytes?:number;size?:number;encode_progress?:number};
 };
 export type PublishEpisode={id:string;number:number;title:string;assetId:string;originalCacheUrl:string};
-type ImageIdentity={directory?:string|null;quality?:number|null;id:string;imageId:string;position:number|null;mode:'r2'|'site'};
+type ImageIdentity={directory?:string|null;quality?:number|null;id:string;imageId:string;position:number|null;mode:'r2'|'site';
+  role?:'cover'|'shot';name?:string|null;ms?:number|null;episodeId?:string|null;assetId?:string|null;previewUrl?:string|null};
 export type PublishImage=ImageIdentity & (
   |{mode:'r2';bucket:string;objectKey:string;url:string;uploadField:null;mayBeVisibleBeforePublication:true}
   |{mode:'site';bucket:null;objectKey:null;url:null;uploadField:'coverFile'|'screenshotFiles';mayBeVisibleBeforePublication:false}
 );
-export type PlannedImage=PublishImage|(ImageIdentity&{blocker:string});
+export type PlannedImage=PublishImage|(ImageIdentity&{blocker:string;pendingFrame?:boolean});
+export type PublishPreviewData={
+  kind:'album'|'video';
+  note:string;
+  permission?:'FREE'|'VIP'|'PAY';
+  price?:string|null;
+  sourceUpdatedOn?:string|null;
+  bunnyLibrary?:string|null;
+  bunnyCollectionId?:string|null;
+  metadata?:{personIds?:string[];categoryIds?:string[];tagIds?:string[];auxiliary?:Record<string,string[]>};
+  publishedAt?:string|null;
+  forceNoindex?:boolean;
+  coverIndex?:number;
+  makePublic?:boolean;
+  imageBucket?:string|null;
+  imageDomain?:string|null;
+};
 export type PublishJob={
   site?:string;readonly?:boolean;slot?:string;
+  confirmedAt?:string|null;
+  preview?:PublishPreviewData;
   workId:string;title:string;version:number;superseded:boolean;published:boolean;canPublish:boolean;
   makePublic?:boolean;
   defaultsRevision:number|null;
@@ -39,7 +58,7 @@ export type Preflight={
 export type PublishCapability={site:string|null;enabled:boolean;serviceRevision:number;ready:boolean;configurationMissing:string[];contractBlockers:string[];
   albumReady?:boolean;albumConfigurationMissing?:string[];albumContractBlockers?:string[]};
 export type Preparation={version:number;state:'idle'|'active'|'failed'|'submitted';site?:string;makePublic?:boolean;stage?:string;error?:string};
-export type PendingPreparation=Preparation&{slot:string;title:string;waitingFor?:string|null;
+export type PendingPreparation=Preparation&{slot:string;title:string;workId?:string;site?:string;defaultsRevision?:number;serviceRevision?:number;isAlbum?:boolean;waitingFor?:string|null;
   download?:{state:'queued'|'claimed'|'ready'|'failed';downloadedBytes:number;downloadSize:number|null;
     downloadStartedAt:string|null;downloadUpdatedAt:string|null;downloadSpeedBps:number|null}|null};
 export const listPreparations=(site:string,signal:AbortSignal)=>

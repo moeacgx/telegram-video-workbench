@@ -68,8 +68,9 @@ def frame_origins(conn, draft: Draft) -> dict[uuid.UUID, FrameOrigin]:
     return origins
 
 
-def photo_origins(conn, draft: Draft) -> dict[uuid.UUID, PhotoOrigin]:
-    """Each referenced Telegram photo must be backed by its verified original attachment."""
+def photo_origins(conn, draft: Draft, *, allow_pending: bool = False) -> dict[uuid.UUID, PhotoOrigin]:
+    """Each referenced Telegram photo must be backed by its verified original attachment,
+    or (when allow_pending=True) refer to a live registered photo asset awaiting background fetch."""
     if not draft.photos:
         return {}
     origins: dict[uuid.UUID, PhotoOrigin] = {}
@@ -78,6 +79,15 @@ def photo_origins(conn, draft: Draft) -> dict[uuid.UUID, PhotoOrigin]:
             asset_id = uuid.UUID(photo.asset)
         except ValueError:
             raise ValueError('相册图片须绑定已登记的图片素材。') from None
+        if not photo.image:
+            if not allow_pending:
+                raise ValueError('图片须先通过 Telegram 原图接口拉取并登记为附件。')
+            live = conn.execute('''SELECT 1 FROM intake_assets
+                WHERE id = %s AND trashed_at IS NULL AND media_kind = 'photo' AND NOT retired''',
+                (asset_id,)).fetchone()
+            if live is None:
+                raise ValueError('图片素材不存在、已移除或不是已登记的图片素材。')
+            continue
         att_id = attachment_id(photo.image)
         row = conn.execute('''SELECT p.* FROM photo_origins p
             JOIN attachments a ON a.id = p.attachment_id
@@ -172,7 +182,7 @@ def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draf
     frames = conn.execute('SELECT * FROM frames WHERE draft_id = %s ORDER BY position', (draft['id'],)).fetchall()
     photos = conn.execute('SELECT * FROM draft_photos WHERE draft_id = %s ORDER BY position', (draft['id'],)).fetchall()
     ids = [f['image_attachment_id'] for f in frames if f['image_attachment_id']]
-    ids.extend(p['attachment_id'] for p in photos)
+    ids.extend(p['attachment_id'] for p in photos if p['attachment_id'])
     if draft['cover_attachment_id']:
         ids.append(draft['cover_attachment_id'])
     types = {}
@@ -226,21 +236,31 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                             (asset_id,)).fetchone():
                 raise ValueError('素材已移除，请从草稿中移除该引用。')
         frame_origins(conn, draft)
-        photos = photo_origins(conn, stored_draft)
+        photos = photo_origins(conn, stored_draft, allow_pending=True)
+        pending_photos = {p.id: p for p in stored_draft.photos if not p.image}
         if require_frame_origins:
             if draft.cover and not draft.cover.frameId:
-                att_id = attachment_id(draft.cover.image)
-                row = conn.execute('SELECT a.*,EXISTS(SELECT 1 FROM editor_image_uploads u WHERE u.attachment_id=a.id) AS uploaded '
-                                   'FROM attachments a WHERE a.id=%s', (att_id,)).fetchone()
-                legacy_cover = conn.execute("SELECT 1 FROM drafts WHERE id=%s AND cover_kind='upload' AND cover_attachment_id=%s",
-                                           (draft.id, att_id)).fetchone() if current_row else None
-                photo_covered = bool(draft.cover.photoId and draft.cover.photoId in photos
-                                     and photos[draft.cover.photoId].attachment_id == att_id)
-                if not row or attachment_url(att_id, row['media_type']) != draft.cover.image or not (row['uploaded'] or legacy_cover or photo_covered):
-                    raise ValueError('海报须来自已授权的图片上传接口，旧海报可原样保留。')
+                if not draft.cover.image:
+                    if not (draft.cover.photoId and draft.cover.photoId in pending_photos):
+                        raise ValueError('海报须来自已授权的图片上传接口，或绑定待拉取的 Telegram 图片。')
+                else:
+                    att_id = attachment_id(draft.cover.image)
+                    row = conn.execute('SELECT a.*,EXISTS(SELECT 1 FROM editor_image_uploads u WHERE u.attachment_id=a.id) AS uploaded '
+                                       'FROM attachments a WHERE a.id=%s', (att_id,)).fetchone()
+                    legacy_cover = conn.execute("SELECT 1 FROM drafts WHERE id=%s AND cover_kind='upload' AND cover_attachment_id=%s",
+                                               (draft.id, att_id)).fetchone() if current_row else None
+                    photo_covered = bool(draft.cover.photoId and draft.cover.photoId in photos
+                                         and photos[draft.cover.photoId].attachment_id == att_id)
+                    if not row or attachment_url(att_id, row['media_type']) != draft.cover.image or not (row['uploaded'] or legacy_cover or photo_covered):
+                        raise ValueError('海报须来自已授权的图片上传接口，旧海报可原样保留。')
             uploads = [frame for frame in draft.frames if frame.source == 'upload']
             for frame in draft.frames:
                 if frame.source != 'photo':
+                    continue
+                if not frame.image:
+                    pending_photo = pending_photos.get(frame.photoId)
+                    if pending_photo is None or pending_photo.asset != frame.asset:
+                        raise ValueError('Telegram 图片须与本草稿登记的图片一致。')
                     continue
                 origin = photos.get(frame.photoId)
                 att_id = attachment_id(frame.image)
@@ -284,8 +304,8 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                     'VALUES (%(id)s, %(draft_id)s, %(asset_id)s, %(title)s, %(position)s)', rows['episodes'])
             if rows['frames']:
                 cur.executemany(
-                    'INSERT INTO frames (id, draft_id, episode_id, asset_id, ms, position, image_attachment_id, origin_id, source_kind, file_name) '
-                    'VALUES (%(id)s, %(draft_id)s, %(episode_id)s, %(asset_id)s, %(ms)s, %(position)s, %(image_attachment_id)s, %(origin_id)s, %(source_kind)s, %(file_name)s)',
+                    'INSERT INTO frames (id, draft_id, episode_id, asset_id, ms, position, image_attachment_id, origin_id, source_kind, file_name, photo_id) '
+                    'VALUES (%(id)s, %(draft_id)s, %(episode_id)s, %(asset_id)s, %(ms)s, %(position)s, %(image_attachment_id)s, %(origin_id)s, %(source_kind)s, %(file_name)s, %(photo_id)s)',
                     rows['frames'])
             if rows['photos']:
                 cur.executemany(

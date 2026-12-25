@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import type {DragEvent} from 'react';
-import {AlertCircle,ArrowDown,ArrowUp,Check,GripVertical,Images,Pencil,Save,Search,Send,SlidersHorizontal,Trash2,X} from 'lucide-react';
+import {AlertCircle,ArrowDown,ArrowUp,Check,Eye,GripVertical,Images,Maximize2,Pencil,Search,Send,SlidersHorizontal,Trash2,X} from 'lucide-react';
 import {reorder} from './model';
 import type {Card,Draft,DraftPhoto} from './model';
 import {Button,Modal} from './ui';
@@ -9,22 +9,24 @@ import {modelCandidates,workTitleParts} from './work-title';
 import {matchModels,normalizeModelText} from './model-match';
 import {albumPersonIds,needsAlbumPersonMatch,toggleAlbumPerson} from './album-people';
 import {useSiteDirectory} from './push';
-import {readPreflight,readPreparation,readPublishCapability,submitPreparation} from './publication-api';
-import type {Preparation,PublishCapability} from './publication-api';
-import {JobPanel} from './publication';
-import {PreparationError} from './submission-preview';
+import {readPreflight,readPublishCapability,submitPreparation} from './publication-api';
+import type {PublishCapability,SharedImageDefaults} from './publication-api';
+import type {Slot} from './persist';
+import {TelegramThumbnail} from './telegram-thumbnail';
+import {PhotoLightbox,type PhotoLightboxItem} from './photo-lightbox';
+import {AlbumSubmissionPreview} from './submission-preview';
 
 export type AlbumEditorProps={
-  draft:Draft;target:{kind:'album';id:string};
-  server:boolean;formal:boolean;savedVersion:number|null;
-  busy:boolean;dirty:boolean;notice:string;issue:string;
+  draft:Draft;
+  formal:boolean;
+  busy:boolean;notice:string;issue:string;
   cardOf:(id:string)=>Card;
   edit:(patch:Partial<Draft>,keepKeys?:boolean)=>void;
   setNotice:(s:string)=>void;setIssue:(s:string)=>void;
-  save:(draft:Draft)=>Promise<number|undefined>;
-  onQueued:(version:number)=>void;
-  onSubmittedAssets:(draft:Draft)=>void;
-  onDeleteDraft:()=>Promise<void>|void;
+  submitDraft:(draft:Draft)=>Promise<{slot:Slot;version:number}|undefined>;
+  cleanupDraft:(slot:Slot,draftId:string,version:number)=>Promise<void>;
+  onSubmitted:(draft:Draft)=>void;
+  sharedSettings:SharedImageDefaults|null;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
 };
 
@@ -54,17 +56,15 @@ function AlbumFeedback({notice,issue}:{notice:string;issue:string}){
   return <div className="feedback" aria-live="polite"><span role="status">{notice&&<><Check size={14}/>{notice}</>}</span>{issue&&<span role="alert"><AlertCircle size={14}/>{issue}</span>}</div>;
 }
 
-export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:saving,dirty,notice,issue,cardOf,edit,setNotice,setIssue,save,onQueued,onSubmittedAssets,onDeleteDraft,publicMode,choosePublicMode}:AlbumEditorProps){
+export function AlbumEditor({draft:D,formal,busy:saving,notice,issue,cardOf,edit,setNotice,setIssue,submitDraft,cleanupDraft,onSubmitted,sharedSettings,publicMode,choosePublicMode}:AlbumEditorProps){
   const photos=D.photos??[];
   const coverIndex=Math.min(Math.max(D.coverIndex??0,0),Math.max(photos.length-1,0));
   const [submitting,setSubmitting]=useState(false);
-  const [prep,setPrep]=useState<(Preparation&{site?:string})|null>(null);
   const [blockers,setBlockers]=useState<string[]>([]);
   const [capSite,setCapSite]=useState<string|undefined>();
-  const [deleteOpen,setDeleteOpen]=useState(false);
-  const [deleteError,setDeleteError]=useState('');
   const [personQuery,setPersonQuery]=useState('');
-  const notified=useRef(false);
+  const [previewMode,setPreviewMode]=useState<'inspect'|'submit'|null>(null);
+  const [lightbox,setLightbox]=useState<number|null>(null);
   const submitAbort=useRef<AbortController|null>(null);
   const autoMatched=useRef(false);
   useEffect(()=>()=>{submitAbort.current?.abort()},[]);
@@ -76,13 +76,7 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
   const activePersonIds=new Set(personOptions.map(option=>option.id));
   const stalePersonIds=personIds.filter(id=>!activePersonIds.has(id));
 
-  const active=prep?.state==='active';
-  const shownPrep=prep&&(prep.state==='active'||prep.version===savedVersion)?prep:null;
-  const locked=saving||submitting||active;
-  const status=prep?.version===savedVersion?prep:undefined;
-  const retry=!dirty&&status?.state==='failed';
-  const submitted=!dirty&&status?.state==='submitted';
-  const mode=(retry||submitted||active)?(status?.makePublic??prep?.makePublic)===true:publicMode;
+  const locked=saving||submitting;
   const titleParts=workTitleParts([D.title]);
   const selectedPeople=personOptions.filter(option=>personIds.includes(option.id)).map(option=>option.name);
   const personFilter=normalizeModelText(personQuery);
@@ -94,7 +88,16 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
     ||(option.slug?.toLowerCase().includes(personSearch)??false));
   const visibleStale=stalePersonIds.filter(id=>!filteringPeople||id.toLowerCase().includes(personSearch));
 
-  // 只为从未选择过博主的草稿自动匹配一次；手动清空会保存 []，重开不再回填。
+  useEffect(()=>{
+    if(!formal)return;
+    const abort=new AbortController();
+    readPublishCapability(abort.signal).then(capability=>{
+      if(!abort.signal.aborted)setCapSite(capability.site??undefined);
+    }).catch(()=>{});
+    return ()=>abort.abort();
+  },[formal]);
+
+  // 自动匹配博主一次；手动清空会保存 []，不再回填。
   useEffect(()=>{
     if(autoMatched.current||locked||directory.kind!=='ready'||!needsAlbumPersonMatch(D.metadata))return;
     const texts=[D.title];
@@ -108,73 +111,43 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
     edit({metadata:{...D.metadata,personIds:[matched.id]}});
   },[locked,directory.kind,personOptions,personIds.length,D.metadata,D.title,photos,cardOf,edit]);
 
-  useEffect(()=>{
-    if(!formal||savedVersion===null)return;
-    const abort=new AbortController();
-    Promise.all([readPublishCapability(abort.signal),readPreparation(D.id,savedVersion,abort.signal)]).then(([capability,status])=>{
-      if(abort.signal.aborted)return;
-      setCapSite(capability.site??undefined);
-      if(status.state!=='idle')setPrep({...status,site:status.site??capability.site??undefined});
-    }).catch(()=>{});
-    return ()=>abort.abort();
-  },[formal,D.id,savedVersion]);
-
-  useEffect(()=>{
-    if(!prep||prep.state!=='active')return;
-    const version=prep.version;
-    let live=true;
-    const abort=new AbortController();
-    let timer:number|undefined;
-    async function read(){
-      try{
-        const next=await readPreparation(D.id,version,abort.signal);
-        if(!live||abort.signal.aborted)return;
-        setPrep(previous=>previous?{...previous,...next,site:next.site??previous.site}:previous);
-        if(next.state==='active')timer=window.setTimeout(read,3000);
-        else if(next.state==='submitted'){setIssue('');setNotice(`第 ${version} 版已提交到发布队列（${next.makePublic===false?'等待上传并保存为站点草稿':'等待上传并公开'}）。`)}
-        else if(next.state==='failed')setNotice('');
-      }catch(error){
-        if(!live||abort.signal.aborted)return;
-        setIssue(`读取发布准备状态失败：${(error as Error).message}`);
-        timer=window.setTimeout(read,3000);
-      }
-    }
-    void read();
-    return ()=>{live=false;abort.abort();if(timer)window.clearTimeout(timer)};
-  },[prep?.state,prep?.version,D.id]);
-
-  function validate(){
+  function validationIssues():string[]{
+    const list:string[]=[];
     const title=D.title.trim();
-    if(!title)return '请填写相册标题。';
-    if(title.length>200)return '相册标题最多 200 个字符。';
-    if(!photos.length)return '相册至少需要保留一张图片。';
-    if(!personIds.length)return '请至少选择一位博主。';
-    return '';
+    if(!title)list.push('请填写相册标题。');
+    else if(title.length>200)list.push('相册标题最多 200 个字符。');
+    if(!photos.length)list.push('相册至少需要保留一张图片。');
+    if(!personIds.length)list.push('请至少选择一位博主。');
+    return list;
   }
 
-  async function saveDraft(){
+  function openSubmitReview(){
     if(locked)return;
-    if(D.title.trim().length>200){setIssue('相册标题最多 200 个字符。');return}
-    setBlockers([]);
-    await save(D);
+    const issues=validationIssues();
+    if(issues.length){setIssue(issues[0]);setNotice('');return}
+    setIssue('');setBlockers([]);
+    setPreviewMode('submit');
   }
 
   async function submit(){
     if(locked)return;
-    const problem=validate();
-    if(problem){setIssue(problem);setNotice('');return}
+    const issues=validationIssues();
+    if(issues.length){setIssue(issues[0]);setNotice('');return}
+    setPreviewMode(null);
     const controller=new AbortController();
     submitAbort.current?.abort();
     submitAbort.current=controller;
-    setSubmitting(true);setBlockers([]);setIssue('');setNotice('');
+    setSubmitting(true);setBlockers([]);setIssue('');setNotice('正在提交到发布队列…');
+    let saved:{slot:Slot;version:number}|undefined;
+    let queued=false;
     try{
-      const version=!dirty&&savedVersion!==null?savedVersion:await save(D);
-      if(!version||controller.signal.aborted)return;
-      const preflight=await readPreflight(D.id,version,controller.signal,mode);
+      saved=await submitDraft(D);
+      if(!saved||controller.signal.aborted)return;
+      const preflight=await readPreflight(D.id,saved.version,controller.signal,publicMode);
       if(controller.signal.aborted)return;
-      const reasons=[...new Set([...(preflight.preparationBlockers??[]),...preflight.blockers])];
+      const reasons=[...new Set(preflight.preparationBlockers??preflight.blockers)];
       if(reasons.length){
-        setBlockers(reasons);setNotice('预检未通过，尚未提交发布。请先处理下列问题。');return;
+        setBlockers(reasons);setNotice('');setIssue('预检未通过，尚未提交发布，请先处理提示问题。');return;
       }
       const capability=await readPublishCapability(controller.signal);
       if(controller.signal.aborted)return;
@@ -183,42 +156,25 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
         const missing=capability.albumConfigurationMissing?.length
           ?capability.albumConfigurationMissing
           :capability.albumContractBlockers?.length?capability.albumContractBlockers:['相册发布能力尚未就绪。'];
-        setBlockers([...new Set(missing)]);setNotice('相册发布能力未就绪，尚未提交。');return;
+        setBlockers([...new Set(missing)]);setNotice('');setIssue('相册发布能力未就绪，尚未提交。');return;
       }
-      if(!capability.site){setBlockers(['站点尚未配置，无法提交相册发布。']);return}
-      if(preflight.defaultsRevision===null){setBlockers(['图片默认值尚未就绪，请重试。']);return}
-      if(preflight.alreadyQueued||!preflight.canQueue){
-        setPrep({version,state:preflight.alreadyQueued?'submitted':'failed',site:capability.site,makePublic:mode,
-          ...(preflight.alreadyQueued?{}:{error:'当前版本暂时不能提交发布。'})});
-        if(preflight.alreadyQueued){setNotice(`该版本已提交到发布队列（${mode?'等待上传并公开':'等待上传并保存为站点草稿'}），请查看发布任务。`);if(!notified.current){notified.current=true;onSubmittedAssets(D);onQueued(version)}}
-        else setNotice('');
-        return;
-      }
-      const retrying=prep?.state==='failed'&&prep.version===version;
-      const result=await submitPreparation(D.id,version,{...capability,site:capability.site} as PublishCapability,preflight.defaultsRevision,mode,retrying);
+      if(!capability.site){setBlockers(['站点尚未配置，无法提交相册发布。']);setNotice('');return}
+      if(preflight.defaultsRevision===null){setBlockers(['图片默认值尚未就绪，请重试。']);setNotice('');return}
+      const result=await submitPreparation(D.id,saved.version,{...capability,site:capability.site} as PublishCapability,preflight.defaultsRevision,publicMode,false);
       if(controller.signal.aborted)return;
-      setPrep({...result,site:result.site??capability.site??undefined,makePublic:result.makePublic??mode});
-      if(result.state!=='idle'){
-        onQueued(version);
-        if(!notified.current){notified.current=true;onSubmittedAssets(D)}
+      if(result.state==='active'||result.state==='submitted'){
+        queued=true;
+        onSubmitted(D);
+      }else{
+        setNotice('');setIssue('相册未能进入发布队列，请重试。');
       }
-      if(result.state==='submitted')setNotice(`第 ${version} 版已提交到发布队列（${mode?'等待上传并公开':'等待上传并保存为站点草稿'}）。`);
-      else if(result.state==='active')setNotice(`第 ${version} 版已加入发布队列，正在准备${mode?'公开':'站点草稿'}素材。`);
-      else if(result.state==='failed')setNotice('');
-      else setNotice('发布准备尚未开始。');
     }catch(error){
       if(!controller.signal.aborted){setNotice('');setIssue((error as Error).message)}
     }finally{
+      if(saved&&!queued)void cleanupDraft(saved.slot,D.id,saved.version);
       if(submitAbort.current===controller)submitAbort.current=null;
       setSubmitting(false);
     }
-  }
-
-  async function confirmDelete(){
-    if(locked)return;
-    setDeleteError('');
-    try{await onDeleteDraft();setDeleteOpen(false)}
-    catch(error){setDeleteError((error as Error).message)}
   }
 
   function setCover(index:number){
@@ -252,12 +208,18 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
   }
 
   const schedule=localDateTime(D.publishedAt);
-  const frozenSite=shownPrep?.site&&capSite&&shownPrep.site!==capSite?shownPrep.site:undefined;
+  const currentIssues=validationIssues();
+  const lightboxItems:PhotoLightboxItem[]=photos.map(photo=>({
+    assetId:photo.asset,
+    title:photoTitle(photo),
+    sourceName:cardOf(photo.asset).sourceName,
+  }));
+  const actionLabel=publicMode?'提交并公开':'提交并存为站点草稿';
 
   return <div className="workbench album-workbench">
     <div className="workbench-head">
-      <span className={`badge ${dirty?'warn':'ok'}`} role="status">{locked?'处理中':dirty?'未保存':'已保存'}</span>
-      <small>相册 · {photos.length} 张图片 · 封面第 {photos.length?coverIndex+1:0} 张</small>
+      {locked&&<span className="badge warn" role="status">提交中</span>}
+      <small>相册 · {photos.length} 张图片 · 封面第 {photos.length?coverIndex+1:0} 张 · 提交后由后台拉取原图并上传</small>
     </div>
     <div className="editor-scroll">
       <article className="panel editor-group" inert={locked}>
@@ -268,7 +230,7 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
             onChange={title=>edit({title})}/>
           <label>简介<textarea rows={4} maxLength={20000} value={D.note} disabled={locked} placeholder="写一段相册介绍（最多 20000 字）" onChange={event=>edit({note:event.target.value})}/></label>
           <label>定时公开<input type="datetime-local" value={schedule} disabled={locked} onChange={event=>edit({publishedAt:isoFromLocal(event.target.value)})}/></label>
-          <small>留空表示立即公开；保存时按本机时区转为带时区的 ISO 时间。保存为站点草稿时不提交定时公开时间。</small>
+          <small>留空表示立即公开；提交时按本机时区转为带时区的 ISO 时间。保存为站点草稿时不提交定时公开时间。</small>
           <label className="album-check"><input type="checkbox" disabled={locked} checked={D.forceNoindex===true} onChange={event=>edit({forceNoindex:event.target.checked?true:undefined})}/><span>禁止搜索引擎索引（forceNoindex）</span></label>
         </section>
         <section className="album-people-panel">
@@ -300,7 +262,7 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
           {!personIds.length&&directory.kind==='ready'&&!!personOptions.length&&<small role="status">请至少勾选一位博主后再提交发布。</small>}
         </section>
         <section className="album-photos">
-          <div className="section-title"><Images size={15}/><h2>图片（{photos.length}）</h2><small>拖动或点击箭头调整顺序；点击图片或「设为封面」选择封面</small></div>
+          <div className="section-title"><Images size={15}/><h2>图片（{photos.length}）</h2><small>拖动或点击箭头调整顺序；点击缩略图或「设为封面」选择封面</small></div>
           {!photos.length?<p role="status">相册至少需要保留一张图片。</p>:
             <ol className="album-photo-list" data-testid="album-photos">
               {photos.map((photo,index)=>{
@@ -314,7 +276,7 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
                   onDrop={event=>{event.preventDefault();if(locked)return;const from=photos.findIndex(item=>item.id===event.dataTransfer.getData(dragType));if(from>=0)movePhoto(from,index)}}>
                   <button type="button" className="album-photo-thumb" disabled={locked} aria-pressed={isCover}
                     aria-label={`设第 ${index+1} 张图片「${title}」为封面`} title="点击设为封面" onClick={()=>setCover(index)}>
-                    <img src={photo.image} alt={title} loading="lazy"/>
+                    {photo.image?<img src={photo.image} alt={title} loading="lazy"/>:<TelegramThumbnail assetId={photo.asset}/>}
                   </button>
                   <div className="album-photo-info">
                     <strong title={title}><span className="album-photo-index">{String(index+1).padStart(2,'0')}</span>{title}</strong>
@@ -324,6 +286,7 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
                   <div className="album-photo-actions">
                     <span draggable={!locked} className="handle" title="拖动图片排序"><GripVertical size={14}/></span>
                     <Controls name={`图片 ${index+1}`} index={index} count={photos.length} move={to=>movePhoto(index,to)} disabled={locked}/>
+                    <Button className="small" variant="ghost" disabled={locked} aria-label={`查看大图 ${title}`} onClick={()=>setLightbox(index)}><Maximize2 size={13}/>看大图</Button>
                     <Button className="small" variant="ghost" disabled={locked} aria-pressed={isCover} onClick={()=>setCover(index)}>{isCover?'封面':'设为封面'}</Button>
                     <Button className="icon danger" variant="ghost" disabled={locked||photos.length<=1} aria-label={`移除第 ${index+1} 张图片`}
                       title={photos.length<=1?'至少保留一张图片':'移除这张图片'} onClick={()=>removePhoto(index)}><Trash2 size={13}/></Button>
@@ -336,44 +299,33 @@ export function AlbumEditor({draft:D,target,server,formal,savedVersion,busy:savi
       <aside className="panel editor-group album-publish-panel" aria-label="相册发布">
         <section className="editor-publish">
           <div className="section-title"><Send size={15}/><h2>相册发布</h2></div>
-          {!formal&&<p className="hint">离线样机只保存本机草稿，不能提交站点发布。</p>}
-          {formal&&!shownPrep&&<p className="hint">相册图片须保存到 Cloudflare R2（公开读取）。提交前会读取服务器预检，再按所选方式保存为站点草稿或公开发布。</p>}
-          {shownPrep?.state==='active'&&<div className="publish-warning" role="status">
-            <strong>第 {shownPrep.version} 版正在后台准备{shownPrep.makePublic===false?'站点草稿':'公开发布'}素材…</strong>
-            <p>{shownPrep.stage||'正在准备图片与发布数据，请稍候。'}</p>
-          </div>}
-          {shownPrep?.state==='failed'&&<div className="publish-warning" role="alert">
-            <strong>第 {shownPrep.version} 版{shownPrep.makePublic===false?'站点草稿':'公开发布'}准备失败，本版尚未提交到站点。</strong>
-            {shownPrep.error?<PreparationError message={shownPrep.error}/>:<p>请检查图片与发布配置后重试。</p>}
-          </div>}
-          {shownPrep?.state==='submitted'&&<>
-            <div className="publish-warning" role="status">
-              <strong>第 {shownPrep.version} 版已提交到发布队列（{shownPrep.makePublic===false?'等待上传并保存为站点草稿':'等待上传并公开'}）。</strong>
-              <p>上传与站点写入完成前，请以任务步骤状态为准。</p>
-            </div>
-            <JobPanel key={shownPrep.version} workId={D.id} fixedVersion={shownPrep.version} frozenSite={frozenSite}/>
-          </>}
+          {!formal&&<p className="hint">离线样机不能提交站点发布，可点击底部「发布预览」检查效果。</p>}
+          {formal&&<p className="hint">相册图片将由后台拉取 Telegram 原图并上传到 Cloudflare R2（公开读取）。{capSite?`目标站点：${capSite}。`:''}</p>}
           {!!blockers.length&&<ul className="publish-checklist" role="alert">{blockers.map((reason,index)=><li key={`${index}:${reason}`}>{reason}</li>)}</ul>}
-          {formal&&!shownPrep&&!blockers.length&&<p className="hint">站点与图片去向将在提交时核对；可在底部切换「站点草稿」或「公开发布」。</p>}
+          {formal&&!blockers.length&&<p className="hint">可在底部点击「发布预览」核对标题、博主与图片顺序，再切换「站点草稿」或「公开发布」提交。</p>}
         </section>
       </aside>
     </div>
     <footer className="editor-actions">
       {(notice||issue)&&<AlbumFeedback notice={issue?'':notice} issue={issue}/>}
-      <Button disabled={locked} onClick={()=>void saveDraft()}><Save size={15}/>存工作台草稿</Button>
-      {server&&savedVersion!==null&&<Modal open={deleteOpen} onOpenChange={open=>{if(!locked){setDeleteOpen(open);if(open)setDeleteError('')}}}
-        label="删除相册草稿？" description="删除服务器上的这份相册草稿；其中的图片列表与发布资料一并删除，素材、已发布记录和已上传图片附件不受影响。"
-        trigger={<Button variant="ghost" disabled={locked}>删除草稿</Button>}>
-        <p>删除后无法恢复。删除的只是当前版本的工作台草稿，素材仍保留在素材库。</p>
-        {dirty&&<p className="recollect-warning" role="alert">当前有尚未保存的编辑，删除后这些修改也会丢失。</p>}
-        {deleteError&&<p role="alert" className="recollect-warning">{deleteError}</p>}
-        <footer className="actions"><Button variant="primary" disabled={locked} onClick={()=>void confirmDelete()}>{locked?'正在删除…':'确认删除草稿'}</Button></footer>
-      </Modal>}
-      <select aria-label="站点发布方式" disabled={!formal||locked||submitting||retry||submitted}
-        value={mode?'public':'draft'} onChange={event=>choosePublicMode(event.target.value==='public')}>
+      <Button disabled={locked} onClick={()=>setPreviewMode('inspect')}><Eye size={15}/>发布预览</Button>
+      <select aria-label="站点发布方式" disabled={!formal||locked}
+        value={publicMode?'public':'draft'} onChange={event=>choosePublicMode(event.target.value==='public')}>
         <option value="public">公开发布</option><option value="draft">站点草稿</option>
       </select>
-      {!submitted&&<Button variant="primary" disabled={locked||!formal} onClick={()=>void submit()}><Send size={15}/>{active?'后台处理中':submitting?'正在提交…':retry?'重试处理':mode?'提交并公开':'提交并存为站点草稿'}</Button>}
+      <Button variant="primary" disabled={locked||!formal} onClick={openSubmitReview}><Send size={15}/>{submitting?'正在提交…':actionLabel}</Button>
     </footer>
+    <Modal open={previewMode!==null} onOpenChange={open=>{if(!open)setPreviewMode(null)}} className="submission-review"
+      label={previewMode==='submit'?'提交前预览':'发布预览'}
+      description={`${publicMode?'公开发布':'保存为站点草稿'}${capSite?` · ${capSite}`:''} · 共 ${photos.length} 张图片`}>
+      {previewMode!==null&&<AlbumSubmissionPreview draft={D} people={selectedPeople} stalePeople={stalePersonIds}
+        images={sharedSettings} makePublic={publicMode} site={capSite} cardOf={cardOf}
+        issues={previewMode==='inspect'?currentIssues:undefined} close={()=>setPreviewMode(null)}>
+        {formal&&!currentIssues.length&&<Button variant="primary" disabled={locked} onClick={()=>void submit()}>确认{actionLabel}</Button>}
+      </AlbumSubmissionPreview>}
+    </Modal>
+    <PhotoLightbox items={lightboxItems} index={lightbox??0} open={lightbox!==null}
+      onOpenChange={open=>{if(!open)setLightbox(null)}}
+      onIndexChange={index=>setLightbox(index)}/>
   </div>;
 }

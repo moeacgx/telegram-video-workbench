@@ -1,85 +1,46 @@
 import {useEffect,useRef,useState} from 'react';
-import {Clock,ExternalLink} from 'lucide-react';
+import {Clock,ExternalLink,Eye} from 'lucide-react';
 import {frameLabel,parseTime,time} from './model';
 import type {Card,Draft,Frame} from './model';
 import {Button,Modal} from './ui';
 import {TelegramThumbnail} from './telegram-thumbnail';
-import {readPreflight,readPreparation,readPublishCapability,submitPreparation} from './publication-api';
-import type {Preflight,Preparation,PublishCapability} from './publication-api';
-import {JobPanel,PublishBlockers} from './publication';
-import {PreparationError,SubmissionPreview,type ReviewDetails} from './submission-preview';
-import {loadServerDraft,type Slot} from './persist';
+import {readPreflight,readPublishCapability,submitPreparation} from './publication-api';
+import type {PublishCapability} from './publication-api';
+import {PublishBlockers} from './publication';
+import {SubmissionPreview,type ReviewDetails} from './submission-preview';
+import type {Slot} from './persist';
 
 export type PointInputs=Record<string,{text:string;frameId?:string}>;
-type Options={draft:Draft;raw:PointInputs;setRaw:(v:PointInputs)=>void;
+type Options={
+  draft:Draft;raw:PointInputs;setRaw:(v:PointInputs)=>void;
   switchTo:(id:string)=>void;setIssue:(s:string)=>void;setNotice:(s:string)=>void;
-  edit:(patch:Partial<Draft>)=>void;save:(draft:Draft)=>Promise<number|undefined>;
-  savedVersion:number|null;dirty:boolean;busy:boolean;formal:boolean;defaults?:number;slot:Slot;review:ReviewDetails;
+  edit:(patch:Partial<Draft>)=>void;
+  submitDraft:(draft:Draft)=>Promise<{slot:Slot;version:number}|undefined>;
+  cleanupDraft:(slot:Slot,draftId:string,version:number)=>Promise<void>;
+  busy:boolean;formal:boolean;defaults?:number;single:boolean;review:ReviewDetails;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
-  onQueued:(version:number)=>void;
   onSubmitted:()=>void;
-  receive:(draft:Draft)=>void};
-
-function PreparationReview({workId,version,makePublic,defaults,serviceRevision,disabled,confirm}:{
-  workId:string;version:number;makePublic:boolean;defaults:number;serviceRevision:number;disabled:boolean;confirm:()=>void;
-}){
-  const [result,setResult]=useState<Preflight>();
-  const [error,setError]=useState('');
-  useEffect(()=>{
-    const controller=new AbortController();
-    readPreflight(workId,version,controller.signal,makePublic).then(value=>{
-      if(!controller.signal.aborted)setResult(value);
-    }).catch(reason=>{if(!controller.signal.aborted)setError(reason.message)});
-    return ()=>controller.abort();
-  },[workId,version,makePublic]);
-  if(error)return <p role="alert">预检失败：{error} 请关闭后重试。</p>;
-  if(!result)return <p role="status">正在预检第 {version} 版{makePublic?'公开发布':'站点草稿'}…</p>;
-  if(result.alreadyQueued)return <p role="alert">该版本已入队，请查看原任务。</p>;
-  if(result.serviceRevision!==serviceRevision||result.defaultsRevision!==defaults)return <p role="alert">配置已更新，请重新打开作品核对去向。</p>;
-  const blockers=result.preparationBlockers??result.blockers;
-  if(blockers.length)return <ul className="publish-checklist" role="alert">{blockers.map(reason=><li key={reason}>{reason}</li>)}</ul>;
-  return <Button variant="primary" disabled={disabled||!result.images.length} onClick={confirm}>{makePublic?'确认提交并公开':'确认提交并存为站点草稿'}</Button>;
-}
+};
 
 export function useTimepoints(options:Options){
-  const {draft,raw,setRaw,edit,setIssue,setNotice,switchTo,save,dirty,busy,formal,savedVersion,defaults,slot}=options;
+  const {draft,raw,setRaw,edit,setIssue,setNotice,switchTo,submitDraft,cleanupDraft,busy,formal,defaults,single}=options;
   const {publicMode,choosePublicMode}=options;
-  const [info,setInfo]=useState<Preparation>();
   const [target,setTarget]=useState<PublishCapability>();
   const [problem,setProblem]=useState('');
   const [attempt,setAttempt]=useState(0);
   const [sending,setSending]=useState(false);
-  const [confirming,setConfirming]=useState(false);
+  const [previewMode,setPreviewMode]=useState<'inspect'|'submit'|null>(null);
   const lock=useRef(false);
-  const receive=useRef(options.receive);
-  receive.current=options.receive;
-  const status=info?.version===savedVersion?info:undefined;
-  const active=status?.state==='active';
-  const sameVersion=!dirty&&!draft.episodes.some(e=>raw[e.id]);
-  const retry=sameVersion&&status?.state==='failed';
-  const submitted=sameVersion&&status?.state==='submitted';
-  const mode=(retry||submitted||active)?status?.makePublic===true:publicMode;
 
   useEffect(()=>{
     if(!formal)return;
     const controller=new AbortController(),{signal}=controller;
-    let timer:number|undefined;
-    async function read(){
-      try{
-        const [cap,task]=await Promise.all([readPublishCapability(signal),savedVersion===null?undefined:readPreparation(draft.id,savedVersion,signal)]);
-        if(signal.aborted)return;
-        setProblem('');setTarget(cap);setInfo(task);
-        if(task&&task.state!=='idle')options.onQueued(task.version);
-        if(task?.state==='active')timer=window.setTimeout(read,3000);
-        if(task?.state==='submitted'||task?.state==='failed'){
-          const saved=await loadServerDraft(slot);
-          if(!signal.aborted&&saved?.version===savedVersion&&saved.draft.id===draft.id)receive.current(saved.draft);
-        }
-      }catch(e){if(!signal.aborted)setProblem((e as Error).message)}
-    }
-    void read();
-    return ()=>{controller.abort();window.clearTimeout(timer)};
-  },[formal,draft.id,savedVersion,attempt,slot]);
+    readPublishCapability(signal).then(cap=>{
+      if(signal.aborted)return;
+      setProblem('');setTarget(cap);
+    }).catch(e=>{if(!signal.aborted)setProblem((e as Error).message)});
+    return ()=>controller.abort();
+  },[formal,attempt]);
 
   function changeInput(episode:string,text:string,frameId?:string){
     const next={...raw};
@@ -172,15 +133,29 @@ export function useTimepoints(options:Options){
     return next;
   }
 
-  function readyToSubmit(next:Draft){
-    if(!next.title.trim()||!slot.startsWith('single:')&&next.episodes.some(e=>!e.title.trim()))return '请填写作品和分集标题。';
-    if(!next.cover)return '请从截图时间点选择封面，或上传海报。';
-    if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))return '请填写有效的站点价格。';
-    return options.review.bunnyIssue;
+  function validationIssues(next:Draft):string[]{
+    const list:string[]=[];
+    if(!next.title.trim()||(!single&&next.episodes.some(e=>!e.title.trim())))list.push('请填写作品和分集标题。');
+    if(!next.cover)list.push('请从截图时间点选择封面，或上传海报。');
+    if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))list.push('请填写有效的站点价格。');
+    if(options.review.bunnyIssue)list.push(options.review.bunnyIssue);
+    return list;
   }
 
-  function openReview(open:boolean){
-    if(!open){setConfirming(false);return}
+  function readyToSubmit(next:Draft){
+    return validationIssues(next)[0]??'';
+  }
+
+  function openInspectPreview(){
+    const hasTyped=draft.episodes.some(e=>raw[e.id]?.text?.trim());
+    if(hasTyped){
+      const collected=collect();
+      if(!collected)return;
+    }
+    setPreviewMode('inspect');
+  }
+
+  function openSubmitReview(){
     const next=collect();
     if(!next)return;
     const problem=readyToSubmit(next);
@@ -189,67 +164,79 @@ export function useTimepoints(options:Options){
       if(problem===options.review.bunnyIssue)requestAnimationFrame(()=>document.getElementById('bunny-search')?.focus());
       return;
     }
-    setConfirming(true);
+    setPreviewMode('submit');
   }
 
-  async function commit(queue:boolean){
-    if(lock.current||busy||active)return;
+  async function commit(){
+    if(lock.current||busy)return;
     const next=collect();if(!next)return;
-    if(queue){
-      const problem=readyToSubmit(next);
-      if(problem){setIssue(problem);return}
-    }
+    const problem=readyToSubmit(next);
+    if(problem){setIssue(problem);return}
+    setPreviewMode(null);
     lock.current=true;setSending(true);
+    let saved:{slot:Slot;version:number}|undefined;
+    let queued=false;
     try{
-      const version=queue&&!dirty&&next===draft&&savedVersion!==null?savedVersion:await save(next);
-      if(!queue||!version)return;
       if(!target?.site||defaults===undefined)throw Error('请先核对发布目标与图片默认值。');
-      const result=await submitPreparation(next.id,version,target,defaults,mode,retry);
-      if(result.state!=='idle')options.onQueued(version);
-      setInfo({...result,site:target.site,makePublic:mode});
-      setNotice(result.state==='active'?`第 ${version} 版已加入发布队列，正在准备素材。`:`已找到第 ${version} 版原任务，请查看处理状态。`);
-      if(result.state==='active'||result.state==='submitted')options.onSubmitted();
-    }catch(e){setIssue((e as Error).message)}
-    finally{lock.current=false;setSending(false);setAttempt(n=>n+1)}
+      saved=await submitDraft(next);
+      if(!saved)return;
+      const preflight=await readPreflight(next.id,saved.version,undefined,publicMode);
+      const blockers=preflight.preparationBlockers??preflight.blockers;
+      if(blockers.length){
+        throw Error(blockers.join(' '));
+      }
+      if(preflight.defaultsRevision===null){
+        throw Error('共享图片默认值尚未就绪，请重试。');
+      }
+      const result=await submitPreparation(next.id,saved.version,{...target,serviceRevision:preflight.serviceRevision},preflight.defaultsRevision,publicMode,false);
+      if(result.state==='active'||result.state==='submitted'){
+        queued=true;
+        options.onSubmitted();
+      }else{
+        throw Error('本版未能进入发布队列，请重试。');
+      }
+    }catch(e){
+      setNotice('');
+      setIssue((e as Error).message);
+    }finally{
+      if(saved&&!queued)void cleanupDraft(saved.slot,next.id,saved.version);
+      lock.current=false;setSending(false);setAttempt(n=>n+1);
+    }
   }
 
   const blocked=!!problem||!!target&&(!target.ready||!target.site||defaults===undefined);
-  const cannotSubmit=busy||sending||active||blocked||!target||!!savedVersion&&!status;
-  const action=mode?'提交并公开':'提交并存为站点草稿';
-  const confirm=()=>{setConfirming(false);void commit(true)};
-  const controls=formal&&<>
-    <select aria-label="站点发布方式" disabled={busy||sending||active||retry||submitted} value={mode?'public':'draft'} onChange={e=>{setConfirming(false);choosePublicMode(e.target.value==='public')}}>
-      <option value="public">公开发布</option><option value="draft">站点草稿</option>
-    </select>
-    {!submitted&&<Modal open={confirming} onOpenChange={openReview} label={retry?'重试前预览':'提交前预览'} className="submission-review"
-      description={`${mode?'公开发布':'保存为站点草稿'} · ${target?.site} · ${sameVersion&&savedVersion?`第 ${savedVersion} 版`:'确认时保存新版本'}`}
-      trigger={<Button variant="primary" disabled={cannotSubmit}>
-        {active?'后台处理中':retry?'重试处理':action}</Button>}>
-      {confirming&&<SubmissionPreview draft={draft} {...options.review} close={()=>setConfirming(false)}>
-        {checking=>sameVersion&&savedVersion!==null&&target&&defaults!==undefined?
-          <PreparationReview key={`${draft.id}:${savedVersion}:${mode}:${target.serviceRevision}:${defaults}`} workId={draft.id} version={savedVersion}
-            makePublic={mode} defaults={defaults} serviceRevision={target.serviceRevision} disabled={cannotSubmit||checking} confirm={confirm}/>:
-          <Button variant="primary" disabled={cannotSubmit||checking} onClick={confirm}>确认{action}</Button>}
+  const cannotSubmit=busy||sending||blocked||!target;
+  const action=publicMode?'提交并公开':'提交并存为站点草稿';
+  const currentIssues=validationIssues(draft);
+  const controls=<>
+    <Button disabled={busy||sending} onClick={openInspectPreview}><Eye size={15}/>发布预览</Button>
+    {formal&&<>
+      <select aria-label="站点发布方式" disabled={busy||sending} value={publicMode?'public':'draft'} onChange={e=>{setPreviewMode(null);choosePublicMode(e.target.value==='public')}}>
+        <option value="public">公开发布</option><option value="draft">站点草稿</option>
+      </select>
+      <Button variant="primary" disabled={cannotSubmit} onClick={openSubmitReview}>
+        {sending?'正在提交…':action}
+      </Button>
+    </>}
+    <Modal open={previewMode!==null} onOpenChange={open=>{if(!open)setPreviewMode(null)}}
+      label={previewMode==='submit'?'提交前预览':'发布预览'} className="submission-review"
+      description={`${publicMode?'公开发布':'保存为站点草稿'}${target?.site?` · ${target.site}`:''}`}>
+      {previewMode!==null&&<SubmissionPreview draft={draft} {...options.review} makePublic={publicMode}
+        issues={previewMode==='inspect'?currentIssues:undefined} close={()=>setPreviewMode(null)}>
+        {checking=>formal&&!currentIssues.length&&<Button variant="primary" disabled={cannotSubmit||checking} onClick={()=>void commit()}>确认{action}</Button>}
       </SubmissionPreview>}
-    </Modal>}
+    </Modal>
   </>;
   const progress=formal&&<>
     {blocked&&<div className="publish-warning" role="status">
-      <strong>{problem?'发布状态读取失败':!target?.site?'站点未连接':'发布配置不完整'}，{active?'当前版本已锁定。':'可先存工作台草稿。'}</strong>
+      <strong>{problem?'发布状态读取失败':!target?.site?'站点未连接':'发布配置不完整'}</strong>
       {problem?<p>{problem}</p>:target&&!target.ready&&<PublishBlockers capability={target}/>}
       {defaults===undefined&&<p>请检查封面和截图的默认去向，重新读取图片默认值。</p>}
-      <Button className="small" disabled={sending} onClick={()=>setAttempt(n=>n+1)}>重查发布配置与任务</Button>
+      <Button className="small" disabled={sending} onClick={()=>setAttempt(n=>n+1)}>重查发布配置</Button>
     </div>}
     {!blocked&&target?.site&&<small>发布到 {target.site}</small>}
-    {status&&status.state!=='idle'&&<div role="status">第 {status.version} 版 · {status.makePublic?'计划公开发布':'计划保存站点草稿'} · {status.stage}
-      {status.state==='failed'&&<p>准备失败，本版尚未提交到站点。</p>}
-      {status.error&&<PreparationError message={status.error}/>}
-      {status.state==='submitted'&&<JobPanel key={status.version} workId={draft.id} fixedVersion={status.version}
-        frozenSite={target?.site!==status.site?status.site:undefined}/>}
-    </div>}
   </>;
-  return {controls,progress,collect,commit,changeInput,editPoint,removePoint,unsaved:!sameVersion,
-    canResave:status?.state==='failed',locked:sending||active||!!(formal&&savedVersion&&!status&&!problem)};
+  return {controls,progress,collect,changeInput,editPoint,removePoint,locked:sending};
 }
 
 export function PointSource({asset}:{asset:Card}){
