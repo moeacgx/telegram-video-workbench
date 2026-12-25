@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 
 from ..publish_jobs import Claim
-from ..site_metadata import NoRedirect
+from ..site_metadata import NoRedirect, SITE_USER_AGENT
 from ._common import Checkpoint, MediaResult, RemoteError
 
 MIN_PART_SIZE = 5 * 1024 * 1024
@@ -147,7 +147,7 @@ class S3R2Client:
         parsed = urlsplit(url)
         if parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
             raise ValueError('图片需要使用冻结的 HTTPS 地址')
-        request = Request(url, headers={'Accept-Encoding': 'identity'})
+        request = Request(url, headers={'Accept-Encoding': 'identity', 'User-Agent': SITE_USER_AGENT})
         try:
             with self._open(request, timeout=self._timeout) as response:
                 if response.status != 200 or response.headers.get_content_type() != info.content_type:

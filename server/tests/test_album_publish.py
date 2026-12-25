@@ -60,7 +60,7 @@ def album_origins(draft):
 
 
 def image_revision(attachment: UUID, quality: int = 82) -> str:
-    return sha256(f'{attachment}:{quality}:webp-1'.encode()).hexdigest()[:20]
+    return sha256(f'{attachment}:{quality}:webp-2'.encode()).hexdigest()[:20]
 
 
 def album_settings(**overrides):
