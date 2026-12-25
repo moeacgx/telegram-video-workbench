@@ -319,7 +319,7 @@ def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, r
         follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
         prefix = image_directory(route, work_id, root, episode_id, follow_work=follow)
         quality = route.quality or 82
-        revision = sha256(f'{att_id}:{quality}:webp-1'.encode()).hexdigest()[:20]
+        revision = sha256(f'{att_id}:{quality}:webp-2'.encode()).hexdigest()[:20]
         name = 'cover.webp' if role == 'cover' else f'shot-{image_id}-{revision}.webp'
         info.update(extension='webp', webp_quality=quality, upload_directory=prefix, upload_name=name,
                     directory='work' if follow else 'custom')
@@ -464,7 +464,7 @@ def resolve_album_images(draft: Draft, settings: Settings):
             prefix = (fixed_directory(root) if follow
                       else fixed_directory(image_directory(route, draft.id, root, None, follow_work=False)))
             quality = route.quality or 82
-            revision = sha256(f'{att_id}:{quality}:webp-1'.encode()).hexdigest()[:20]
+            revision = sha256(f'{att_id}:{quality}:webp-2'.encode()).hexdigest()[:20]
             if role == 'cover':
                 upload_directory = f'{prefix}/c-{revision[:8]}'
                 upload_name = 'cover.webp'

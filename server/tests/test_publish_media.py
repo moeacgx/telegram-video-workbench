@@ -584,8 +584,10 @@ def test_r2_s3_client_uses_conditional_writes_and_verifies_public_bytes():
     sdk = FakeS3()
 
     def open_request(request, *, timeout):
+        from app.site_metadata import SITE_USER_AGENT
         assert request.full_url == 'https://img.example.test/frozen.png'
         assert request.get_header('Accept-encoding') == 'identity'
+        assert request.get_header('User-agent') == SITE_USER_AGENT
         return HttpResponse(PNG, Content_Type='image/png')
 
     client = S3R2Client(sdk, open_request=open_request)
@@ -602,3 +604,25 @@ def test_r2_s3_client_uses_conditional_writes_and_verifies_public_bytes():
     client.finish_multipart('images', 'frozen.png', 'upload', {2: 'second', 1: 'first'})
     assert sdk.completions[0]['IfNoneMatch'] == '*'
     assert sdk.completions[0]['MultipartUpload']['Parts'] == [dict(PartNumber=1, ETag='first'), dict(PartNumber=2, ETag='second')]
+
+
+def test_encode_webp_writes_valid_riff_size_header():
+    import shutil
+    import struct
+    import subprocess
+    from app.publish_media._common import encode_webp
+
+    if not shutil.which('ffmpeg'):
+        pytest.skip('ffmpeg not available')
+    # Generate a real 16x16 JPEG via ffmpeg and convert to WebP.
+    jpg = subprocess.check_output(
+        ['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=16x16:d=1',
+         '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1'])
+    webp = encode_webp(jpg, 82)
+    assert webp[:4] == b'RIFF' and webp[8:12] == b'WEBP'
+    riff_size = struct.unpack('<I', webp[4:8])[0]
+    assert riff_size > 0 and riff_size == len(webp) - 8
+    decoded = subprocess.run(
+        ['ffmpeg', '-nostdin', '-v', 'error', '-f', 'webp_pipe', '-i', 'pipe:0', '-frames:v', '1', '-f', 'null', '-'],
+        input=webp, capture_output=True)
+    assert decoded.returncode == 0, decoded.stderr.decode(errors='replace')
