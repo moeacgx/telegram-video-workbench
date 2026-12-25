@@ -1037,7 +1037,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
       if(!valid())return;
       if(cover)edit({cover});
       else if(added.length)edit({frames:[...latest.current.frames,...added],fixedGalleryOrder:true});
-      setNotice(poster?(cover?'已替换封面，图集保持原样':'原封面已保留'):`已向第 ${number(episode!.id)} 集追加 ${added.length} 张手传图片`);
+      setNotice(poster?(cover?'已替换封面，作品截图保持原样':'原封面已保留'):`已添加 ${added.length} 张作品截图`);
       setIssue(errors.length?`未添加 ${errors.length} 个文件，${errors.slice(0,3).join('、')}`:'');
     }finally{imageOperation.current=false;if(alive.current)setReadingImages(false)}
   }
@@ -1097,8 +1097,8 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     <small>{label}</small>
   </b>;
   const gallery=<details className="gallery" open inert={busy}>
-    <summary><Images size={15}/> {single?'截图预览与图序':'跨集图集与图序'}（{D.frames.length}）</summary>
-    <p className="hint">拖动把手、点击箭头或聚焦后按 ← → 调整图序。{!single&&'图序独立于集序，点击图片切换分集。'}</p>
+    <summary><Images size={15}/> 作品截图（{D.frames.length}）</summary>
+    <p className="hint">{!single&&'全合集共用这组截图；'}拖动把手、点击箭头或聚焦后按 ← → 调整顺序。</p>
     <ol className="contact" data-testid="gallery">{D.frames.map((f,i)=><li key={f.id} tabIndex={0}
       aria-label={`图 ${i+1}，第 ${number(f.episode)} 集 ${frameLabel(f)}；按左右方向键移动`} data-asset={f.asset} data-episode={f.episode} data-ms={f.ms}
       {...sortable('frame',f.id,from=>moveFrame(D.frames.findIndex(x=>x.id===from),i))} onKeyDown={keySort(i,D.frames.length,to=>moveFrame(i,to))}>
@@ -1168,7 +1168,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
       </>}
         <section className="image-import">
           <input hidden ref={shotsInput} type="file" multiple accept="image/jpeg,image/png,image/webp" aria-label="选择多张截图" onChange={e=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,false,pickerEpisode.current)}}/>
-          <Button className={`image-drop ${dropZone==='shots'?'drag-over':''}`} disabled={busy||!ep} {...imageDrop(false)} onClick={()=>{pickerEpisode.current=ep?.id??'';shotsInput.current?.click()}}><ImagePlus size={22}/><span><strong>拖入、Ctrl+V 粘贴或点击选择截图</strong><small>追加到第 {ep?number(ep.id):'—'} 集 · JPG、PNG、WebP · 每张最多 2 MB · 全作品最多 200 张</small></span><span>选择多张</span></Button>
+          <Button className={`image-drop ${dropZone==='shots'?'drag-over':''}`} disabled={busy||!ep} {...imageDrop(false)} onClick={()=>{pickerEpisode.current=ep?.id??'';shotsInput.current?.click()}}><ImagePlus size={22}/><span><strong>拖入、Ctrl+V 粘贴或点击选择截图</strong><small>{single?'':'全合集共用 · '}JPG、PNG、WebP · 每张最多 2 MB · 最多 200 张</small></span><span>选择多张</span></Button>
           {!!importOptions.length&&<div className="photo-import-actions">
             {importOptions.map(option=><PhotoImportDialog key={option.key} option={option} disabled={busy}
               onImport={items=>importPhotos(items)}/>)}
