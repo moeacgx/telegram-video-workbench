@@ -1027,15 +1027,17 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
           if(!img.naturalWidth||!img.naturalHeight)throw Error('图片无法解码');
           const image=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(Error('读取失败'));reader.onabort=()=>reject(Error('读取中断'));reader.readAsDataURL(file)});
           if(!valid())return;
-          if(poster)cover={id:crypto.randomUUID(),name:file.name.slice(0,300),image};
-          else added.push({id:crypto.randomUUID(),episode:episode!.id,asset:episode!.asset,source:'upload',ms:null,name:file.name.slice(0,300),image});
-        }catch(e){errors.push(`${file.name}（${(e as Error).message||'无法打开'}）`)}
+          const fallbackName=mime==='image/jpeg'?'粘贴截图.jpg':mime==='image/webp'?'粘贴截图.webp':'粘贴截图.png';
+          const name=(file.name.trim()||fallbackName).slice(0,300);
+          if(poster)cover={id:crypto.randomUUID(),name,image};
+          else added.push({id:crypto.randomUUID(),episode:episode!.id,asset:episode!.asset,source:'upload',ms:null,name,image});
+        }catch(e){errors.push(`${file.name||'粘贴截图'}（${(e as Error).message||'无法打开'}）`)}
         finally{if(url){URL.revokeObjectURL(url);previewUrls.current.delete(url)}}
       }
       if(!valid())return;
       if(cover)edit({cover});
       else if(added.length)edit({frames:[...latest.current.frames,...added],fixedGalleryOrder:true});
-      setNotice(poster?(cover?'已替换封面，图集保持原样':'原封面已保留'):`已向第 ${number(episode!.id)} 集追加 ${added.length} 张手传图片`);
+      setNotice(poster?(cover?'已替换封面，作品截图保持原样':'原封面已保留'):`已添加 ${added.length} 张作品截图`);
       setIssue(errors.length?`未添加 ${errors.length} 个文件，${errors.slice(0,3).join('、')}`:'');
     }finally{imageOperation.current=false;if(alive.current)setReadingImages(false)}
   }
@@ -1054,6 +1056,29 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     setIssue('');
     setNotice(`已导入 ${merged.added} 张 Telegram 图片${skipped>0?`（最多 200 张，已忽略 ${skipped} 张）`:''}，提交后由后台自动拉取原图。`);
   }
+  const onPasteRef=useRef<(event:ClipboardEvent)=>void>(()=>{});
+  onPasteRef.current=(event:ClipboardEvent)=>{
+    if(busy||imageOperation.current)return;
+    const data=event.clipboardData;
+    if(!data)return;
+    const fromItems=Array.from(data.items??[]).flatMap(item=>{
+      if(item.kind!=='file'||!item.type.startsWith('image/'))return [];
+      const file=item.getAsFile();
+      return file?[file]:[];
+    });
+    const files=fromItems.length?fromItems:Array.from(data.files??[]).filter(file=>file.type.startsWith('image/'));
+    if(!files.length)return;
+    const targetEl=event.target instanceof Element?event.target:document.activeElement;
+    const poster=!!targetEl?.closest?.('[data-paste-target="cover"]');
+    if(!poster&&!ep)return;
+    event.preventDefault();
+    void addImages(files,poster,ep?.id);
+  };
+  useEffect(()=>{
+    const listener=(event:ClipboardEvent)=>onPasteRef.current(event);
+    window.addEventListener('paste',listener);
+    return ()=>window.removeEventListener('paste',listener);
+  },[]);
   function imageDrop(poster:boolean){return {
     onDragOver:(e:DragEvent)=>{if(busy)return;const files=e.dataTransfer.types.includes('Files'),frame=poster&&e.dataTransfer.types.includes('application/x-winter-frame');if(files||frame){e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect=files?'copy':'move';setDropZone(poster?'cover':'shots')}},
     onDragLeave:(e:DragEvent)=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setDropZone('')},
@@ -1072,8 +1097,8 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     <small>{label}</small>
   </b>;
   const gallery=<details className="gallery" open inert={busy}>
-    <summary><Images size={15}/> {single?'截图预览与图序':'跨集图集与图序'}（{D.frames.length}）</summary>
-    <p className="hint">拖动把手、点击箭头或聚焦后按 ← → 调整图序。{!single&&'图序独立于集序，点击图片切换分集。'}</p>
+    <summary><Images size={15}/> 作品截图（{D.frames.length}）</summary>
+    <p className="hint">{!single&&'全合集共用这组截图；'}拖动把手、点击箭头或聚焦后按 ← → 调整顺序。</p>
     <ol className="contact" data-testid="gallery">{D.frames.map((f,i)=><li key={f.id} tabIndex={0}
       aria-label={`图 ${i+1}，第 ${number(f.episode)} 集 ${frameLabel(f)}；按左右方向键移动`} data-asset={f.asset} data-episode={f.episode} data-ms={f.ms}
       {...sortable('frame',f.id,from=>moveFrame(D.frames.findIndex(x=>x.id===from),i))} onKeyDown={keySort(i,D.frames.length,to=>moveFrame(i,to))}>
@@ -1143,7 +1168,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
       </>}
         <section className="image-import">
           <input hidden ref={shotsInput} type="file" multiple accept="image/jpeg,image/png,image/webp" aria-label="选择多张截图" onChange={e=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,false,pickerEpisode.current)}}/>
-          <Button className={`image-drop ${dropZone==='shots'?'drag-over':''}`} disabled={busy||!ep} {...imageDrop(false)} onClick={()=>{pickerEpisode.current=ep?.id??'';shotsInput.current?.click()}}><ImagePlus size={22}/><span><strong>拖入截图或点击选择</strong><small>追加到第 {ep?number(ep.id):'—'} 集 · JPG、PNG、WebP · 每张最多 2 MB · 全作品最多 200 张</small></span><span>选择多张</span></Button>
+          <Button className={`image-drop ${dropZone==='shots'?'drag-over':''}`} disabled={busy||!ep} {...imageDrop(false)} onClick={()=>{pickerEpisode.current=ep?.id??'';shotsInput.current?.click()}}><ImagePlus size={22}/><span><strong>拖入、Ctrl+V 粘贴或点击选择截图</strong><small>{single?'':'全合集共用 · '}JPG、PNG、WebP · 每张最多 2 MB · 最多 200 张</small></span><span>选择多张</span></Button>
           {!!importOptions.length&&<div className="photo-import-actions">
             {importOptions.map(option=><PhotoImportDialog key={option.key} option={option} disabled={busy}
               onImport={items=>importPhotos(items)}/>)}
@@ -1160,7 +1185,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
               onChange={changeWorkTitle} people={selectedNames('person')} outfits={selectedNames('outfit')} playstyles={selectedNames('playstyle')}/>
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
             <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')?'Telegram 原图':D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
-              <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片</small></span></Button>
+              <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button data-paste-target="cover" className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片或聚焦后 Ctrl+V 粘贴</small></span></Button>
               {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice('已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
               </div></div>
             <details><summary>源更新日、权限与价格</summary>
