@@ -402,7 +402,6 @@ export function PublishedRecordPreview({job,close}:{job:PublishJob;close:()=>voi
         <div>
           <div className="review-badges">
             <span className="tag primary">{isAlbum?'图片相册':'视频作品'}</span>
-            <span className="tag">第 {job.version} 版</span>
             <span className="tag">{statusText}</span>
           </div>
           <h3>{job.title}</h3>
