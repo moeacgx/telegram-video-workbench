@@ -89,8 +89,8 @@ class Frame(_Strict):
             if not self.image or self.ms is not None or self.originId is not None or self.photoId is not None:
                 raise ValueError('手传图片必须引用独立附件，不得包含时间点或截帧出处。')
         elif self.source == 'photo':
-            if not self.image or self.ms is not None or self.originId is not None or self.photoId is None:
-                raise ValueError('Telegram 图片须引用已登记的图片附件和图片 ID。')
+            if self.ms is not None or self.originId is not None or self.photoId is None:
+                raise ValueError('Telegram 图片须引用图片 ID，不得包含时间点或截帧出处。')
         elif self.ms is None or self.name is not None or self.photoId is not None:
             raise ValueError('截帧图片需要真实时间点，不能声明手传文件名。')
         return self
@@ -206,7 +206,8 @@ class Draft(_Strict):
         if len({p.id for p in self.photos}) != len(self.photos):
             raise ValueError('图片 ID 重复')
         for photo in self.photos:
-            attachment_id(photo.image)
+            if photo.image:
+                attachment_id(photo.image)
         if self.mode == 'album':
             if self.episodes or self.frames:
                 raise ValueError('相册草稿不能包含视频分集或截图。')
@@ -244,11 +245,14 @@ class Draft(_Strict):
                 if frame.image != self.cover.image:
                     raise ValueError('截图封面的图片必须与所选截图一致')
             else:
-                attachment_id(self.cover.image)
                 if self.cover.photoId is not None:
                     photo = photos.get(self.cover.photoId)
                     if photo is None or photo.image != self.cover.image:
                         raise ValueError('Telegram 图片封面须与本草稿登记的图片一致。')
+                    if self.cover.image:
+                        attachment_id(self.cover.image)
+                else:
+                    attachment_id(self.cover.image)
         return self
 
     def doc(self) -> dict[str, Any]:
@@ -300,7 +304,7 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
         if cover.frameId:
             kind, frame_id = 'frame', cover.frameId
         else:
-            kind, attachment = 'upload', attachment_id(cover.image)
+            kind, attachment = 'upload', attachment_id(cover.image) if cover.image else None
     return {
         'draft': {
             'id': draft.id,
@@ -332,13 +336,13 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
             {
                 'id': f.id, 'draft_id': draft.id, 'episode_id': f.episode, 'asset_id': f.asset,
                 'ms': f.ms, 'position': i, 'image_attachment_id': attachment_id(f.image) if f.image else None, 'origin_id': f.originId,
-                'source_kind': f.source, 'file_name': f.name,
+                'source_kind': f.source, 'file_name': f.name, 'photo_id': f.photoId,
             }
             for i, f in enumerate(draft.frames)
         ],
         'photos': [
             {'draft_id': draft.id, 'photo_id': p.id, 'asset_id': p.asset, 'position': i,
-             'attachment_id': attachment_id(p.image), 'file_name': p.name}
+             'attachment_id': attachment_id(p.image) if p.image else None, 'file_name': p.name}
             for i, p in enumerate(draft.photos)
         ],
     }
@@ -351,18 +355,18 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
     photos = sorted(photos or [], key=lambda r: r['position'])
     photo_docs = [
         {'id': p['photo_id'], 'asset': p['asset_id'],
-         'image': attachment_url(p['attachment_id'], media_types[p['attachment_id']]),
+         'image': attachment_url(p['attachment_id'], media_types[p['attachment_id']]) if p['attachment_id'] else '',
          **({'name': p['file_name']} if p.get('file_name') else {})}
         for p in photos
     ]
-    photo_by_attachment = {(p['asset_id'], p['attachment_id']): p['photo_id'] for p in photos}
+    photo_by_attachment = {(p['asset_id'], p['attachment_id']): p['photo_id'] for p in photos if p['attachment_id']}
     frame_docs = [
         {
             'id': f['id'], 'episode': f['episode_id'], 'asset': f['asset_id'], 'ms': f['ms'],
             'image': attachment_url(f['image_attachment_id'], media_types[f['image_attachment_id']]) if f['image_attachment_id'] else '',
             'originId': f.get('origin_id'),
             'source': f.get('source_kind', 'frame'), 'name': f.get('file_name'),
-            **({'photoId': photo_by_attachment[f['asset_id'], f['image_attachment_id']]}
+            **({'photoId': f.get('photo_id') or photo_by_attachment[f['asset_id'], f['image_attachment_id']]}
                if f.get('source_kind') == 'photo' else {}),
         }
         for f in frames
@@ -373,7 +377,7 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
         cover = {'name': draft['cover_name'], 'image': source['image'], 'frameId': draft['cover_frame_id']}
     elif draft['cover_kind'] == 'upload':
         att = draft['cover_attachment_id']
-        cover = {'name': draft['cover_name'], 'image': attachment_url(att, media_types[att])}
+        cover = {'name': draft['cover_name'], 'image': attachment_url(att, media_types[att]) if att else ''}
     if cover is not None and draft['cover_id'] is not None:
         cover['id'] = draft['cover_id']
     if cover is not None and draft.get('cover_photo_id') is not None:

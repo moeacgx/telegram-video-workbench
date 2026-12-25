@@ -56,7 +56,7 @@ def album_origins(draft):
     return {photo.id: PhotoOrigin(id=uuid4(), asset_id=UUID(photo.asset), attachment_id=attachment_id(photo.image),
                                   original_sha256=sha256(photo_bytes(i)).hexdigest(),
                                   original_size=len(photo_bytes(i)), source_photo_id=i)
-            for i, photo in enumerate(draft.photos)}
+            for i, photo in enumerate(draft.photos) if photo.image}
 
 
 def image_revision(attachment: UUID, quality: int = 82) -> str:
@@ -528,7 +528,7 @@ def preflight_client(monkeypatch, draft, *, cover_route, preparation=None):
             return None
 
     repo = Repo()
-    monkeypatch.setattr('app.publish_api.store.photo_origins', lambda conn, current: album_origins(current))
+    monkeypatch.setattr('app.publish_api.store.photo_origins', lambda conn, current, **_kw: album_origins(current))
     monkeypatch.setattr('app.publish_api.r2_resolver.valid_job', lambda *a: True)
 
     def authorize(request: Request):
@@ -769,7 +769,7 @@ def album_confirm_client(monkeypatch, draft):
             return snapshot
 
     repo = Repo()
-    monkeypatch.setattr('app.publish_api.store.photo_origins', lambda conn, current: album_origins(current))
+    monkeypatch.setattr('app.publish_api.store.photo_origins', lambda conn, current, **_kw: album_origins(current))
     monkeypatch.setattr('app.publish_api.store.mark_assets_submitted', lambda conn, work_id: None)
     monkeypatch.setattr('app.publish_api.r2_resolver.valid_job', lambda *a: True)
 
@@ -891,6 +891,203 @@ def test_effective_draft_photos_prunes_unreferenced_video_photos():
     assert [photo.id for photo in effective_draft_photos(video)] == [cover_photo.id, frame_photo.id]
     album = album_draft(photos=2)
     assert effective_draft_photos(album) == album.photos
+
+
+def test_pending_album_photos_yield_pending_frame_in_plan_and_allow_prepare(monkeypatch):
+    from types import SimpleNamespace
+    from app.publish_jobs.snapshot import freeze_album, resolve_album_images
+
+    p1 = DraftPhoto(id=uid(950), asset=str(uid(1050)), image='', name='p1.jpg')
+    p2 = DraftPhoto(id=uid(951), asset=str(uid(1051)), image='', name='p2.jpg')
+    draft = Draft(id=uid(325), mode='album', title='即时相册', note='备注', permission='公开',
+                  photos=[p1, p2], coverIndex=1, metadata={'personIds': ['person-1']})
+    route = Route(mode='r2', directory='work', path='unused', quality=82)
+    valid_settings = album_settings(cover=route, shots=route)
+    resolved = list(resolve_album_images(draft, valid_settings))
+    assert len(resolved) == 2
+    assert all(problem and problem.get('pendingFrame') is True for _, problem in resolved)
+    # Missing R2 bucket/domain must still report fatal route blocker even when photos are pending.
+    broken_settings = album_settings(cover=route, shots=route, image_bucket=None, image_domain=None)
+    broken = list(resolve_album_images(draft, broken_settings))
+    assert all(problem and not problem.get('pendingFrame') for _, problem in broken)
+    # Freezing an album with pending photos must still be refused until Preparation finishes downloading them.
+    with pytest.raises(ValueError):
+        freeze_album(SnapshotKey(site='https://site.example.test', work_id=draft.id, version=1),
+                     draft, valid_settings, None, make_public=True)
+
+    client, _ = preflight_client(monkeypatch, draft, cover_route=route, preparation=SimpleNamespace())
+    preflight = client.post(f'/api/publish/{draft.id}/1/preflight?makePublic=true').json()
+    assert preflight['canQueue'] is False
+    assert preflight['preparationBlockers'] == []
+    assert preflight['blockers'] == ['相册图片原图等待后台拉取。']
+    assert all(img['pendingFrame'] is True for img in preflight['images'])
+
+    prepared = client.post(f'/api/publish/{draft.id}/1/prepare', json={
+        'site': 'https://site.example.test', 'defaultsRevision': 0, 'serviceRevision': 0,
+        'makePublic': True, 'retry': False})
+    assert prepared.status_code == 202, prepared.text
+    assert prepared.json() == {'state': 'active', 'version': 1}
+
+
+def test_pending_video_photo_frame_and_cover_yield_pending_frame():
+    from app.publish_jobs.snapshot import resolve_images
+
+    photo = DraftPhoto(id=uid(960), asset=str(uid(1060)), image='', name='p.jpg')
+    ep = Episode(id=uid(35), asset=str(uid(1061)), title='正片')
+    frame = Frame(id=uid(45), episode=ep.id, asset=photo.asset, ms=None, image='',
+                  source='photo', photoId=photo.id, name='p.jpg')
+    draft = Draft(id=uid(326), mode='collection', title='图文待拉原图', permission='公开',
+                  episodes=[ep], frames=[frame], photos=[photo],
+                  cover=Cover(id=photo.id, name='p.jpg', image='', photoId=photo.id))
+    route = Route(mode='r2', directory='work', path='unused', quality=82)
+    resolved = list(resolve_images(draft, {}, album_settings(cover=route, shots=route)))
+    assert len(resolved) == 2
+    assert all(problem and problem.get('pendingFrame') is True for _, problem in resolved)
+
+
+def test_preparation_prepare_photos_reuses_downloads_and_reschedules_busy(monkeypatch):
+    from types import SimpleNamespace
+    from app import publish_preparation as prep_mod
+    from app.publish_preparation import Preparation
+    from app.telegram.runtime import AccountBusy
+
+    reused_asset = uid(1070)
+    reused_att = uid(2070)
+    fetch_asset = uid(1071)
+    fetched_att = uid(2071)
+    p_reused = DraftPhoto(id=uid(970), asset=str(reused_asset), image='', name='a.jpg')
+    p_fetch = DraftPhoto(id=uid(971), asset=str(fetch_asset), image='', name='b.jpg')
+    draft = Draft(id=uid(327), mode='album', title='相册', permission='公开',
+                  photos=[p_reused, p_fetch], coverIndex=0)
+
+    executed = []
+
+    class FakeConn:
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            if 'FROM photo_origins' in sql:
+                asset = params[0]
+                return _One({'attachment_id': reused_att} if asset == reused_asset else None)
+            return _One(None)
+
+    conn = FakeConn()
+    stages = []
+    tg_app = SimpleNamespace(enabled=True, relay='-100123')
+    monkeypatch.setattr(prep_mod.telegram_application, 'load', lambda _db: tg_app)
+    monkeypatch.setattr(prep_mod, 'reader', lambda _db, _asset: nullcontext())
+
+    fetch_calls = []
+
+    async def ok_fetch(_db, _sources, asset, _files):
+        fetch_calls.append(asset)
+        return {'attachmentId': str(fetched_att)}
+
+    monkeypatch.setattr(prep_mod, 'fetch_photo_original', ok_fetch)
+    sources = SimpleNamespace(refresh=lambda _all: None)
+    source_store = SimpleNamespace(all=lambda: [])
+    prep = Preparation(lambda: nullcontext(conn), None, sources, source_store, SimpleNamespace(), lambda: None, lambda *a: None, files=object())
+    assert prep._prepare_photos(conn, draft, (draft.id, 1), stages.append) is True
+    assert fetch_calls == [fetch_asset]
+    assert stages == ['拉取图片原图 1/1']
+    bound_updates = [params for sql, params in executed if 'UPDATE draft_photos SET attachment_id' in sql]
+    assert (reused_att, draft.id, p_reused.id) in bound_updates
+    assert (fetched_att, draft.id, p_fetch.id) in bound_updates
+
+    # AccountBusy should reschedule due without raising or failing the preparation.
+    executed.clear()
+    async def busy_fetch(_db, _sources, _asset, _files):
+        raise AccountBusy('busy')
+
+    monkeypatch.setattr(prep_mod, 'fetch_photo_original', busy_fetch)
+    draft_busy = Draft(id=uid(328), mode='album', title='忙', permission='公开',
+                       photos=[p_fetch], coverIndex=0)
+    assert prep._prepare_photos(conn, draft_busy, (draft_busy.id, 1), stages.append) is False
+    assert any("interval '3 seconds'" in sql for sql, _ in executed)
+
+
+def test_publish_view_returns_preview_and_attachment_preview_urls(monkeypatch):
+    draft = album_draft(photos=2, cover_index=1)
+    client, repo = album_confirm_client(monkeypatch, draft)
+    att_map = {attachment_id(p.image): 'image/png' for p in draft.photos}
+
+    class PreviewConn(_PreflightConn):
+        def execute(self, sql, params=None):
+            if 'FROM attachments' in sql:
+                ids = params[0]
+                return [{'id': i, 'media_type': att_map[i]} for i in ids if i in att_map]
+            if 'SELECT confirmed_at FROM publish_jobs' in sql:
+                return _One({'confirmed_at': '2026-12-25T10:00:00Z'})
+            return _One(None)
+
+    repo.conn = PreviewConn()
+    confirmed = client.post(f'/api/publish/{draft.id}/1/confirm', json={
+        'defaultsRevision': 0, 'serviceRevision': 0, 'makePublic': True})
+    assert confirmed.status_code == 202, confirmed.text
+    body = confirmed.json()
+    assert body['confirmedAt'] == '2026-12-25T10:00:00Z'
+    assert body['preview']['kind'] == 'album'
+    assert body['preview']['coverIndex'] == 1
+    assert body['preview']['makePublic'] is True
+    assert body['preview']['metadata'] == {'personIds': ['person-1']}
+    assert body['preview']['imageBucket'] == 'pictures'
+    assert body['preview']['imageDomain'] == 'img.example.test'
+    assert all(img['previewUrl'].startswith('/api/attachments/') for img in body['images'])
+    assert any(img['role'] == 'cover' for img in body['images'])
+
+
+def test_local_preparations_exposes_retry_metadata_and_album_flag(monkeypatch):
+    draft = album_draft(photos=1, cover_index=0)
+    route = Route(mode='r2', directory='work', path='unused', quality=82)
+    client, _ = preflight_client(monkeypatch, draft, cover_route=route)
+
+    seen_sql = []
+
+    class PrepListConn(_PreflightConn):
+        def execute(self, sql, params=None):
+            seen_sql.append(sql)
+            if 'FROM publish_preparations' in sql:
+                return SimpleNamespace(fetchall=lambda: [{
+                    'slot': f'album:{draft.id}',
+                    'workId': str(draft.id),
+                    'site': 'https://site.example.test',
+                    'defaultsRevision': 3,
+                    'serviceRevision': 7,
+                    'isAlbum': True,
+                    'title': '测试相册',
+                    'version': 1,
+                    'state': 'failed',
+                    'stage': '拉取图片原图 1/1',
+                    'makePublic': False,
+                    'error': '临时网络错误',
+                    'waitingFor': None,
+                    'download': None,
+                }])
+            return _One(None)
+
+    # Re-create client with a connection returning the preparation row.
+    from types import SimpleNamespace
+    settings = AppSettings(database_url='offline-only', attachment_dir='/tmp/unused',
+                           site_base_url='https://site.example.test', site_script_token='token',
+                           bunny_library='mock-library', bunny_access_key=None,
+                           r2_account='a' * 32, r2_key_id='key', r2_secret_key='secret',
+                           r2_image_bucket='pictures', r2_image_domain='img.example.test')
+
+    def authorize(request: Request):
+        return None
+
+    app = FastAPI()
+    app.include_router(publish_router(settings, lambda: nullcontext(PrepListConn()), authorize,
+                                      repository=lambda _: SimpleNamespace(), load_originals=lambda *_: {}))
+    resp = TestClient(app).get('/api/publish/local-preparations?frozenSite=https://site.example.test')
+    assert resp.status_code == 200, resp.text
+    assert any('AS "workId"' in sql and 'AS "defaultsRevision"' in sql and 'AS "serviceRevision"' in sql and 'AS "isAlbum"' in sql for sql in seen_sql)
+    item = resp.json()['items'][0]
+    assert item['workId'] == str(draft.id)
+    assert item['site'] == 'https://site.example.test'
+    assert item['defaultsRevision'] == 3
+    assert item['serviceRevision'] == 7
+    assert item['isAlbum'] is True
+    assert item['state'] == 'failed'
 
 
 # ---------- 需要隔离 PostgreSQL 的持久化测试（未设置 WVB_TEST_DATABASE_URL 时跳过） ----------

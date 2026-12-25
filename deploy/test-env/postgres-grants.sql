@@ -16,6 +16,7 @@ GRANT SELECT ON schema_migrations, account_sessions,
   telegram_agent_accounts, publish_jobs, publish_steps TO wvb_api;
 GRANT SELECT, INSERT ON photo_origins TO wvb_api;
 GRANT SELECT, INSERT, DELETE ON draft_photos TO wvb_api;
+GRANT UPDATE (attachment_id) ON draft_photos TO wvb_api;
 REVOKE ALL ON publish_capability FROM wvb_api, wvb_agent, wvb_bot;
 GRANT SELECT ON publish_capability TO wvb_api;
 GRANT SELECT, INSERT ON frame_origins TO wvb_api;

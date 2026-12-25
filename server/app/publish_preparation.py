@@ -14,15 +14,17 @@ from .intake import PgIntakeStore
 from .library_cleanup import reader
 from .media_preview.original import OriginalDamaged, OriginalUnverified, PreviewFailed
 from .telegram.jobs import PgOriginalJobs
-from .telegram.originals import CacheRejected, original_target, relay_channel
-from .telegram.runtime import SourceDenied
+from .telegram.originals import CacheRejected, ProtectedOriginal, original_target, relay_channel
+from .telegram.photos import PhotoRejected, PhotoUnavailable, fetch_photo_original
+from .telegram.runtime import AccountBusy, SourceDenied
 
 
 class Preparation:
-    def __init__(self, db, media, sources, source_store, active, load_settings, record_frame):
+    def __init__(self, db, media, sources, source_store, active, load_settings, record_frame, files=None):
         self.db, self.media, self.sources = db, media, sources
         self.source_store, self.active, self.load_settings = source_store, active, load_settings
         self.record_frame = record_frame
+        self.files = files
         self.stop = asyncio.Event()
 
     async def start(self):
@@ -78,6 +80,67 @@ class Preparation:
                 return True
         return False
 
+    def _bind_photo_attachment(self, conn, draft_id: UUID, photo_id: UUID, att_id: UUID) -> None:
+        conn.execute('''UPDATE draft_photos SET attachment_id = %s
+                        WHERE draft_id = %s AND photo_id = %s AND attachment_id IS NULL''',
+                     (att_id, draft_id, photo_id))
+        conn.execute('''UPDATE frames SET image_attachment_id = %s
+                        WHERE draft_id = %s AND source_kind = 'photo' AND photo_id = %s AND image_attachment_id IS NULL''',
+                     (att_id, draft_id, photo_id))
+        conn.execute('''UPDATE drafts SET cover_attachment_id = %s
+                        WHERE id = %s AND cover_kind = 'upload' AND cover_photo_id = %s AND cover_attachment_id IS NULL''',
+                     (att_id, draft_id, photo_id))
+
+    def _prepare_photos(self, conn, draft, key, stage) -> bool:
+        pending = [photo for photo in draft.photos if not photo.image]
+        if not pending:
+            return True
+        remaining = []
+        for photo in pending:
+            try:
+                asset = UUID(photo.asset)
+            except ValueError:
+                raise HTTPException(422, '图片未绑定有效的服务端素材。') from None
+            existing = conn.execute('''SELECT p.attachment_id FROM photo_origins p
+                JOIN attachments a ON a.id = p.attachment_id
+                JOIN intake_assets ia ON ia.id = p.asset_id
+                WHERE p.asset_id = %s AND a.sha256 = p.original_sha256
+                  AND a.size_bytes = p.original_size AND ia.trashed_at IS NULL
+                  AND ia.media_kind = 'photo' AND NOT ia.retired
+                ORDER BY p.created_at DESC LIMIT 1''', (asset,)).fetchone()
+            if existing:
+                self._bind_photo_attachment(conn, draft.id, photo.id, existing['attachment_id'])
+            else:
+                remaining.append((photo, asset))
+        if not remaining:
+            return True
+        if self.files is None:
+            raise HTTPException(503, '附件存储未配置，无法后台拉取图片原图。')
+        app = telegram_application.load(self.db)
+        if not app.enabled or not app.relay:
+            raise HTTPException(503, '请先启用 Telegram 并配置中转频道，用于拉取图片原图。')
+        self.sources.refresh(self.source_store.all())
+        total = len(remaining)
+        for index, (photo, asset) in enumerate(remaining, 1):
+            if self.stop.is_set():
+                return False
+            stage(f'拉取图片原图 {index}/{total}')
+            with reader(self.db, asset):
+                tg_token = telegram_application.current.set(app)
+                try:
+                    fetched = asyncio.run(fetch_photo_original(self.db, self.sources, asset, self.files))
+                except AccountBusy:
+                    conn.execute(
+                        "UPDATE publish_preparations SET stage=%s, due=now()+interval '3 seconds' WHERE work_id=%s AND version=%s",
+                        (f'等待 Telegram 账号空闲（图片 {index}/{total}）', *key))
+                    return False
+                except (PhotoRejected, ProtectedOriginal, PhotoUnavailable, LookupError, SourceDenied, CacheRejected) as exc:
+                    raise HTTPException(409, str(exc)) from None
+                finally:
+                    telegram_application.current.reset(tg_token)
+            self._bind_photo_attachment(conn, draft.id, photo.id, UUID(fetched['attachmentId']))
+        return True
+
     def process(self, conn, row, key):
         if not row.get('storage_plan'):
             raise HTTPException(409,'历史准备任务缺少冻结的存储身份，待核对。')
@@ -101,8 +164,9 @@ class Preparation:
                 conn.execute("UPDATE publish_preparations SET due=now()+interval '4 seconds' WHERE work_id=%s AND version=%s", key)
                 return
         _, _, draft = store.load_draft(conn, row['slot'])
+        if not self._prepare_photos(conn, draft, key, stage):
+            return
         if draft.mode == 'album':
-            # 相册图片在编辑选择时已拉取并登记为附件，后台只需核对配置并冻结版本。
             stage('核对相册图片与发布配置')
             token = self.active.current.set(self.load_settings())
             try:

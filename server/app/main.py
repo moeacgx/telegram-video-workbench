@@ -264,7 +264,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
     if persistent:
         from .publish_preparation import Preparation
         preparation = Preparation(db, media, sources, source_store, active,
-                                  lambda: effective(settings, services.read(), 'api', directory=''), record_frame)
+                                  lambda: effective(settings, services.read(), 'api', directory=''), record_frame, files=files)
         app.add_event_handler('startup', preparation.start)
         app.add_event_handler('shutdown', preparation.shutdown)
     app.include_router(publish_router(active, db, require_operator, preparation=preparation,

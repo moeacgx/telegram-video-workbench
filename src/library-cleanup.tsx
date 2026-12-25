@@ -7,8 +7,7 @@ import {clearTelegramThumbnailAsset} from './telegram-thumbnail';
 import './library-cleanup.css';
 
 type Action='remove'|'cache';
-type LocalDraftRef={key:string;label:string};
-type Item={id:string;title:string;localDraft:boolean;localDraftLabel?:string;localDrafts?:LocalDraftRef[]};
+type Item={id:string;title:string};
 type Result={id:string;status:'ready'|'success'|'skipped'|'failed';reason?:string;warning?:string;bytes?:number;proof?:string};
 export type AlbumCleanup={ids:string[];videoIds:string[];removeLabel:string};
 type Popup={x:number;y:number;id:string;trigger:HTMLElement;album?:AlbumCleanup};
@@ -78,9 +77,7 @@ function CleanupDialog({targets,initialAction='remove',close,refresh}:{targets:I
     const controller=new AbortController();
     request(action,'preview',targets.map(({id})=>({id})),controller.signal).then(result=>{
       if(controller.signal.aborted)return;
-      setRows(action==='cache'?result.map((row,index)=>targets[index]?.localDraft
-        ?{id:row.id,status:'skipped' as const,reason:'本页有未保存草稿正在使用此素材'}
-        :row):result);
+      setRows(result);
     }).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error?e.message:'无法读取预检结果。')});
     return ()=>controller.abort();
   },[targets,action,attempt]);
@@ -121,19 +118,9 @@ function CleanupDialog({targets,initialAction='remove',close,refresh}:{targets:I
   }
   const heading=done?`${verbs[action]}结果`:`${verbs[action]}${targets.length===1?`「${targets[0].title}」`:`已选的 ${targets.length} 项素材`}？`;
   const warnings=[...new Set(ready.map(row=>row.warning).filter((value):value is string=>!!value))];
-  const localDrafts=action==='remove'?(()=>{
-    const drafts=new Map<string,string>();
-    targets.forEach((target,index)=>{
-      if(!target.localDraft||rows[index]?.status!=='ready')return;
-      const refs=target.localDrafts?.length?target.localDrafts
-        :[{key:target.id,label:target.localDraftLabel||`「${target.title}」`}];
-      refs.forEach(ref=>drafts.set(ref.key,ref.label));
-    });
-    return [...drafts.values()];
-  })():[];
   const description=action==='remove'
-    ?'不删除 Telegram 消息、已发布作品、站点文件或已上传图片附件；关联草稿会整份删除，其中的分集、时间点和截图记录一并移除。'
-    :'仅清理原片缓存，不删除素材、草稿、截图记录、已发布作品、站点文件或已上传图片附件。';
+    ?'不删除 Telegram 消息、已发布作品、站点文件或已上传图片附件。'
+    :'仅清理原片缓存，不删除素材、已发布作品、站点文件或已上传图片附件。';
   return <Modal open className="library-cleanup-dialog" label={heading} description={description}
     onOpenChange={open=>{if(!open&&!applying.current)close()}}>
     {!done&&<fieldset disabled={busy} aria-label="清理方式">
@@ -146,7 +133,6 @@ function CleanupDialog({targets,initialAction='remove',close,refresh}:{targets:I
       {!!rows.length&&<><b>{done?`成功 ${success.length}`:`可处理 ${ready.length}`} 项，跳过 {rows.filter(r=>r.status==='skipped').length} 项，失败 {rows.filter(r=>r.status==='failed').length} 项</b>
         {bytes>0&&<p>{done?'已清理':'预计释放'} {(bytes/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})} MB</p>}
         {!done&&warnings.map(warning=><p className="recollect-warning" key={warning}>{warning}</p>)}
-        {!done&&localDrafts.length>0&&<p className="recollect-warning">将整份丢弃本页未保存的草稿 {localDrafts.length} 份（含其他分集、时间点和截图记录）：{localDrafts.join('、')}。</p>}
         <ul tabIndex={0} aria-label="逐项结果">{rows.map((row,i)=><li key={row.id}><span>{targets[i].title} <small>{row.id.slice(0,8)}</small></span><span>{states[row.status]}{row.reason&&`：${row.reason}`}</span></li>)}</ul></>}
     </div>
     <footer className="actions"><Button disabled={busy} onClick={close}>{done?'完成':'取消'}</Button>

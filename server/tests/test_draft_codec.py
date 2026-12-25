@@ -216,3 +216,57 @@ def test_fractional_milliseconds_are_refused():
     payload['frames'][0]['ms'] = 1200.5
     with pytest.raises(ValidationError):
         Draft.model_validate(payload)
+
+
+def test_deferred_telegram_photo_round_trips_with_empty_image_and_photo_id():
+    from app.drafts import DraftPhoto
+
+    work_id = uuid.uuid4()
+    ep_id = uuid.uuid4()
+    photo_id = uuid.uuid4()
+    frame_id = uuid.uuid4()
+    cover_id = uuid.uuid4()
+    photo_asset = str(uuid.uuid4())
+    video_draft = Draft(
+        id=work_id,
+        mode='collection',
+        title='待拉原图图文帖',
+        permission='公开',
+        episodes=[Episode(id=ep_id, asset=str(uuid.uuid4()), title='正片')],
+        frames=[Frame(id=frame_id, episode=ep_id, asset=photo_asset, ms=None, image='',
+                      source='photo', photoId=photo_id, name='p1.jpg')],
+        photos=[DraftPhoto(id=photo_id, asset=photo_asset, image='', name='p1.jpg')],
+        cover=Cover(id=cover_id, name='p1.jpg', image='', photoId=photo_id),
+    )
+    rows = to_rows(f'collection:{work_id}', video_draft)
+    assert rows['draft']['cover_kind'] == 'upload'
+    assert rows['draft']['cover_attachment_id'] is None
+    assert rows['draft']['cover_photo_id'] == photo_id
+    assert rows['frames'][0]['image_attachment_id'] is None
+    assert rows['frames'][0]['photo_id'] == photo_id
+    assert rows['photos'][0]['attachment_id'] is None
+
+    reconstructed = from_rows(rows['draft'], rows['episodes'], rows['frames'], {}, rows['photos'])
+    assert reconstructed.photos[0].image == ''
+    assert reconstructed.frames[0].source == 'photo'
+    assert reconstructed.frames[0].photoId == photo_id
+    assert reconstructed.frames[0].image == ''
+    assert reconstructed.cover is not None
+    assert reconstructed.cover.photoId == photo_id
+    assert reconstructed.cover.image == ''
+
+    album_id = uuid.uuid4()
+    album = Draft(
+        id=album_id,
+        mode='album',
+        title='待拉原图相册',
+        permission='公开',
+        photos=[DraftPhoto(id=photo_id, asset=photo_asset, image='', name='a1.jpg')],
+        coverIndex=0,
+    )
+    album_rows = to_rows(f'album:{album_id}', album)
+    assert album_rows['photos'][0]['attachment_id'] is None
+    album_back = from_rows(album_rows['draft'], album_rows['episodes'], album_rows['frames'], {}, album_rows['photos'])
+    assert album_back.mode == 'album'
+    assert album_back.photos[0].id == photo_id
+    assert album_back.photos[0].image == ''

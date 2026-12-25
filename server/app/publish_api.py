@@ -12,7 +12,7 @@ from . import r2_resolver
 from . import telegram_application
 from psycopg.types.json import Jsonb
 from .bunny import route_collection
-from .drafts import Route, Routes
+from .drafts import Route, Routes, attachment_url
 from .publish_capability import PublishAccess, PublishTarget
 from .publish_jobs import SnapshotKey, StepKey
 from .publish_jobs.service import Kind
@@ -78,9 +78,15 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                 and r2_resolver.valid_job(repo.conn,snapshot,settings),
                                 site_fence_allowed=lambda snapshot: (current if current is not None else access(repo)).allows_site_fence(snapshot))
 
-    def image_view(image):
+    def image_view(image, attachment_types=None):
         uploaded = image.mode == 'site'
+        media_type = (attachment_types or {}).get(image.attachment_id)
+        preview_url = attachment_url(image.attachment_id, media_type) if media_type else image.url
         return {'id': image.step_subject, 'imageId': str(image.image_id), 'position': image.position, 'mode': image.mode,
+                'role': image.role, 'name': image.name, 'ms': image.ms,
+                'episodeId': str(image.episode_id) if image.episode_id else None,
+                'assetId': image.asset_id,
+                'previewUrl': preview_url,
                 'bucket': image.bucket, 'objectKey': image.object_key, 'url': image.url,
                 'directory': image.upload_directory, 'quality': image.webp_quality,
                 'frameOrigin': image.origin.model_dump(mode='json') if image.origin else None,
@@ -120,6 +126,13 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         except ValueError as exc:
             reasons.append(str(exc))
             origins = {}
+        try:
+            store.photo_origins(conn, draft, allow_pending=True)
+        except ValueError as exc:
+            reasons.append(str(exc))
+        if any(not photo.image for photo in draft.photos):
+            if problem := telegram_read_problem():
+                reasons.append(problem)
         if not draft.cover:
             reasons.append('请先保存作品封面。')
         if problem := price_blocker(draft.permission, draft.metadata.price if draft.metadata else None):
@@ -156,7 +169,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         images, targets, reasons, pending = [], [], [], []
         origins = {}
         try:
-            origins = store.photo_origins(conn, draft)
+            origins = store.photo_origins(conn, draft, allow_pending=True)
         except ValueError as exc:
             reasons.append(str(exc))
         if not draft.photos:
@@ -183,7 +196,10 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             for index, (image, problem) in enumerate(resolve_album_images(draft, config)):
                 if problem is not None:
                     images.append(problem)
-                    reasons.append(problem['blocker'])
+                    if problem.get('pendingFrame'):
+                        pending.append(problem['blocker'])
+                    else:
+                        reasons.append(problem['blocker'])
                     continue
                 photo = draft.photos[index]
                 origin = origins.get(photo.id)
@@ -259,13 +275,55 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                                      'duration_ms', 'ready', 'draft_version', 'revision', 'disposition')}
             return None
 
+        all_images = snapshot_images(snapshot)
+        att_ids = list({img.attachment_id for img in all_images})
+        att_types = {}
+        confirmed_at = None
+        if getattr(repo, 'conn', None) is not None:
+            if att_ids:
+                res = repo.conn.execute('SELECT id, media_type FROM attachments WHERE id = ANY(%s)', (att_ids,))
+                rows = res.fetchall() if hasattr(res, 'fetchall') else (res if isinstance(res, list) else [])
+                att_types = {r['id']: r['media_type'] for r in rows}
+            job_row = repo.conn.execute(
+                'SELECT confirmed_at FROM publish_jobs WHERE site=%s AND work_id=%s AND version=%s',
+                (key.site, key.work_id, key.version)).fetchone()
+            confirmed_at = job_row['confirmed_at'] if isinstance(job_row, dict) else None
+        if album:
+            preview = {
+                'kind': 'album',
+                'note': snapshot.description,
+                'metadata': {'personIds': list(snapshot.person_ids)},
+                'publishedAt': snapshot.published_at,
+                'forceNoindex': snapshot.force_noindex,
+                'coverIndex': snapshot.cover_index,
+                'makePublic': snapshot.make_public,
+                'imageBucket': snapshot.image_bucket,
+                'imageDomain': snapshot.image_domain,
+            }
+        else:
+            preview = {
+                'kind': 'video',
+                'note': snapshot.note,
+                'permission': snapshot.permission,
+                'price': str(snapshot.price) if snapshot.price is not None else None,
+                'sourceUpdatedOn': snapshot.source_updated_on.isoformat() if snapshot.source_updated_on else None,
+                'bunnyLibrary': snapshot.bunny_library,
+                'bunnyCollectionId': snapshot.bunny_collection_id,
+                'metadata': snapshot.metadata,
+                'makePublic': status.approved_at is not None,
+                'imageBucket': snapshot.image_bucket,
+                'imageDomain': snapshot.image_domain,
+            }
+
         return {
             'workId': str(key.work_id), 'version': key.version, 'title': snapshot.title,'site':key.site,'readonly':readonly,
+            'confirmedAt': confirmed_at,
             'defaultsRevision': snapshot.image_defaults_revision,
+            'preview': preview,
             'episodes': [{'id': str(ep.episode_id), 'number': ep.number, 'title': ep.title,
                           'assetId': ep.asset_id, 'originalCacheUrl': f'/api/assets/{ep.asset_id}/original-cache'}
                          for ep in snapshot.episodes],
-            'images': [image_view(image) for image in snapshot_images(snapshot)],
+            'images': [image_view(image, att_types) for image in all_images],
             'superseded': status.superseded, 'published': status.published,
             'workUrl': public.state.receipt.data['url'] if status.published else None,
             'sourceDateUnsynced': (getattr(snapshot, 'source_updated_on', None) is not None
@@ -298,7 +356,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
     @router.get('/local-preparations')
     def local_preparations(frozenSite: str):
         with db() as conn:
-            rows = conn.execute('''SELECT d.slot,d.title,p.state,p.stage,p.version,p.error,p.make_public AS "makePublic",
+            rows = conn.execute('''SELECT d.slot,d.title,p.work_id::text AS "workId",p.site,
+                                          p.defaults_revision AS "defaultsRevision",
+                                          p.service_revision AS "serviceRevision",
+                                          starts_with(d.slot, 'album:') AS "isAlbum",
+                                          p.state,p.stage,p.version,p.error,p.make_public AS "makePublic",
                                           p.waiting_for::text AS "waitingFor",
                                           (SELECT jsonb_build_object(
                                               'state', j.state,
@@ -543,11 +605,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 except ValueError as exc:
                     raise HTTPException(409,str(exc)) from None
                 if album:
-                    _, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)
+                    _, _, blockers, reasons, _ = plan(repo, conn, draft, config, current)
                     if blockers:
                         raise HTTPException(503, ' '.join(blockers))
-                    if reasons or pending:
-                        raise HTTPException(422, ' '.join(dict.fromkeys([*reasons, *pending])))
+                    if reasons:
+                        raise HTTPException(422, ' '.join(dict.fromkeys(reasons)))
                 conn.execute('''INSERT INTO publish_preparations(work_id,version,site,make_public,defaults_revision,service_revision,storage_plan)
                                 VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (work_id,version) DO UPDATE SET
                                 state='active',stage='等待重试',error=NULL,waiting_for=NULL,waiting_since=NULL,due=now()

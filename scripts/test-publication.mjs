@@ -195,3 +195,96 @@ test('能力过期后仍可用版本游标读取同一作品的历史', async t 
   assert.deepEqual(paths.slice(0, 3), ['/api/publish/capability', '/api/publish/work-a/versions?limit=20',
     '/api/publish/work-a/versions?limit=20&before=7']);
 });
+
+test('相册与图文待拉取 Telegram 图片即时入稿，保存时不尝试上传空图', async t => {
+  const {build} = await import('esbuild');
+  const {createRequire} = await import('node:module');
+  const loadTs = async entry => {
+    const {outputFiles} = await build({
+      entryPoints: [entry], bundle: true, platform: 'node', packages: 'external',
+      write: false, format: 'cjs', loader: {'.webm': 'empty', '.jpg': 'empty', '.css': 'empty'},
+      define: {'import.meta.env.DEV': 'false'},
+    });
+    const mod = {exports: {}};
+    Function('require', 'module', outputFiles[0].text)(createRequire(import.meta.url), mod);
+    return mod.exports;
+  };
+  const {pendingPhotosFromItems, mergePhotos} = await loadTs('src/album-photos.ts');
+  const {withAttachments} = await loadTs('src/persist.ts');
+
+  const items = [
+    {id: 'asset-p1', title: '第一张.jpg'},
+    {id: 'asset-p2', title: '第二张.jpg'},
+  ];
+  const pending = pendingPhotosFromItems(items);
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending.map(p => ({asset: p.asset, image: p.image, name: p.name})), [
+    {asset: 'asset-p1', image: '', name: '第一张.jpg'},
+    {asset: 'asset-p2', image: '', name: '第二张.jpg'},
+  ]);
+  const epId = crypto.randomUUID();
+  const baseDraft = {
+    id: crypto.randomUUID(),
+    mode: 'collection',
+    title: '图文测试',
+    note: '',
+    date: '',
+    permission: '公开',
+    episodes: [{id: epId, asset: 'asset-v1', title: '正片'}],
+    frames: [],
+    photos: [pending[0]],
+    cover: null,
+  };
+  const {draft: merged, added} = mergePhotos(baseDraft, pending);
+  assert.equal(added, 1);
+  assert.equal(merged.photos.length, 2);
+  assert.equal(merged.photos[0].id, pending[0].id);
+  assert.equal(merged.frames[0].photoId, pending[1].id);
+  assert.equal(merged.cover.frameId, merged.frames[0].id);
+  assert.equal(merged.cover.image, '');
+
+  let uploadCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    uploadCalls += 1;
+    return Response.json({url: '/api/attachments/should-not-happen.jpg'});
+  });
+  // Also test direct Telegram photo cover (photoId set, image empty)
+  const directCoverDraft = {...merged, cover: {id: pending[0].id, name: '第一张.jpg', image: '', photoId: pending[0].id}};
+  const saved = await withAttachments(directCoverDraft);
+  assert.equal(uploadCalls, 0);
+  assert.equal(saved.cover.image, '');
+  assert.equal(saved.photos[0].image, '');
+});
+
+test('发布记录详情和准备任务列表保留只读预览与重试所需字段', async t => {
+  const {listPreparations} = await import('../src/publication-api.ts');
+  const richJob = {
+    ...job,
+    confirmedAt: '2026-12-25T10:00:00Z',
+    preview: {kind: 'album', note: '相册备注', metadata: {personIds: ['p-1']}, coverIndex: 0, makePublic: true},
+    images: [{
+      id: 'cover', role: 'cover', name: 'cover.webp', mode: 'r2', position: null,
+      url: 'https://img.example.test/albums/a/cover.webp', previewUrl: '/api/attachments/att-1.png',
+    }],
+  };
+  t.mock.method(globalThis, 'fetch', async path => {
+    if (path.startsWith('/api/publish/local-preparations')) {
+      return Response.json({items: [{
+        slot: 'album:w1', workId: 'w1', site: 'https://site.example.test',
+        defaultsRevision: 2, serviceRevision: 5, isAlbum: true,
+        title: '失败相册', version: 1, state: 'failed', stage: '拉取图片原图 1/2',
+        makePublic: false, error: '超时', waitingFor: null,
+      }]});
+    }
+    return Response.json(richJob);
+  });
+  const loaded = await readPublishJob('work-a', 7);
+  assert.equal(loaded.confirmedAt, '2026-12-25T10:00:00Z');
+  assert.equal(loaded.preview.kind, 'album');
+  assert.equal(loaded.images[0].previewUrl, '/api/attachments/att-1.png');
+  const preps = await listPreparations('https://site.example.test');
+  assert.equal(preps.items[0].workId, 'w1');
+  assert.equal(preps.items[0].defaultsRevision, 2);
+  assert.equal(preps.items[0].serviceRevision, 5);
+  assert.equal(preps.items[0].isAlbum, true);
+});
