@@ -2,9 +2,9 @@ import {useEffect,useRef,useState} from 'react';
 import {Eye} from 'lucide-react';
 import type {Draft} from './model';
 import {originalCachePath,observeOriginalCache,type CacheState} from './original-cache';
-import {canConfirmVersion,getJobStatus,getStepRecovery,isPublicImageUrl,isSavedSiteDraft,listPublishJobs,listPublishVersions,listLocalSites,
+import {canConfirmVersion,getJobStatus,getStepRecovery,isPublicImageUrl,isSavedSiteDraft,listPublishJobs,listLocalSites,
   readPreflight,readPublishCapability,readPublishJob,requestSiteWriteFence,requestStepRecovery,submitPreparation,submitPublication} from './publication-api';
-import type {PlannedImage,Preflight,PublishCapability,PublishEpisode,PublishImage,PublishJob,PublishStep,PublishVersion,StepKind} from './publication-api';
+import type {PlannedImage,Preflight,PublishCapability,PublishEpisode,PublishImage,PublishJob,PublishStep,StepKind} from './publication-api';
 import {Button,Modal} from './ui';
 import {useSyncExternalStore} from 'react';
 import {publicationSelection,resolveRoute,subscribeRoute,writeRoute} from './app-routes';
@@ -214,50 +214,9 @@ function ProductionPreflight({workId,version,latest,disabled,onConfirm}:{workId:
 }
 
 type SavedDraft={version:number|null;dirty:boolean};
-type JobPanelProps={workId:string;fixedVersion?:number;savedDraft?:SavedDraft;onSelectVersion?:(version:number)=>void;frozenSite?:string};
+type JobPanelProps={workId:string;fixedVersion?:number;savedDraft?:SavedDraft;frozenSite?:string};
 
-function VersionHistory({workId,latest,onSelect,frozenSite}:{workId:string;latest:number;onSelect:(version:number)=>void;frozenSite?:string}){
-  const [items,setItems]=useState<PublishVersion[]>([]);
-  const [next,setNext]=useState<number|null>(null);
-  const [loading,setLoading]=useState(false);
-  const [error,setError]=useState('');
-  const request=useRef<AbortController|null>(null);
-  const requested=useRef<number|null>(null);
-  useEffect(()=>()=>request.current?.abort(),[]);
-
-  async function load(before:number|null){
-    request.current?.abort();
-    const abort=new AbortController();
-    request.current=abort;
-    requested.current=before;
-    setLoading(true);setError('');
-    try{
-      const page=await listPublishVersions(workId,before,abort.signal,frozenSite);
-      if(abort.signal.aborted)return;
-      setItems(previous=>before===null?page.items:[...previous,...page.items]);
-      setNext(page.next);
-    }catch(e){
-      if(!abort.signal.aborted)setError(message(e));
-    }finally{
-      if(!abort.signal.aborted)setLoading(false);
-    }
-  }
-
-  return <details onToggle={event=>{if(event.currentTarget.open)void load(null)}}>
-    <summary>确认版本记录</summary>
-    {loading&&<p role="status">正在读取版本记录…</p>}
-    {error&&<div className="push-line"><p role="alert">无法读取版本记录。{error}</p>
-      <Button className="small" onClick={()=>void load(requested.current)}>重试读取</Button></div>}
-    <ul className="route-list">{items.map(item=><li key={item.version}>
-      <strong>第 {item.version} 版 · {item.title}</strong>
-      <span>{[item.published?'已公开':'已确认',item.superseded?'已由新版本替代':null,formatRetry(item.confirmedAt)].filter(Boolean).join(' · ')}</span>
-      {item.version!==latest&&<div><Button className="small" onClick={()=>onSelect(item.version)}>查看第 {item.version} 版</Button></div>}
-    </li>)}</ul>
-    {next!==null&&!error&&<div><Button className="small" disabled={loading} onClick={()=>void load(next)}>载入更早版本</Button></div>}
-  </details>;
-}
-
-export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenSite}:JobPanelProps){
+export function JobPanel({workId,fixedVersion,savedDraft,frozenSite}:JobPanelProps){
   const [job,setJob]=useState<PublishJob|null>(null);
   const [loaded,setLoaded]=useState(false);
   const [loadError,setLoadError]=useState('');
@@ -340,7 +299,7 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
     {loaded&&!loadError&&!job&&<p>这个作品尚未提交发布。</p>}
     {job&&<section aria-label="已确认任务详情">
       <h3>{job.title}</h3>
-      <p role="status">第 {job.version} 版 · {jobStatus}{job.superseded&&jobStatus!=='已由新版本替代'&&' · 已由新版本替代'}</p>
+      <p role="status">{jobStatus}{job.superseded&&jobStatus!=='已由新版本替代'&&' · 已由新版本替代'}</p>
       {job.defaultsRevision!=null&&job.defaultsRevision>0&&<p>提交时的图片设置版本 {job.defaultsRevision}</p>}
       {!!blockers?.length&&<ul className="publish-checklist" role="alert">
         {blockers.map((reason,i)=><li key={`${i}:${reason}`}>{reason}</li>)}
@@ -351,7 +310,7 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
         {job.published&&job.workUrl&&<a href={job.workUrl} target="_blank" rel="noreferrer">打开站点作品</a>}
       </div>
       <Modal open={previewOpen} onOpenChange={setPreviewOpen} className="submission-review" label="发布预览"
-        description={`${job.preview?.kind==='album'?'图片相册':'视频作品'} · 第 ${job.version} 版 · ${jobStatus}`}>
+        description={`${job.preview?.kind==='album'?'图片相册':'视频作品'} · ${jobStatus}`}>
         {previewOpen&&<PublishedRecordPreview job={job} close={()=>setPreviewOpen(false)}/>}
       </Modal>
       {job.episodes.map(episode=><EpisodeSteps key={`${job.version}:${episode.id}`} episode={episode}
@@ -364,21 +323,16 @@ export function JobPanel({workId,fixedVersion,savedDraft,onSelectVersion,frozenS
       {canPublish&&(review===job.version?<div className="push-line">
         <p>{awaitingPublicWrite
           ?'补录批准后，可通过「请求对账」核验原公开请求。'
-          :`将授权公开「${job.title}」的第 ${job.version} 版。`}</p>
+          :`将授权公开「${job.title}」。`}</p>
         <Button variant="primary" disabled={blocked} onClick={()=>void mutate(signal=>submitPublication(job.workId,job.version,{kind:'public'},signal),'服务器已收到公开授权。')}>{awaitingPublicWrite?'确认补录批准':'确认公开'}</Button>
         <Button disabled={pending} onClick={()=>setReview(null)}>取消</Button>
-      </div>:<div><Button disabled={blocked} onClick={()=>setReview(job.version)}>{awaitingPublicWrite?'补录公开授权':`公开第 ${job.version} 版`}</Button></div>)}
+      </div>:<div><Button disabled={blocked} onClick={()=>setReview(job.version)}>{awaitingPublicWrite?'补录公开授权':'公开作品'}</Button></div>)}
     </section>}
-    {job&&onSelectVersion&&<VersionHistory workId={workId} latest={job.version} onSelect={onSelectVersion} frozenSite={frozenSite}/>}
   </div>;
 }
 
 function WorkPublication({workId,fixedVersion,savedDraft}:JobPanelProps){
-  const [selectedVersion,setSelectedVersion]=useState<number|null>(null);
-  return selectedVersion===null?<JobPanel {...{workId,fixedVersion,savedDraft}} onSelectVersion={setSelectedVersion}/>:<div className="push-form">
-    <div><Button onClick={()=>setSelectedVersion(null)}>返回版本列表入口</Button></div>
-    <JobPanel key={selectedVersion} workId={workId} fixedVersion={selectedVersion}/>
-  </div>;
+  return <JobPanel {...{workId,fixedVersion,savedDraft}}/>;
 }
 
 export function Publication({draft,version,dirty,busy}:{draft:Draft;version:number|null;dirty:boolean;busy:boolean}){
@@ -515,7 +469,7 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
     {stateFilter&&<p>当前筛选：{stateFilter==='pending'?'待办':stateFilter==='failed'?'失败':'待核对'} <Button onClick={()=>writeRoute(history?'publishing/history':'publishing/queue',new URLSearchParams(frozenSite?{site:frozenSite}:{}))}>清除筛选</Button></p>}
     {current&&frozenSite?<>
       <div><Button onClick={()=>{setCurrent(null);void load(null)}}>返回任务列表</Button></div>
-        <JobPanel key={`${frozenSite}:${current.workId}:${current.version}`} workId={current.workId} fixedVersion={current.version} frozenSite={frozenSite} onSelectVersion={version=>setCurrent({...current,version})}/>
+        <JobPanel key={`${frozenSite}:${current.workId}:${current.version}`} workId={current.workId} fixedVersion={current.version} frozenSite={frozenSite}/>
     </>:<>
         {!history&&<><CapabilityNotice/><a href="#/settings/operations">检查发布进程</a><a href="#/settings/site">检查站点连接</a></>}
       <div><Button disabled={loading||!frozenSite} onClick={()=>void load(null)}>刷新列表</Button></div>
@@ -541,7 +495,7 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         const canRetry=task.state==='failed'&&!!task.workId&&task.defaultsRevision!=null&&task.serviceRevision!=null;
         return <li key={task.slot}>
           <strong>{task.title}</strong>
-          <span>{task.isAlbum?'相册 · ':''}第 {task.version} 版 · {task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
+          <span>{task.isAlbum?'相册 · ':''}{task.makePublic?'计划公开发布':'计划保存站点草稿'} · {task.stage}</span>
           <p role={task.state==='failed'?'alert':'status'}>{progress}</p>
           {task.error&&<PreparationError message={task.error}/>}
           {canRetry&&<Button className="small" disabled={retryingPrep===task.slot} onClick={()=>void retryPreparation(task)}>
@@ -550,17 +504,16 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         </li>;
       })}</ul>}
       <ul className="route-list">{items.map(item=><li key={item.workId}>
-        <strong>{item.title}</strong><span>{item.preview?.kind==='album'?'相册 · ':''}第 {item.version} 版 · {getJobStatus(item)}</span>
-          {history&&<VersionHistory workId={item.workId} latest={item.version} frozenSite={frozenSite} onSelect={version=>setCurrent({workId:item.workId,version})}/>}
+        <strong>{item.title}</strong><span>{item.preview?.kind==='album'?'相册 · ':''}{getJobStatus(item)}</span>
           <div className="push-line">
             <Button className="small" onClick={()=>setPreviewJob(item)}
-              aria-label={`查看 ${item.title} 第 ${item.version} 版发布预览`}><Eye size={13}/>发布预览</Button>
+              aria-label={`查看 ${item.title} 发布预览`}><Eye size={13}/>发布预览</Button>
             <Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
-              aria-label={`查看 ${item.title} 第 ${item.version} 版任务`}>查看任务</Button>
+              aria-label={`查看 ${item.title} 任务`}>查看任务</Button>
           </div>
       </li>)}</ul>
       <Modal open={!!previewJob} onOpenChange={open=>{if(!open)setPreviewJob(null)}} className="submission-review" label="发布预览"
-        description={previewJob?`${previewJob.preview?.kind==='album'?'图片相册':'视频作品'} · 第 ${previewJob.version} 版 · ${getJobStatus(previewJob)}`:''}>
+        description={previewJob?`${previewJob.preview?.kind==='album'?'图片相册':'视频作品'} · ${getJobStatus(previewJob)}`:''}>
         {previewJob&&<PublishedRecordPreview job={previewJob} close={()=>setPreviewJob(null)}/>}
       </Modal>
       {next&&<div><Button disabled={loading} onClick={()=>void load(next)}>载入更多任务</Button></div>}

@@ -1,14 +1,36 @@
 const updateDate = /(?<!\d)((?:19|20)\d{2})\s*年\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*日?)?/u;
 const membership = /^(?:s?vip\d*|会员|付费群|付费资源|群内资源)$/iu;
 
-export function workTitleDuration(durations: number[]) {
+export type DurationSummary = {
+  totalSeconds: number;
+  knownCount: number;
+  missingCount: number;
+  totalMinutesText: string;
+};
+
+export function summarizeDurations(durations: number[]): DurationSummary {
   let totalMs = 0;
+  let knownCount = 0;
+  let missingCount = 0;
   for (const seconds of durations) {
-    if (!Number.isFinite(seconds) || seconds <= 0) return '';
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      missingCount++;
+      continue;
+    }
+    knownCount++;
     // 先累计各集的原始毫秒数，避免逐集取整丢掉凑满一分钟的零头。
     totalMs += Math.round(seconds * 1000);
   }
-  return totalMs > 0 ? Math.max(1, Math.floor(totalMs / 60_000)) + '分钟' : '';
+  return {
+    totalSeconds: totalMs / 1000,
+    knownCount,
+    missingCount,
+    totalMinutesText: totalMs > 0 ? Math.max(1, Math.floor(totalMs / 60_000)) + '分钟' : '',
+  };
+}
+
+export function workTitleDuration(durations: number[]) {
+  return summarizeDurations(durations).totalMinutesText;
 }
 
 export function titleTags(text: string) {
@@ -61,8 +83,8 @@ export function modelCandidates(sources: string[]) {
     add(line);
     add(workTitleParts([line]).author);
     for (const tag of titleTags(line)) add(tag);
-    // 去掉开头井号后，取第一个分隔符/空白之前的名称（如「#紫蛋 | zidan670…」→「紫蛋」）。
-    const head = line.replace(/^[#\s]+/, '');
+    // 去掉开头井号/竖线后，取第一个分隔符/空白之前的名称（如「#紫蛋 | zidan670…」或「# | zidan670…」）。
+    const head = line.replace(/^[#\s|｜]+/, '');
     add(head.split(/[\s|｜/\\【[(（]+/u, 1)[0].replace(/^#+/, ''));
     // 带年月、时长或张数的标题，取这些字段之前的名称（如「胖爷的奇妙旅行 12分钟」→「胖爷的奇妙旅行」）。
     const prefix = head.match(/^(.{1,48}?)\s*(?=(?:19|20)\d{2}\s*年|\d+\s*(?:分钟|张))/u);
@@ -79,4 +101,8 @@ export function isUpdateTitle(title: string) {
 
 export function isVideoFilename(title: string) {
   return /\.(?:mp4|m4v|mov|mkv|webm|avi|ts)$/i.test(title.trim());
+}
+
+export function isPlaceholderCollectionTitle(title: string) {
+  return /^\d+\s*条素材的小合集$/.test(title.trim());
 }
