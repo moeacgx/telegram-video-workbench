@@ -16,6 +16,7 @@ export type ReviewDetails={
   bunnyIssue:string;
   images:ImageRoutes|null;
   fields:{name:string;values:string[]}[];
+  autoCoverName?:string;
 };
 
 type SourceCheck={ready:boolean;downloading?:boolean;error?:string};
@@ -141,7 +142,7 @@ type PreviewProps=ReviewDetails&{
   close:()=>void;
 };
 
-export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,makePublic,issues,children,close}:PreviewProps){
+export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,autoCoverName,makePublic,issues,children,close}:PreviewProps){
   const {media,refresh,retrieve,retrieving,retrievalError}=usePreviewMedia(draft);
   const [playing,setPlaying]=useState('');
   const [playError,setPlayError]=useState(false);
@@ -182,7 +183,7 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,make
         <small>Telegram 原图</small>
       </button>;
     }
-    if(!frame)return <span className="review-placeholder">未选封面</span>;
+    if(!frame)return <span className="review-placeholder">{autoCoverName?`后台自动合成：${autoCoverName}`:'未选封面'}</span>;
     return <span className="review-placeholder">
       <TelegramThumbnail assetId={frame.asset}/>
       <small><Clock size={12}/>{time(frame.ms,true)} · {media.errors[frame.id]?'预览失败':media.sources[frame.asset]?.ready?'正在截帧':'待截帧'}</small>
@@ -192,7 +193,7 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,make
   return <>
     <div className="review-content">
       <section className="review-summary">
-        <figure>{picture(cover,'作品封面')}<figcaption>封面{cover&&` · 第 ${episodeNumbers.get(cover.episode)} 集`}</figcaption></figure>
+        <figure>{picture(cover,'作品封面')}<figcaption>{autoCoverName?`后台自动合成封面 · ${autoCoverName}${cover?`（C位：第 ${episodeNumbers.get(cover.episode)} 集）`:''}`:`封面${cover?` · 第 ${episodeNumbers.get(cover.episode)} 集`:''}`}</figcaption></figure>
         <div>
           <h3>{draft.title.trim()||'未填写标题'}</h3>
           <p className="review-note">{draft.note||'未填写简介'}</p>

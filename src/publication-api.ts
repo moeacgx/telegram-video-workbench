@@ -222,6 +222,24 @@ export async function requestSiteWriteFence(job:PublishJob,step:PublishStep,sign
   return checkJob(result,job.workId,job.version);
 }
 
+export type ReplaceCoverResult=PublishJob&{coverRequeued?:boolean};
+
+export async function replacePublishedCover(
+  workId:string,
+  version:number,
+  frozenSite:string,
+  image:string,
+  signal?:AbortSignal,
+):Promise<ReplaceCoverResult>{
+  const result=await request<ReplaceCoverResult>(
+    `${versionPath(workId,version)}/replace-cover`,
+    signal,
+    jsonRequest('POST',{frozenSite,image}),
+  );
+  checkJob(result,workId,version);
+  return result;
+}
+
 export function isSavedSiteDraft(job:PublishJob){
   if(job.makePublic!==undefined){
     return job.makePublic===false&&!job.published

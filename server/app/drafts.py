@@ -139,6 +139,25 @@ class Cover(_Strict):
     synthesized: bool | None = Field(default=None, strict=True)
 
 
+class AutoCoverPlan(_Strict):
+    layout: Literal['comic-hero', 'polaroid', 'auto', 'diagonal'] = 'comic-hero'
+    ratio: Literal['16:9', '3:4', '4:3'] = '16:9'
+    accent: str = Field(default='#ff8fb8', pattern=r'^#[0-9a-fA-F]{6}$')
+    gap: int = Field(default=10, strict=True, ge=0, le=28)
+    radius: int = Field(default=12, strict=True, ge=0, le=28)
+    overlayUrl: str | None = None
+    underHeroWatermarkUrl: str | None = None
+    presetName: str | None = Field(default=None, max_length=60)
+
+    @model_validator(mode='after')
+    def _check_urls(self):
+        if self.overlayUrl:
+            attachment_id(self.overlayUrl)
+        if self.underHeroWatermarkUrl:
+            attachment_id(self.underHeroWatermarkUrl)
+        return self
+
+
 class DraftPhoto(_Strict):
     id: uuid.UUID
     asset: str = Field(pattern=ASSET)
@@ -171,6 +190,7 @@ class Draft(_Strict):
     skipWatermark: bool | None = Field(default=None, strict=True)
     fixedGalleryOrder: bool | None = None
     cover: Cover | None = None
+    autoCover: AutoCoverPlan | None = None
 
     @field_validator('publishedAt')
     @classmethod
@@ -215,6 +235,8 @@ class Draft(_Strict):
                 raise ValueError('相册草稿不能包含视频分集或截图。')
             if self.cover is not None:
                 raise ValueError('相册封面由图片列表的封面选择决定。')
+            if self.autoCover is not None:
+                raise ValueError('相册草稿不支持自动封面合成。')
             if self.coverIndex is not None and self.photos and self.coverIndex >= len(self.photos):
                 raise ValueError('封面索引超出图片列表范围。')
         elif not self.episodes:
@@ -331,6 +353,7 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
             'published_at': datetime.fromisoformat(draft.publishedAt.replace('Z', '+00:00')) if draft.publishedAt else None,
             'force_noindex': draft.forceNoindex,
             'skip_watermark': bool(draft.skipWatermark),
+            'auto_cover': draft.autoCover.model_dump(mode='json', exclude_none=True) if draft.autoCover is not None else None,
         },
         'episodes': [
             {'id': e.id, 'draft_id': draft.id, 'asset_id': e.asset, 'title': e.title, 'position': i}
@@ -402,7 +425,7 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
     }
     for key, column in (('revision', 'revision'), ('routes', 'routes'), ('fixedGalleryOrder', 'fixed_gallery_order'),
                         ('metadata', 'site_metadata'), ('bunnyPersonId', 'bunny_person_id'),
-                        ('coverIndex', 'cover_index')):
+                        ('coverIndex', 'cover_index'), ('autoCover', 'auto_cover')):
         if draft.get(column) is not None:
             doc[key] = draft[column]
     if draft.get('published_at') is not None:

@@ -41,7 +41,10 @@ export type CoverMakerModalProps = {
   currentCover: Draft['cover'];
   server: boolean;
   vars: CoverVariables;
+  applyLabel?: string;
+  applying?: boolean;
   onFrameExtracted?: (frameId: string, result: {image: string; originId?: string}) => void;
+  onSaveAutoCover?: (config: CoverConfig, presetName?: string) => void;
   onApply: (result: {dataUrl: string; name: string; bytes: number}) => void;
 };
 
@@ -129,7 +132,7 @@ async function ensureOriginalCached(assetId: string, signal: AbortSignal, onProg
   }
 }
 
-export function CoverMakerModal({open, onOpenChange, frames, currentCover, server, vars, onFrameExtracted, onApply}: CoverMakerModalProps) {
+export function CoverMakerModal({open, onOpenChange, frames, currentCover, server, vars, applyLabel, applying, onFrameExtracted, onSaveAutoCover, onApply}: CoverMakerModalProps) {
   const [store, setStore] = useState<CoverPresetStore>(() => loadCoverPresetStore());
   const presets = useMemo(() => allCoverPresets(store), [store]);
   const [activePresetId, setActivePresetId] = useState<string>(() => store.defaultPresetId);
@@ -750,11 +753,21 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
           <div className="cover-maker-bar">
             <span><Sparkles size={14}/> {ratioMeta.w}×{ratioMeta.h} · 已选 {chosenShots.length} 张（{mixLabel}）{renderSummary ? ` · ${renderSummary}` : ''}</span>
             <div className="cover-maker-bar-actions">
-              <Button type="button" className="small" disabled={!chosenShots.length} onClick={handleDownloadPng}>
+              {onSaveAutoCover && server && (
+                <Button type="button" className="small" disabled={applying}
+                  title="不等待下载截帧，直接保存当前布局、字体与水印配置，提交后由后台截帧自动合成封面"
+                  onClick={() => {
+                    const activePreset = presets.find(p => p.id === activePresetId);
+                    onSaveAutoCover({...config}, activePreset?.name);
+                  }}>
+                  <Sparkles size={13}/> 设为后台自动合成
+                </Button>
+              )}
+              <Button type="button" className="small" disabled={!chosenShots.length || applying} onClick={handleDownloadPng}>
                 <Download size={13}/> 下载 PNG
               </Button>
-              <Button type="button" variant="primary" className="small" disabled={!chosenShots.length} onClick={handleApplyCover}>
-                <Check size={13}/> 应用为作品封面
+              <Button type="button" variant="primary" className="small" disabled={!chosenShots.length || applying} onClick={handleApplyCover}>
+                <Check size={13}/> {applying ? '正在保存…' : (applyLabel || '应用为作品封面')}
               </Button>
             </div>
           </div>

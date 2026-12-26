@@ -193,7 +193,7 @@ def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draf
 
 _COLUMNS = ('revision', 'title', 'note', 'source_date', 'permission', 'routes', 'site_metadata', 'bunny_person_id', 'fixed_gallery_order',
             'cover_kind', 'cover_id', 'cover_name', 'cover_attachment_id', 'cover_frame_id',
-            'cover_photo_id', 'cover_synthesized', 'cover_index', 'published_at', 'force_noindex', 'skip_watermark')
+            'cover_photo_id', 'cover_synthesized', 'cover_index', 'published_at', 'force_noindex', 'skip_watermark', 'auto_cover')
 
 
 def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: int | None, *,
@@ -202,7 +202,7 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
     stored_draft = draft.model_copy(update={'photos': effective_draft_photos(draft)})
     rows = to_rows(slot, stored_draft)
     params = dict(rows['draft'])
-    for column in ('routes', 'site_metadata'):
+    for column in ('routes', 'site_metadata', 'auto_cover'):
         if params[column] is not None:
             params[column] = Jsonb(params[column])
     with conn.transaction():
@@ -253,6 +253,14 @@ def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: 
                                          and photos[draft.cover.photoId].attachment_id == att_id)
                     if not row or attachment_url(att_id, row['media_type']) != draft.cover.image or not (row['uploaded'] or legacy_cover or photo_covered):
                         raise ValueError('海报须来自已授权的图片上传接口，旧海报可原样保留。')
+            if draft.autoCover:
+                for layer_url in (draft.autoCover.overlayUrl, draft.autoCover.underHeroWatermarkUrl):
+                    if not layer_url:
+                        continue
+                    att_id = attachment_id(layer_url)
+                    row = conn.execute('SELECT a.* FROM attachments a JOIN editor_image_uploads u ON u.attachment_id=a.id WHERE a.id=%s', (att_id,)).fetchone()
+                    if not row or attachment_url(att_id, row['media_type']) != layer_url:
+                        raise ValueError('自动封面叠加层须来自已授权的图片上传接口。')
             uploads = [frame for frame in draft.frames if frame.source == 'upload']
             for frame in draft.frames:
                 if frame.source != 'photo':

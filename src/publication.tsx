@@ -1,15 +1,17 @@
-import {useEffect,useRef,useState} from 'react';
-import {Eye} from 'lucide-react';
-import type {Draft} from './model';
+import {useEffect,useMemo,useRef,useState} from 'react';
+import {Eye,ImagePlus,Sparkles} from 'lucide-react';
+import type {Draft,Frame} from './model';
 import {originalCachePath,observeOriginalCache,type CacheState} from './original-cache';
 import {canConfirmVersion,getJobStatus,getStepRecovery,isPublicImageUrl,isSavedSiteDraft,listPublishJobs,listLocalSites,
-  readPreflight,readPublishCapability,readPublishJob,requestSiteWriteFence,requestStepRecovery,submitPreparation,submitPublication} from './publication-api';
+  readPreflight,readPublishCapability,readPublishJob,replacePublishedCover,requestSiteWriteFence,requestStepRecovery,submitPreparation,submitPublication} from './publication-api';
 import type {PlannedImage,Preflight,PublishCapability,PublishEpisode,PublishImage,PublishJob,PublishStep,StepKind} from './publication-api';
 import {Button,Modal} from './ui';
 import {useSyncExternalStore} from 'react';
 import {publicationSelection,resolveRoute,subscribeRoute,writeRoute} from './app-routes';
 import {listPreparations,type PendingPreparation} from './publication-api';
 import {PreparationError,PublishedRecordPreview} from './submission-preview';
+import {buildCoverVariables} from './cover-maker';
+import {CoverMakerModal} from './cover-maker-modal';
 
 const stepNames:Record<StepKind,string>={source:'核验素材',r2_original:'R2 原片',bunny_upload:'Bunny 上传',bunny_ready:'Bunny 播放',
   image:'图片核验',site_preflight:'站点来源核对',site_draft:'站点草稿与图片',download:'下载登记',
@@ -390,9 +392,75 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
   const [previewJob,setPreviewJob]=useState<PublishJob|null>(null);
+  const [remakeJob,setRemakeJob]=useState<PublishJob|null>(null);
+  const [replacingCover,setReplacingCover]=useState(false);
+  const [replaceNotice,setReplaceNotice]=useState('');
+  const [replaceError,setReplaceError]=useState('');
   const [retryingPrep,setRetryingPrep]=useState('');
   const [retryPrepError,setRetryPrepError]=useState('');
   const request=useRef<AbortController|null>(null);
+
+  const remakeFrames=useMemo<Frame[]>(()=>{
+    if(!remakeJob)return [];
+    return remakeJob.images
+      .filter(img=>img.role==='shot'&&(img.previewUrl||img.url))
+      .map(img=>({
+        id:img.imageId||img.id,
+        episode:img.episodeId||remakeJob.episodes[0]?.id||'',
+        asset:img.assetId||remakeJob.episodes[0]?.assetId||'',
+        ms:img.ms??null,
+        image:img.previewUrl||img.url||'',
+        source:img.ms==null?'upload':'frame',
+        name:img.name||(img.position!=null?`截图 #${img.position}`:undefined),
+      }));
+  },[remakeJob]);
+
+  const remakeCurrentCover=useMemo<Draft['cover']>(()=>{
+    if(!remakeJob)return null;
+    const coverImg=remakeJob.images.find(img=>img.role==='cover'||img.id==='cover');
+    const src=coverImg?.previewUrl||coverImg?.url||'';
+    if(!src)return null;
+    return {name:coverImg?.name||'当前封面',image:src,synthesized:true};
+  },[remakeJob]);
+
+  const remakeVars=useMemo(()=>{
+    const title=remakeJob?.title||'';
+    const epCount=Math.max(1,remakeJob?.episodes.length||1);
+    return buildCoverVariables({
+      title,
+      author:'',
+      month:'',
+      date:remakeJob?.preview?.sourceUpdatedOn||'',
+      durationText:'',
+      episodeCount:epCount,
+      single:epCount<=1,
+      people:[],
+      outfits:[],
+      playstyles:[],
+      categories:[],
+      tags:[],
+    });
+  },[remakeJob]);
+
+  async function handleReplaceCover(result:{dataUrl:string;name:string;bytes:number}){
+    if(!remakeJob||replacingCover)return;
+    const siteKey=remakeJob.site??frozenSite;
+    if(!siteKey){setReplaceError('缺少目标站点信息，无法替换封面。');return}
+    setReplacingCover(true);setReplaceError('');setReplaceNotice('');
+    try{
+      const updated=await replacePublishedCover(remakeJob.workId,remakeJob.version,siteKey,result.dataUrl);
+      setItems(prev=>prev.map(it=>it.workId===updated.workId&&it.version===updated.version?{...it,...updated}:it));
+      setPreviewJob(prev=>prev&&prev.workId===updated.workId&&prev.version===updated.version?{...prev,...updated}:prev);
+      setRemakeJob(null);
+      setReplaceNotice(updated.coverRequeued
+        ?`已替换「${updated.title}」封面，并排入后台自动覆盖线上 R2 封面（无需重传视频）。`
+        :`已更新「${updated.title}」在发布记录中的封面。`);
+    }catch(e){
+      setReplaceError(`替换封面失败：${message(e)}`);
+    }finally{
+      setReplacingCover(false);
+    }
+  }
 
   useEffect(()=>{
     const abort=new AbortController();
@@ -478,6 +546,8 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
         <p>请重读并核对数据库和管理员会话。未读到不代表历史为空，当前发布配置不影响此处的历史读取。</p></div>}
       {!loading&&!error&&!items.length&&!preparing.length&&<p>还没有已确认的发布任务。</p>}
       {retryPrepError&&<p role="alert">重试准备失败：{retryPrepError}</p>}
+      {replaceNotice&&<p role="status">{replaceNotice}</p>}
+      {replaceError&&<p role="alert">{replaceError}</p>}
       {!!preparing.length&&<ul className="route-list">{preparing.map(task=>{
         const download=task.download;
         const remaining=download?.downloadSize&&download.downloadSpeedBps
@@ -503,19 +573,45 @@ export function PublishQueue({history=false}:{history?:boolean}={}){
           </Button>}
         </li>;
       })}</ul>}
-      <ul className="route-list">{items.map(item=><li key={item.workId}>
-        <strong>{item.title}</strong><span>{item.preview?.kind==='album'?'相册 · ':''}{getJobStatus(item)}</span>
-          <div className="push-line">
-            <Button className="small" onClick={()=>setPreviewJob(item)}
-              aria-label={`查看 ${item.title} 发布预览`}><Eye size={13}/>发布预览</Button>
-            <Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
-              aria-label={`查看 ${item.title} 任务`}>查看任务</Button>
+      <ul className="route-list">{items.map(item=>{
+        const isAlbum=item.preview?.kind==='album';
+        const coverImg=item.images.find(img=>img.role==='cover'||img.id==='cover')??item.images[0];
+        const coverSrc=coverImg?.previewUrl||coverImg?.url||'';
+        const shotCount=item.images.filter(img=>img.role==='shot').length;
+        return <li key={item.workId} className="publish-record-card">
+          <button type="button" className="publish-record-thumb" onClick={()=>setPreviewJob(item)}
+            aria-label={`预览 ${item.title} 封面`}>
+            {coverSrc?<img src={coverSrc} alt={item.title} loading="lazy"/>:<span className="publish-record-thumb-empty"><ImagePlus size={18}/></span>}
+          </button>
+          <div className="publish-record-body">
+            <strong>{item.title}</strong>
+            <span>{isAlbum?'相册 · ':''}{getJobStatus(item)}{!isAlbum&&shotCount>0?` · ${shotCount} 张截图`:''}</span>
+            <div className="push-line">
+              <Button className="small" onClick={()=>setPreviewJob(item)}
+                aria-label={`查看 ${item.title} 发布预览`}><Eye size={13}/>发布预览</Button>
+              {!isAlbum&&<Button className="small" onClick={()=>{setReplaceError('');setReplaceNotice('');setRemakeJob(item)}}
+                aria-label={`重做 ${item.title} 封面`}><Sparkles size={13}/>重做封面</Button>}
+              <Button className="small" onClick={()=>setCurrent({workId:item.workId,version:item.version})}
+                aria-label={`查看 ${item.title} 任务`}>查看任务</Button>
+            </div>
           </div>
-      </li>)}</ul>
+        </li>;
+      })}</ul>
       <Modal open={!!previewJob} onOpenChange={open=>{if(!open)setPreviewJob(null)}} className="submission-review" label="发布预览"
         description={previewJob?`${previewJob.preview?.kind==='album'?'图片相册':'视频作品'} · ${getJobStatus(previewJob)}`:''}>
         {previewJob&&<PublishedRecordPreview job={previewJob} close={()=>setPreviewJob(null)}/>}
       </Modal>
+      <CoverMakerModal
+        open={!!remakeJob}
+        onOpenChange={open=>{if(!open&&!replacingCover)setRemakeJob(null)}}
+        frames={remakeFrames}
+        currentCover={remakeCurrentCover}
+        server={true}
+        vars={remakeVars}
+        applyLabel="应用并替换封面"
+        applying={replacingCover}
+        onApply={result=>{void handleReplaceCover(result)}}
+      />
       {next&&<div><Button disabled={loading} onClick={()=>void load(next)}>载入更多任务</Button></div>}
     </>}
   </div>;
