@@ -153,8 +153,12 @@ class VideoPublication:
             digest = receipts[StepKey(kind='image', subject=image.step_subject)].data['checksum']
             if sha256(raw).hexdigest() != digest:
                 raise SitePublishInputError('上传前图片内容发生变化。')
+            stamp_bytes = None
+            if image.watermark is not None:
+                with self.files.attachment(image.watermark.stamp_attachment_id) as stamp_file:
+                    stamp_bytes = stamp_file.read()
             try:
-                encoded = encode_webp(raw, image.webp_quality)
+                encoded = encode_webp(raw, image.webp_quality, watermark=image.watermark, stamp_bytes=stamp_bytes)
             except ValueError as exc:
                 raise SitePublishInputError(str(exc)) from None
             total += len(encoded)

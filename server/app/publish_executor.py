@@ -166,7 +166,11 @@ class PublishExecutor:
         if kind == 'image':
             image = next(img for img in (snapshot.cover, *snapshot.gallery) if img.step_subject == subject)
             with self._media_file(claim, lambda: self.files.attachment(image.attachment_id)) as file:
-                return self.media.run(snapshot, claim, save, file=file)
+                stamp_bytes = None
+                if file is not None and image.watermark is not None:
+                    with self.files.attachment(image.watermark.stamp_attachment_id) as stamp_file:
+                        stamp_bytes = stamp_file.read()
+                return self.media.run(snapshot, claim, save, file=file, stamp_bytes=stamp_bytes)
         if self.site is None:
             return MediaResult('retry', reason='待确认站点的草稿读回、图片图序、分集下载登记和最终公开合同。')
         if kind in SITE_WRITE_PHASES:

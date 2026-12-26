@@ -29,6 +29,7 @@ import {PublishHistoryPage} from './pages/publish-history';
 import {FieldRulesPage} from './pages/field-rules';
 import {ConnectionsPage,TelegramConnectionsPage} from './pages/connections';
 import {OperationsPage} from './pages/operations';
+import {WatermarkSettingsPage} from './pages/watermark-settings';
 import type {AssetFilter,DraftTarget as Target,IntakeStatus,Mode,ServerAsset,ServerSource,Slot,TopicFetchStatus} from './persist';
 import {ImageSettings,SharedImageSettings,WorkRoutes,loadSettings,summarizeDestination} from './routes';
 import type {Overrides} from './routes';
@@ -573,9 +574,10 @@ function App(){
         <SharedImageSettings onRead={acceptSharedSettings}/>
       </div>,
       'settings/media':<div className="route-form service-connections-page">
-        <div className="actions"><a href="#/settings/site">憋佬仔</a><a href="#/settings/stream">Bunny Stream</a><a href="#/settings/r2">Cloudflare R2 连接</a></div>
+        <div className="actions"><a href="#/settings/site">憋佬仔</a><a href="#/settings/stream">Bunny Stream</a><a href="#/settings/r2">Cloudflare R2 连接</a><a href="#/settings/watermark">水印设计</a></div>
         <SharedImageSettings onRead={acceptSharedSettings}/>
       </div>,
+      'settings/watermark':<WatermarkSettingsPage/>,
       'settings/fields':<FieldRulesPage><a href="#/settings/media">封面与截图去向</a></FieldRulesPage>,
       'settings/operations':<OperationsPage status={sourceStrip(intake)}/>
     })[page]}</AppShell>:<main><header className="bar">冬日剪辑台 · 离线样机<ImageSettings settings={settings} onSave={setSettings}/></header>{grid}</main>}
@@ -1206,8 +1208,10 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
               <Button type="button" className="small" disabled={busy} onClick={()=>setCoverMakerOpen(true)}><Sparkles size={13}/>自动合成封面</Button>
               {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice('已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
               <CoverMakerModal open={coverMakerOpen} onOpenChange={setCoverMakerOpen} frames={D.frames} currentCover={D.cover} server={server} vars={coverVars}
-                onApply={({dataUrl,name})=>{edit({cover:{id:crypto.randomUUID(),name,image:dataUrl}});setIssue('');setNotice('已生成并应用自动合成封面。');setCoverMakerOpen(false)}}/>
+                onApply={({dataUrl,name})=>{edit({cover:{id:crypto.randomUUID(),name,image:dataUrl,synthesized:true}});setIssue('');setNotice('已生成并应用自动合成封面（发布时不会重复打水印）。');setCoverMakerOpen(false)}}/>
               </div></div>
+            <label className="album-check"><input type="checkbox" disabled={busy} checked={D.skipWatermark===true}
+              onChange={e=>edit({skipWatermark:e.target.checked?true:undefined})}/><span>本作品跳过水印（本次发布不对截图与单图封面盖章）</span></label>
             <details><summary>源更新日、权限与价格</summary>
             <div className="metadata">
               <label>源更新日<input type="date" value={D.date} disabled={busy} onChange={e=>edit({date:e.target.value})}/></label>

@@ -136,6 +136,7 @@ class Cover(_Strict):
     id: uuid.UUID | None = None
     frameId: uuid.UUID | None = None
     photoId: uuid.UUID | None = None
+    synthesized: bool | None = Field(default=None, strict=True)
 
 
 class DraftPhoto(_Strict):
@@ -167,6 +168,7 @@ class Draft(_Strict):
     coverIndex: int | None = Field(default=None, strict=True, ge=0, le=499)
     publishedAt: str | None = None
     forceNoindex: bool | None = Field(default=None, strict=True)
+    skipWatermark: bool | None = Field(default=None, strict=True)
     fixedGalleryOrder: bool | None = None
     cover: Cover | None = None
 
@@ -324,9 +326,11 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
             'cover_attachment_id': attachment,
             'cover_frame_id': frame_id,
             'cover_photo_id': cover.photoId if cover else None,
+            'cover_synthesized': bool(cover.synthesized) if cover else False,
             'cover_index': draft.coverIndex,
             'published_at': datetime.fromisoformat(draft.publishedAt.replace('Z', '+00:00')) if draft.publishedAt else None,
             'force_noindex': draft.forceNoindex,
+            'skip_watermark': bool(draft.skipWatermark),
         },
         'episodes': [
             {'id': e.id, 'draft_id': draft.id, 'asset_id': e.asset, 'title': e.title, 'position': i}
@@ -382,6 +386,8 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
         cover['id'] = draft['cover_id']
     if cover is not None and draft.get('cover_photo_id') is not None:
         cover['photoId'] = draft['cover_photo_id']
+    if cover is not None and draft.get('cover_synthesized') is True:
+        cover['synthesized'] = True
     doc: dict[str, Any] = {
         'id': draft['id'],
         'mode': 'album' if draft['slot'].startswith('album:') else 'single' if draft['slot'].startswith('single:') else 'collection',
@@ -404,6 +410,8 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
         doc['publishedAt'] = value.isoformat() if hasattr(value, 'isoformat') else value
     if draft.get('force_noindex') is not None:
         doc['forceNoindex'] = draft['force_noindex']
+    if draft.get('skip_watermark') is True:
+        doc['skipWatermark'] = True
     if not photo_docs:
         doc.pop('photos', None)
     if not episodes:
