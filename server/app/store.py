@@ -193,7 +193,7 @@ def load_draft(conn: psycopg.Connection, slot: str) -> tuple[int, datetime, Draf
 
 _COLUMNS = ('revision', 'title', 'note', 'source_date', 'permission', 'routes', 'site_metadata', 'bunny_person_id', 'fixed_gallery_order',
             'cover_kind', 'cover_id', 'cover_name', 'cover_attachment_id', 'cover_frame_id',
-            'cover_photo_id', 'cover_index', 'published_at', 'force_noindex')
+            'cover_photo_id', 'cover_synthesized', 'cover_index', 'published_at', 'force_noindex', 'skip_watermark')
 
 
 def save_draft(conn: psycopg.Connection, slot: str, draft: Draft, base_version: int | None, *,

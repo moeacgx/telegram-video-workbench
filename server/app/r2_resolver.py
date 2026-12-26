@@ -106,7 +106,14 @@ def resolve(conn, base, key, draft, defaults, revision, intent=None):
         if config.storage:
             checked(conn, config.storage)
     else:
-        config = freeze_settings(base, defaults, revision).model_copy(update={'publication_id': publication_id(key)})
+        from .watermark_settings import load_frozen_watermarks
+        album_wm, shot_wm, single_cover_wm = load_frozen_watermarks(conn)
+        config = freeze_settings(base, defaults, revision).model_copy(update={
+            'publication_id': publication_id(key),
+            'album_watermark': album_wm,
+            'shot_watermark': shot_wm,
+            'single_cover_uses_shot_watermark': single_cover_wm,
+        })
         roles = ('cover',) if draft.mode == 'album' else ('cover', 'shots')
         for role in roles:
             pick = (draft.routes and getattr(draft.routes, role)) or getattr(defaults, role)

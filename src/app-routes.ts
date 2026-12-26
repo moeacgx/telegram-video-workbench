@@ -1,7 +1,7 @@
 export const titles={
   overview:'概览',sources:'频道与群组',tasks:'采集任务',library:'素材库',
   'publishing/queue':'发布队列','publishing/history':'发布记录',
-  'settings/buckets':'图片设置','settings/media':'图片设置',
+  'settings/buckets':'图片设置','settings/media':'图片设置','settings/watermark':'水印设计',
   'settings/r2':'Cloudflare R2 图片连接',
   'settings/site':'憋佬仔','settings/stream':'Bunny Stream','settings/telegram':'Telegram 与 Bot',
   'telegram/accounts':'Telegram 账号','settings/fields':'字段与规则','settings/operations':'运行状态'

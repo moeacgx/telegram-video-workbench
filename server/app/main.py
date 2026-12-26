@@ -253,6 +253,8 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
     if persistent:
         from .r2_settings import router as storage_router
         app.include_router(storage_router(db, auth.require, settings))
+        from .watermark_settings import watermark_router
+        app.include_router(watermark_router(db, files, auth.require))
     app.include_router(telegram_application.router(db,auth.require))
     from .telegram_bot_settings import router as bot_settings_router
     app.include_router(bot_settings_router(db,auth.require))
