@@ -1093,6 +1093,22 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const coverFrame=D.frames.find(f=>f.id===D.cover?.frameId);
   const coverPhoto=D.cover?.photoId?(D.photos??[]).find(p=>p.id===D.cover?.photoId):undefined;
   const coverAsset=coverFrame?.asset??coverPhoto?.asset??current?.id;
+  const openCoverMaker=()=>{
+    if(busy)return;
+    const hasTyped=D.episodes.some(e=>raw[e.id]?.text?.trim());
+    if(hasTyped){
+      const collected=points.collect();
+      if(!collected)return;
+    }
+    setCoverMakerOpen(true);
+  };
+  const onFrameExtracted=(frameId:string,result:{image:string;originId?:string})=>{
+    const cur=latest.current;
+    const frames=cur.frames.map(f=>f.id===frameId?{...f,image:result.image,...(result.originId?{originId:result.originId}:{})}:f);
+    const cover=cur.cover?.frameId===frameId?{...cur.cover,image:result.image}:cur.cover;
+    latest.current={...cur,frames,cover};
+    edit({frames,cover});
+  };
   const coverVars=buildCoverVariables({
     title:D.title,
     author:parts.author,
@@ -1205,9 +1221,10 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
             <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')?'Telegram 原图':D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button data-paste-target="cover" className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片或聚焦后 Ctrl+V 粘贴</small></span></Button>
-              <Button type="button" className="small" disabled={busy} onClick={()=>setCoverMakerOpen(true)}><Sparkles size={13}/>自动合成封面</Button>
+              <Button type="button" className="small" disabled={busy} onClick={openCoverMaker}><Sparkles size={13}/>自动合成封面</Button>
               {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice('已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
               <CoverMakerModal open={coverMakerOpen} onOpenChange={setCoverMakerOpen} frames={D.frames} currentCover={D.cover} server={server} vars={coverVars}
+                onFrameExtracted={onFrameExtracted}
                 onApply={({dataUrl,name})=>{edit({cover:{id:crypto.randomUUID(),name,image:dataUrl,synthesized:true}});setIssue('');setNotice('已生成并应用自动合成封面（发布时不会重复打水印）。');setCoverMakerOpen(false)}}/>
               </div></div>
             <label className="album-check"><input type="checkbox" disabled={busy} checked={D.skipWatermark===true}
