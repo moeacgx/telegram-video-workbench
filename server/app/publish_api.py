@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Annotated
 from uuid import UUID
+import base64
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -10,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from . import store
 from . import r2_resolver
 from . import telegram_application
+from .attachments import AttachmentError, IntegrityError
 from psycopg.types.json import Jsonb
 from .bunny import route_collection
 from .drafts import Route, Routes, attachment_url
@@ -45,8 +48,17 @@ class ImageDefaultsUpdate(ImageRevision):
     shots: Route
 
 
+class ReplaceCoverRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    frozenSite: str = Field(min_length=1, max_length=255)
+    image: str = Field(min_length=32, max_length=3_200_000)
+
+
+_DATA_URL_RE = re.compile(r'^data:(image/(?:webp|jpeg|png));base64,([A-Za-z0-9+/=]+)$')
+
+
 def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, load_originals=originals_for,
-                   preparation=None, album_reader=None):
+                   preparation=None, album_reader=None, files=None):
     router = APIRouter(prefix='/api/publish', dependencies=[Depends(authorize)])
 
     def telegram_read_problem():
@@ -133,7 +145,12 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         if any(not photo.image for photo in draft.photos):
             if problem := telegram_read_problem():
                 reasons.append(problem)
-        if not draft.cover:
+        if draft.autoCover is not None:
+            if not draft.frames:
+                reasons.append('开启后台自动合成封面时，请至少添加 1 个截图时间点或截图。')
+            else:
+                pending.append('封面已配置为后台截帧后自动合成。')
+        elif not draft.cover:
             reasons.append('请先保存作品封面。')
         if problem := price_blocker(draft.permission, draft.metadata.price if draft.metadata else None):
             reasons.append(problem)
@@ -160,7 +177,8 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             else:
                 targets.append(image)
                 images.append(image_view(image))
-        cover = next((image['mode'] for image in images if image['id'] == 'cover'), 'site')
+        default_cover_mode = draft.routes.cover.mode if draft.routes and draft.routes.cover else config.cover.mode
+        cover = next((image['mode'] for image in images if image['id'] == 'cover'), default_cover_mode)
         gallery = next((image['mode'] for image in images if image['id'] != 'cover'), 'site')
         route_blockers = current.image_blockers(tuple(targets), (cover, gallery))
         return originals, images, route_blockers, reasons, pending
@@ -591,8 +609,9 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         or body.defaultsRevision != revision or (prior and prior['service_revision'] != current.revision)):
                     raise HTTPException(409, '发布配置已变更，请核对后保存新版本。')
                 if not album:
-                    if not draft.cover or (draft.mode != 'single' and any(not ep.title.strip() for ep in draft.episodes)):
-                        raise HTTPException(422, '请填写合集分集标题并选择封面。')
+                    has_cover_or_auto = bool(draft.cover) or bool(draft.autoCover and draft.frames)
+                    if not has_cover_or_auto or (draft.mode != 'single' and any(not ep.title.strip() for ep in draft.episodes)):
+                        raise HTTPException(422, '请填写合集分集标题并选择封面（或开启后台自动合成封面）。')
                     if not draft.bunny_route and not draft.bunnyPersonId:
                         raise HTTPException(422, '请在「发布选项」选择 Bunny 合集。')
                     if problem := price_blocker(draft.permission, draft.metadata.price if draft.metadata else None):
@@ -748,5 +767,102 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
             return view(repo, key)
+
+    @router.post('/{work_id}/{version}/replace-cover')
+    def replace_cover(work_id: UUID, body: ReplaceCoverRequest, response: Response,
+                      version: int = Path(ge=1, le=MAX_SITE_VERSION)):
+        response.headers['Cache-Control'] = 'private, no-store'
+        if files is None:
+            raise HTTPException(503, '附件存储未配置，暂时无法替换封面。')
+        match = _DATA_URL_RE.match(body.image.strip())
+        if not match:
+            raise HTTPException(422, '封面图片须为有效的 WebP、JPEG 或 PNG data URL。')
+        media_type = match.group(1)
+        try:
+            raw = base64.b64decode(match.group(2), validate=True)
+        except ValueError:
+            raise HTTPException(422, '封面图片 Base64 编码无效。') from None
+        try:
+            stored = files.check(raw, media_type, None)
+        except AttachmentError as exc:
+            raise HTTPException(422, str(exc)) from None
+        key = SnapshotKey(site=body.frozenSite.strip(), work_id=work_id, version=version)
+        with db() as conn:
+            repo = repository(conn)
+            with repo.atomic(key.site, key.work_id):
+                snapshot = repo.get(key)
+                if snapshot is None:
+                    raise HTTPException(404, '未找到对应的发布记录。')
+                if is_album(snapshot):
+                    raise HTTPException(422, '图片相册请直接在相册编辑台调整封面。')
+                cover_step = conn.execute(
+                    "SELECT status FROM publish_steps WHERE site=%s AND work_id=%s AND version=%s AND kind='image' AND subject='cover' FOR UPDATE",
+                    (key.site, key.work_id, key.version),
+                ).fetchone()
+                if cover_step and cover_step['status'] == 'running':
+                    raise HTTPException(409, '封面正在上传中，请稍候再替换。')
+                try:
+                    files.write(stored, raw)
+                except IntegrityError as exc:
+                    raise HTTPException(500, str(exc)) from None
+                att = store.put_attachment(conn, stored)
+                conn.execute('INSERT INTO editor_image_uploads(attachment_id) VALUES (%s) ON CONFLICT DO NOTHING', (att['id'],))
+                updated_cover = snapshot.cover.model_copy(update={
+                    'attachment_id': att['id'],
+                    'watermark': None,
+                    'frame_id': None,
+                    'episode_id': None,
+                    'asset_id': None,
+                    'ms': None,
+                    'origin': None,
+                    'name': '自动合成封面.webp',
+                })
+                updated_snapshot = snapshot.model_copy(update={'cover': updated_cover})
+                conn.execute(
+                    'UPDATE publish_jobs SET snapshot = %s WHERE site = %s AND work_id = %s AND version = %s',
+                    (Jsonb(updated_snapshot.model_dump(mode='json')), key.site, key.work_id, key.version),
+                )
+                conn.execute(
+                    'INSERT INTO publish_attachment_pins (site, work_id, version, attachment_id) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING',
+                    (key.site, key.work_id, key.version, att['id']),
+                )
+                conn.execute(
+                    """UPDATE drafts
+                       SET cover_kind = 'upload',
+                           cover_attachment_id = %s,
+                           cover_frame_id = NULL,
+                           cover_photo_id = NULL,
+                           cover_synthesized = true
+                       WHERE id = %s AND version = %s""",
+                    (att['id'], key.work_id, key.version),
+                )
+                requeued = False
+                is_fixed_r2_cover = (
+                    updated_cover.mode == 'r2'
+                    and bool(updated_cover.object_key)
+                    and updated_cover.object_key.rsplit('/', 1)[-1] == 'cover.webp'
+                )
+                latest_version = repo.latest(key.site, key.work_id)
+                if cover_step and is_fixed_r2_cover and latest_version == key.version:
+                    conn.execute(
+                        """UPDATE publish_steps
+                           SET status = 'pending',
+                               token = NULL,
+                               claim_action = NULL,
+                               leased_until = NULL,
+                               updated_at = clock_timestamp(),
+                               attempts = 0,
+                               retry_at = NULL,
+                               checkpoint = '{}'::jsonb,
+                               receipt = NULL,
+                               reason = NULL
+                           WHERE site = %s AND work_id = %s AND version = %s
+                             AND kind = 'image' AND subject = 'cover'""",
+                        (key.site, key.work_id, key.version),
+                    )
+                    requeued = True
+            result = view(repo, key, readonly=True)
+            result['coverRequeued'] = requeued
+            return result
 
     return router

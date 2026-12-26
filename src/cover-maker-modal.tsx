@@ -1,7 +1,8 @@
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
-import {Check,Download,ImagePlus,Save,Sparkles,Star,Trash2,Wand2} from 'lucide-react';
+import {Check,Clock,Download,ImagePlus,Save,Sparkles,Star,Trash2,Wand2,X} from 'lucide-react';
 import type {Draft,Frame} from './model';
-import {frameLabel} from './model';
+import {frameLabel,time} from './model';
+import {readOriginalCache} from './original-cache';
 import {photoPreviewPath} from './photo-preview';
 import {Button,Modal} from './ui';
 import {
@@ -40,6 +41,10 @@ export type CoverMakerModalProps = {
   currentCover: Draft['cover'];
   server: boolean;
   vars: CoverVariables;
+  applyLabel?: string;
+  applying?: boolean;
+  onFrameExtracted?: (frameId: string, result: {image: string; originId?: string}) => void;
+  onSaveAutoCover?: (config: CoverConfig, presetName?: string) => void;
   onApply: (result: {dataUrl: string; name: string; bytes: number}) => void;
 };
 
@@ -98,7 +103,36 @@ const FIELD_LABELS: Record<TextFieldKey, string> = {
   watermark: '横幅水印',
 };
 
-export function CoverMakerModal({open, onOpenChange, frames, currentCover, server, vars, onApply}: CoverMakerModalProps) {
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    if (signal.aborted) { reject(Error('已取消')); return; }
+    const onAbort = () => { clearTimeout(timer); reject(Error('已取消')); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, {once: true});
+  });
+}
+
+async function ensureOriginalCached(assetId: string, signal: AbortSignal, onProgress: (msg: string) => void): Promise<void> {
+  let body = await readOriginalCache(assetId, signal, 'GET');
+  if (body.state === 'ready') return;
+  if (body.state === 'missing' || body.state === 'failed' || body.state === 'corrupt' || body.state === 'unverified') {
+    onProgress('正在触发服务器从 Telegram 缓存原片…');
+    body = await readOriginalCache(assetId, signal, 'POST');
+  }
+  const deadline = Date.now() + 6 * 60 * 1000;
+  while (body.state === 'queued' || body.state === 'claimed') {
+    if (signal.aborted) throw Error('已取消');
+    if (Date.now() > deadline) throw Error('等待原片缓存超时，请稍后重试。');
+    onProgress(body.state === 'claimed' ? '服务器正在下载原片，请稍候…' : '原片下载已排队，等待采集进程处理…');
+    await sleepAbortable(2500, signal);
+    body = await readOriginalCache(assetId, signal, 'GET');
+  }
+  if (body.state !== 'ready') {
+    throw Error(body.error || `原片缓存未就绪（状态：${body.state}）`);
+  }
+}
+
+export function CoverMakerModal({open, onOpenChange, frames, currentCover, server, vars, applyLabel, applying, onFrameExtracted, onSaveAutoCover, onApply}: CoverMakerModalProps) {
   const [store, setStore] = useState<CoverPresetStore>(() => loadCoverPresetStore());
   const presets = useMemo(() => allCoverPresets(store), [store]);
   const [activePresetId, setActivePresetId] = useState<string>(() => store.defaultPresetId);
@@ -111,13 +145,16 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
   const [shots, setShots] = useState<LoadedShot[]>([]);
   const [picked, setPicked] = useState<string[]>([]);
   const [loadingShots, setLoadingShots] = useState(false);
-  const [skippedPending, setSkippedPending] = useState(0);
+  const [pendingTimepoints, setPendingTimepoints] = useState<Frame[]>([]);
+  const [extracting, setExtracting] = useState(false);
+  const [extractMsg, setExtractMsg] = useState('');
   const [activeField, setActiveField] = useState<TextFieldKey>('mainTitle');
   const [renderSummary, setRenderSummary] = useState('');
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const objectUrlsRef = useRef<string[]>([]);
+  const extractAbortRef = useRef<AbortController | null>(null);
   const fieldRefs = useRef<Partial<Record<TextFieldKey, HTMLInputElement | null>>>({});
   const sourceRef = useRef({frames, currentCover});
   sourceRef.current = {frames, currentCover};
@@ -130,6 +167,10 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
   // Reload default preset & available images each time modal opens.
   useEffect(() => {
     if (!open) {
+      extractAbortRef.current?.abort();
+      extractAbortRef.current = null;
+      setExtracting(false);
+      setExtractMsg('');
       revokeObjectUrls();
       return;
     }
@@ -146,11 +187,12 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
     setLoadingShots(true);
     setShots([]);
     setPicked([]);
+    setPendingTimepoints([]);
 
     (async () => {
       const {frames: openFrames, currentCover: openCover} = sourceRef.current;
       const loaded: LoadedShot[] = [];
-      let pendingCount = 0;
+      const pendingList: Frame[] = [];
 
       for (let i = 0; i < openFrames.length; i++) {
         if (abort.signal.aborted) return;
@@ -189,11 +231,9 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
               focusY: 0.30,
               sourceKind: 'frame',
             });
-          } else {
-            pendingCount++;
           }
-        } else {
-          pendingCount++;
+        } else if (f.source !== 'upload' && f.source !== 'photo' && f.ms !== null) {
+          pendingList.push(f);
         }
       }
 
@@ -219,7 +259,7 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
       }
 
       if (!abort.signal.aborted) {
-        setSkippedPending(pendingCount);
+        setPendingTimepoints(pendingList);
         setShots(loaded);
         setPicked(defaultPickedIds(loaded, def.config.layout));
         setLoadingShots(false);
@@ -228,6 +268,8 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
 
     return () => {
       abort.abort();
+      extractAbortRef.current?.abort();
+      extractAbortRef.current = null;
       revokeObjectUrls();
     };
   }, [open, server, revokeObjectUrls]);
@@ -395,6 +437,108 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
 
   function setShotFocus(id: string, focusY: number) {
     setShots(prev => prev.map(shot => shot.id === id ? {...shot, focusY} : shot));
+  }
+
+  async function handleExtractPendingFrames() {
+    if (!server || extracting || !pendingTimepoints.length) return;
+    const controller = new AbortController();
+    extractAbortRef.current?.abort();
+    extractAbortRef.current = controller;
+    setExtracting(true);
+    setStatusMsg('');
+    const queue = [...pendingTimepoints];
+    const assetIds = [...new Set(queue.map(f => f.asset))];
+    const readyAssets = new Set<string>();
+    const errors: string[] = [];
+    let okCount = 0;
+
+    try {
+      for (let aIdx = 0; aIdx < assetIds.length; aIdx++) {
+        if (controller.signal.aborted) return;
+        const assetId = assetIds[aIdx];
+        const prefix = assetIds.length > 1 ? `（原片 ${aIdx + 1}/${assetIds.length}）` : '';
+        try {
+          setExtractMsg(`正在核对服务器原片缓存${prefix}…`);
+          await ensureOriginalCached(assetId, controller.signal, msg => setExtractMsg(`${msg}${prefix}`));
+          readyAssets.add(assetId);
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          errors.push((err as Error).message || '原片缓存失败');
+        }
+      }
+
+      for (let i = 0; i < queue.length; i++) {
+        if (controller.signal.aborted) return;
+        const frame = queue[i];
+        if (!readyAssets.has(frame.asset) || frame.ms === null) continue;
+        const stamp = time(frame.ms, true);
+        setExtractMsg(`正在服务器截帧 ${i + 1}/${queue.length}（${stamp}）…`);
+        try {
+          const res = await fetch(
+            `/api/assets/${encodeURIComponent(frame.asset)}/frame?ms=${frame.ms}`,
+            {method: 'POST', cache: 'no-store', signal: controller.signal},
+          );
+          if (!res.ok) {
+            const body = await res.json().catch(() => null);
+            errors.push(`${stamp}：${typeof body?.detail === 'string' ? body.detail : `HTTP ${res.status}`}`);
+            continue;
+          }
+          const locationUrl = res.headers.get('content-location') || '';
+          const originId = res.headers.get('x-wvb-frame-origin') || undefined;
+          const blob = await res.blob();
+          if (controller.signal.aborted) return;
+          const objUrl = URL.createObjectURL(blob);
+          let img: HTMLImageElement;
+          try {
+            img = await loadImageElement(objUrl);
+            objectUrlsRef.current.push(objUrl);
+          } catch {
+            URL.revokeObjectURL(objUrl);
+            errors.push(`${stamp}：截帧图片解码失败`);
+            continue;
+          }
+          const ratio = img.naturalWidth / img.naturalHeight;
+          const shotId = `frame:${frame.id}`;
+          const newShot: LoadedShot = {
+            id: shotId,
+            name: `截帧 · ${stamp}`,
+            img,
+            ratio,
+            portrait: ratio < 0.88,
+            focusX: 0.5,
+            focusY: 0.30,
+            sourceKind: 'frame',
+          };
+          okCount++;
+          setShots(prev => (prev.some(s => s.id === shotId) ? prev : [...prev, newShot]));
+          setPicked(prev => {
+            if (prev.includes(shotId) || prev.length >= MAX_COVER_SHOTS) return prev;
+            return [...prev, shotId];
+          });
+          setPendingTimepoints(prev => prev.filter(item => item.id !== frame.id));
+          if (locationUrl) {
+            onFrameExtracted?.(frame.id, {image: locationUrl, originId});
+          }
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          errors.push(`${stamp}：${(err as Error).message || '截帧失败'}`);
+        }
+      }
+
+      if (!controller.signal.aborted) {
+        if (okCount > 0 && !errors.length) {
+          setStatusMsg(`✓ 已从服务器截取 ${okCount} 张无水印原图并自动加入封面合成（已同步回作品图集）。`);
+        } else if (okCount > 0) {
+          setStatusMsg(`已截取 ${okCount} 张；另有 ${errors.length} 项失败（${errors[0]}）。`);
+        } else if (errors.length) {
+          setStatusMsg(`服务器截帧失败：${errors[0]}`);
+        }
+      }
+    } finally {
+      if (extractAbortRef.current === controller) extractAbortRef.current = null;
+      setExtracting(false);
+      setExtractMsg('');
+    }
   }
 
   function handleDownloadPng() {
@@ -609,11 +753,21 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
           <div className="cover-maker-bar">
             <span><Sparkles size={14}/> {ratioMeta.w}×{ratioMeta.h} · 已选 {chosenShots.length} 张（{mixLabel}）{renderSummary ? ` · ${renderSummary}` : ''}</span>
             <div className="cover-maker-bar-actions">
-              <Button type="button" className="small" disabled={!chosenShots.length} onClick={handleDownloadPng}>
+              {onSaveAutoCover && server && (
+                <Button type="button" className="small" disabled={applying}
+                  title="不等待下载截帧，直接保存当前布局、字体与水印配置，提交后由后台截帧自动合成封面"
+                  onClick={() => {
+                    const activePreset = presets.find(p => p.id === activePresetId);
+                    onSaveAutoCover({...config}, activePreset?.name);
+                  }}>
+                  <Sparkles size={13}/> 设为后台自动合成
+                </Button>
+              )}
+              <Button type="button" className="small" disabled={!chosenShots.length || applying} onClick={handleDownloadPng}>
                 <Download size={13}/> 下载 PNG
               </Button>
-              <Button type="button" variant="primary" className="small" disabled={!chosenShots.length} onClick={handleApplyCover}>
-                <Check size={13}/> 应用为作品封面
+              <Button type="button" variant="primary" className="small" disabled={!chosenShots.length || applying} onClick={handleApplyCover}>
+                <Check size={13}/> {applying ? '正在保存…' : (applyLabel || '应用为作品封面')}
               </Button>
             </div>
           </div>
@@ -640,15 +794,39 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
               </Button>
             </div>
           </div>
-          {skippedPending > 0 && (
-            <small className="muted">另有 {skippedPending} 个待截帧时间点尚未出图，可先上传/粘贴截图或导入图片参与封面合成。</small>
+          {pendingTimepoints.length > 0 && (
+            <div className="cover-maker-pending-bar">
+              <span>
+                <Clock size={13}/>
+                <strong>{pendingTimepoints.length} 个时间点待截帧</strong>
+                <small>（{pendingTimepoints.slice(0, 4).map(f => time(f.ms, true)).join('、')}{pendingTimepoints.length > 4 ? '…' : ''}）</small>
+                {extractMsg && <em> · {extractMsg}</em>}
+              </span>
+              <div className="cover-maker-picker-actions">
+                {extracting ? (
+                  <Button type="button" className="small" variant="ghost" onClick={() => extractAbortRef.current?.abort()}>
+                    <X size={13}/> 取消截帧
+                  </Button>
+                ) : (
+                  <Button type="button" variant="primary" className="small" disabled={!server}
+                    title={server ? '调用服务器 FFmpeg 立即截取这些时间点的无水印原图用于封面合成' : '仅服务器模式可用'}
+                    onClick={() => void handleExtractPendingFrames()}>
+                    <Sparkles size={13}/> 立即服务器截帧（用于合成封面）
+                  </Button>
+                )}
+              </div>
+            </div>
           )}
           {loadingShots ? (
             <p className="muted" role="status">正在载入作品截图…</p>
           ) : !shots.length ? (
             <div className="cover-maker-empty">
               <Wand2 size={20}/>
-              <span>当前作品暂无可用截图，可直接按 <strong>Ctrl+V 粘贴</strong> 或点击右上角「导入」添加本地截图。</span>
+              <span>
+                {pendingTimepoints.length > 0
+                  ? '点击上方「立即服务器截帧」即可把刚输入的时间点截出来直接合成封面，或按 Ctrl+V 粘贴本地图。'
+                  : <>当前作品暂无可用截图，可直接按 <strong>Ctrl+V 粘贴</strong> 或点击右上角「导入」添加本地截图。</>}
+              </span>
             </div>
           ) : (
             <div className="cover-maker-shots">

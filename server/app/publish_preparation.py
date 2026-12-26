@@ -3,11 +3,12 @@ import asyncio
 import logging
 import subprocess
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
 from . import store, telegram_application
+from .cover_synth import MAX_COVER_SHOTS, synthesize_cover_webp
 from .drafts import attachment_id
 from .frames import NoFrameError, frame_jpeg
 from .intake import PgIntakeStore
@@ -141,6 +142,63 @@ class Preparation:
             self._bind_photo_attachment(conn, draft.id, photo.id, UUID(fetched['attachmentId']))
         return True
 
+    def _synthesize_auto_cover(self, conn, slot: str, stage) -> None:
+        loaded = store.load_draft(conn, slot)
+        if loaded is None:
+            return
+        _, _, draft = loaded
+        plan = draft.autoCover
+        if plan is None:
+            return
+        if self.files is None:
+            raise HTTPException(503, '附件存储未配置，无法后台自动合成封面。')
+        stage('后台自动合成封面')
+        frames_with_img = [f for f in draft.frames if f.image]
+        if not frames_with_img:
+            raise HTTPException(422, '后台截帧后未找到可用于合成封面的截图。')
+        # Put the frame marked as cover first (C-position hero), followed by the remaining frames in gallery order.
+        if draft.cover and draft.cover.frameId:
+            hero = next((f for f in frames_with_img if f.id == draft.cover.frameId), None)
+            if hero is not None:
+                frames_with_img = [hero, *[f for f in frames_with_img if f.id != hero.id]]
+
+        def read_att(url: str) -> bytes:
+            att = store.get_attachment(conn, attachment_id(url))
+            if att is None:
+                raise HTTPException(409, '自动合成封面所需附件不存在。')
+            return self.files.verify(att['storage_key'], att['sha256']).read_bytes()
+
+        shot_bytes = [read_att(f.image) for f in frames_with_img[:MAX_COVER_SHOTS]]
+        overlay_bytes = read_att(plan.overlayUrl) if plan.overlayUrl else None
+        under_wm_bytes = read_att(plan.underHeroWatermarkUrl) if plan.underHeroWatermarkUrl else None
+        cover_bytes = synthesize_cover_webp(
+            shot_bytes,
+            layout=plan.layout,
+            ratio=plan.ratio,
+            accent=plan.accent,
+            gap=plan.gap,
+            radius=plan.radius,
+            overlay_bytes=overlay_bytes,
+            under_wm_bytes=under_wm_bytes,
+        )
+        stored = self.files.check(cover_bytes, 'image/webp', None)
+        self.files.write(stored, cover_bytes)
+        with conn.transaction():
+            att = store.put_attachment(conn, stored)
+            conn.execute('INSERT INTO editor_image_uploads(attachment_id) VALUES (%s) ON CONFLICT DO NOTHING', (att['id'],))
+            label = f'自动合成封面（{plan.presetName}）.webp' if plan.presetName else '自动合成封面.webp'
+            conn.execute('''UPDATE drafts
+                            SET cover_kind = 'upload',
+                                cover_id = %s,
+                                cover_name = %s,
+                                cover_attachment_id = %s,
+                                cover_frame_id = NULL,
+                                cover_photo_id = NULL,
+                                cover_synthesized = true,
+                                auto_cover = NULL
+                            WHERE id = %s''',
+                         (uuid4(), label[:300], att['id'], draft.id))
+
     def process(self, conn, row, key):
         if not row.get('storage_plan'):
             raise HTTPException(409,'历史准备任务缺少冻结的存储身份，待核对。')
@@ -232,6 +290,7 @@ class Preparation:
                     conn.execute('''UPDATE frames SET origin_id=%s,image_attachment_id=%s
                                     WHERE draft_id=%s AND id=%s AND origin_id IS NULL''',
                                  (UUID(origin), attachment_id(url), draft.id, frame.id))
+        self._synthesize_auto_cover(conn, row['slot'], stage)
         stage('核对图片去向与发布配置')
         latest = telegram_application.load(self.db)
         if not latest.enabled or latest.relay != app.relay:

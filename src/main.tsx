@@ -47,7 +47,7 @@ import type {AssetTitleSnapshot,KnownAsset} from './asset-title-state';
 import {AlbumEditor} from './album-editor';
 import {mergePhotos,pendingPhotosFromItems} from './album-photos';
 import type {PhotoImportItem,PhotoImportOption} from './album-photos';
-import {buildCoverVariables} from './cover-maker';
+import {allCoverPresets,bakeCoverOverlayLayers,buildCoverVariables,loadCoverPresetStore,type CoverConfig,type CoverPresetStore} from './cover-maker';
 import {CoverMakerModal} from './cover-maker-modal';
 
 type Dimension='all'|'channel'|'group';
@@ -972,6 +972,11 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const hasCustomEpisodeTitles=!single&&D.episodes.some(item=>item.title!==D.title);
   const [readingImages,setReadingImages]=useState(false);
   const [coverMakerOpen,setCoverMakerOpen]=useState(false);
+  const [coverPresetStore,setCoverPresetStore]=useState<CoverPresetStore>(()=>loadCoverPresetStore());
+  const coverPresets=useMemo(()=>allCoverPresets(coverPresetStore),[coverPresetStore]);
+  const [autoCoverEnabled,setAutoCoverEnabled]=useState<boolean>(()=>Boolean(D.autoCover));
+  const [autoCoverPresetId,setAutoCoverPresetId]=useState<string>(()=>coverPresetStore.defaultPresetId);
+  const [autoCoverCustom,setAutoCoverCustom]=useState<{config:CoverConfig;name:string}|null>(null);
   const [dropZone,setDropZone]=useState('');
   const imageOperation=useRef(false),alive=useRef(true),latest=useRef(D);
   const previewUrls=useRef(new Set<string>());
@@ -979,9 +984,52 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   useEffect(()=>{alive.current=true;return ()=>{alive.current=false;previewUrls.current.forEach(url=>URL.revokeObjectURL(url));previewUrls.current.clear()}},[]);
   const shotsInput=useRef<HTMLInputElement>(null),posterInput=useRef<HTMLInputElement>(null);
   const pickerEpisode=useRef('');
+  const activeAutoCover=useMemo(()=>{
+    if(autoCoverCustom)return autoCoverCustom;
+    const found=coverPresets.find(p=>p.id===autoCoverPresetId)??coverPresets[0];
+    return {config:found.config,name:found.name};
+  },[autoCoverCustom,coverPresets,autoCoverPresetId]);
+  const coverVars=buildCoverVariables({
+    title:D.title,
+    author:parts.author,
+    month:parts.month,
+    date:D.date,
+    durationText:durationSummary.totalMinutesText,
+    episodeCount:D.episodes.length,
+    single,
+    people:selectedNames('person'),
+    outfits:selectedNames('outfit'),
+    playstyles:selectedNames('playstyle'),
+    categories:selectedNames('category'),
+    tags:selectedNames('tag'),
+  });
+  const prepareAutoCoverDraft=(next:Draft):Draft=>{
+    if(!server||!autoCoverEnabled){
+      return next.autoCover?{...next,autoCover:null}:next;
+    }
+    const cfg=activeAutoCover.config;
+    const baked=bakeCoverOverlayLayers(cfg,coverVars);
+    return {
+      ...next,
+      autoCover:{
+        layout:cfg.layout,
+        ratio:cfg.ratio,
+        accent:cfg.accent,
+        gap:cfg.gap,
+        radius:cfg.radius,
+        ...(baked.overlayDataUrl?{overlayUrl:baked.overlayDataUrl}:{}),
+        ...(baked.underHeroWatermarkDataUrl?{underHeroWatermarkUrl:baked.underHeroWatermarkDataUrl}:{}),
+        presetName:activeAutoCover.name.slice(0,60),
+      },
+    };
+  };
   const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,submitDraft,cleanupDraft,publicMode,choosePublicMode,
-    review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields},
-    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,single,onSubmitted});
+    review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields,
+      autoCoverName:server&&autoCoverEnabled?activeAutoCover.name:undefined},
+    busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,single,
+    autoCoverReady:server&&autoCoverEnabled,
+    prepareDraft:prepareAutoCoverDraft,
+    onSubmitted});
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
     if(busy)return;
@@ -1040,7 +1088,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
         finally{if(url){URL.revokeObjectURL(url);previewUrls.current.delete(url)}}
       }
       if(!valid())return;
-      if(cover)edit({cover});
+      if(cover){setAutoCoverEnabled(false);edit({cover,autoCover:null})}
       else if(added.length)edit({frames:[...latest.current.frames,...added],fixedGalleryOrder:true});
       setNotice(poster?(cover?'已替换封面，作品截图保持原样':'原封面已保留'):`已添加 ${added.length} 张作品截图`);
       setIssue(errors.length?`未添加 ${errors.length} 个文件，${errors.slice(0,3).join('、')}`:'');
@@ -1093,20 +1141,22 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const coverFrame=D.frames.find(f=>f.id===D.cover?.frameId);
   const coverPhoto=D.cover?.photoId?(D.photos??[]).find(p=>p.id===D.cover?.photoId):undefined;
   const coverAsset=coverFrame?.asset??coverPhoto?.asset??current?.id;
-  const coverVars=buildCoverVariables({
-    title:D.title,
-    author:parts.author,
-    month:parts.month,
-    date:D.date,
-    durationText:durationSummary.totalMinutesText,
-    episodeCount:D.episodes.length,
-    single,
-    people:selectedNames('person'),
-    outfits:selectedNames('outfit'),
-    playstyles:selectedNames('playstyle'),
-    categories:selectedNames('category'),
-    tags:selectedNames('tag'),
-  });
+  const openCoverMaker=()=>{
+    if(busy)return;
+    const hasTyped=D.episodes.some(e=>raw[e.id]?.text?.trim());
+    if(hasTyped){
+      const collected=points.collect();
+      if(!collected)return;
+    }
+    setCoverMakerOpen(true);
+  };
+  const onFrameExtracted=(frameId:string,result:{image:string;originId?:string})=>{
+    const cur=latest.current;
+    const frames=cur.frames.map(f=>f.id===frameId?{...f,image:result.image,...(result.originId?{originId:result.originId}:{})}:f);
+    const cover=cur.cover?.frameId===frameId?{...cur.cover,image:result.image}:cur.cover;
+    latest.current={...cur,frames,cover};
+    edit({frames,cover});
+  };
   function selectEpisode(id:string){
     switchTo(id);
     requestAnimationFrame(()=>document.getElementById('episode-points')?.focus());
@@ -1203,12 +1253,43 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
               single={single} durations={durations}
               onChange={changeWorkTitle} people={selectedNames('person')} outfits={selectedNames('outfit')} playstyles={selectedNames('playstyle')}/>
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
-            <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')?'Telegram 原图':D.cover?'待截帧':'素材预览'):D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
+            <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')?'Telegram 原图':autoCoverEnabled?'后台自动合成':D.cover?'待截帧':'素材预览'):autoCoverEnabled?<>后台合成</>:D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{autoCoverEnabled&&server?`提交后后台自动合成封面 · ${activeAutoCover.name}${coverFrame?`（C位：第 ${number(coverFrame.episode)} 集 ${frameLabel(coverFrame)}）`:''}`:coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button data-paste-target="cover" className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片或聚焦后 Ctrl+V 粘贴</small></span></Button>
-              <Button type="button" className="small" disabled={busy} onClick={()=>setCoverMakerOpen(true)}><Sparkles size={13}/>自动合成封面</Button>
-              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice('已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
-              <CoverMakerModal open={coverMakerOpen} onOpenChange={setCoverMakerOpen} frames={D.frames} currentCover={D.cover} server={server} vars={coverVars}
-                onApply={({dataUrl,name})=>{edit({cover:{id:crypto.randomUUID(),name,image:dataUrl,synthesized:true}});setIssue('');setNotice('已生成并应用自动合成封面（发布时不会重复打水印）。');setCoverMakerOpen(false)}}/>
+              <Button type="button" className="small" disabled={busy} onClick={openCoverMaker}><Sparkles size={13}/>自动合成封面</Button>
+              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice(autoCoverEnabled?'已将该截图设为后台合成时的 C 位主图':'已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
+              {server&&<div className="auto-cover-box">
+                <label className="album-check">
+                  <input type="checkbox" disabled={busy} checked={autoCoverEnabled}
+                    onChange={e=>{setAutoCoverEnabled(e.target.checked);if(e.target.checked){setCoverPresetStore(loadCoverPresetStore());setIssue('');setNotice('已开启后台自动合成封面：无需等待下载截帧，提交后由后台直接截帧合成。')}else{edit({autoCover:null})}}}/>
+                  <span>提交后由后台截帧自动合成封面（免等待下载）</span>
+                </label>
+                {autoCoverEnabled&&<div className="auto-cover-controls">
+                  <select aria-label="后台自动合成封面预设" disabled={busy}
+                    value={autoCoverCustom?'__custom__':autoCoverPresetId}
+                    onChange={e=>{
+                      const val=e.target.value;
+                      if(val==='__custom__')return;
+                      setAutoCoverCustom(null);
+                      setAutoCoverPresetId(val);
+                    }}>
+                    {autoCoverCustom&&<option value="__custom__">自定义：{autoCoverCustom.name}</option>}
+                    {coverPresets.map(p=><option key={p.id} value={p.id}>{p.name}{p.id===coverPresetStore.defaultPresetId?'（默认）':''}</option>)}
+                  </select>
+                  <Button type="button" className="small" variant="ghost" disabled={busy} onClick={openCoverMaker}>调整样式与文字</Button>
+                  <small>后台下载原片并按时间点截帧后，将自动使用无水印截图拼图合成封面（单张截图仍按水印设置打章）；若已标记某帧为「封面」，它将自动作为 C 位主图。</small>
+                </div>}
+              </div>}
+              <CoverMakerModal open={coverMakerOpen} onOpenChange={open=>{setCoverMakerOpen(open);if(!open)setCoverPresetStore(loadCoverPresetStore())}}
+                frames={D.frames} currentCover={D.cover} server={server} vars={coverVars}
+                onFrameExtracted={onFrameExtracted}
+                onSaveAutoCover={(cfg,presetName)=>{
+                  setAutoCoverCustom({config:cfg,name:presetName||'已定制方案'});
+                  setAutoCoverEnabled(true);
+                  setIssue('');
+                  setNotice('已将当前样式设为「后台自动合成封面」，直接提交即可免等待合成。');
+                  setCoverMakerOpen(false);
+                }}
+                onApply={({dataUrl,name})=>{setAutoCoverEnabled(false);edit({cover:{id:crypto.randomUUID(),name,image:dataUrl,synthesized:true},autoCover:null});setIssue('');setNotice('已生成并应用自动合成封面（发布时不会重复打水印）。');setCoverMakerOpen(false)}}/>
               </div></div>
             <label className="album-check"><input type="checkbox" disabled={busy} checked={D.skipWatermark===true}
               onChange={e=>edit({skipWatermark:e.target.checked?true:undefined})}/><span>本作品跳过水印（本次发布不对截图与单图封面盖章）</span></label>

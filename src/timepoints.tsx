@@ -19,6 +19,8 @@ type Options={
   cleanupDraft:(slot:Slot,draftId:string,version:number)=>Promise<void>;
   busy:boolean;formal:boolean;defaults?:number;single:boolean;review:ReviewDetails;
   publicMode:boolean;choosePublicMode:(next:boolean)=>void;
+  autoCoverReady?:boolean;
+  prepareDraft?:(next:Draft)=>Draft;
   onSubmitted:()=>void;
 };
 
@@ -136,7 +138,7 @@ export function useTimepoints(options:Options){
   function validationIssues(next:Draft):string[]{
     const list:string[]=[];
     if(!next.title.trim()||(!single&&next.episodes.some(e=>!e.title.trim())))list.push('请填写作品和分集标题。');
-    if(!next.cover)list.push('请从截图时间点选择封面，或上传海报。');
+    if(!next.cover&&!(options.autoCoverReady&&next.frames.length>0))list.push(options.autoCoverReady?'开启后台自动合成封面后，请至少填写 1 个截图时间点或添加 1 张截图。':'请从截图时间点选择封面，或上传海报。');
     if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))list.push('请填写有效的站点价格。');
     if(options.review.bunnyIssue)list.push(options.review.bunnyIssue);
     return list;
@@ -169,9 +171,10 @@ export function useTimepoints(options:Options){
 
   async function commit(){
     if(lock.current||busy)return;
-    const next=collect();if(!next)return;
-    const problem=readyToSubmit(next);
+    const collected=collect();if(!collected)return;
+    const problem=readyToSubmit(collected);
     if(problem){setIssue(problem);return}
+    const next=options.prepareDraft?options.prepareDraft(collected):collected;
     setPreviewMode(null);
     lock.current=true;setSending(true);
     let saved:{slot:Slot;version:number}|undefined;

@@ -851,6 +851,202 @@ export function resolveAllCoverTexts(config: CoverConfig, vars: CoverVariables):
   };
 }
 
+function drawTypographyOverlay(
+  ctx: CanvasRenderingContext2D,
+  config: CoverConfig,
+  texts: ResolvedCoverTexts,
+  W: number,
+  H: number,
+) {
+  if (config.style === 'none') return;
+  const wScale = W / 1280;
+  const scale = (config.sizeScale / 100) * wScale;
+  const alpha = config.scrim / 100;
+  const topPad = Math.round(28 * wScale);
+  if (texts.topLeft) drawPill(ctx, texts.topLeft, topPad, topPad, false, config.accent, '#111111', null, wScale);
+  if (texts.topRight) drawPill(ctx, texts.topRight, W - topPad, topPad, true, 'rgba(12,14,20,0.78)', '#ffffff', 'rgba(255,255,255,0.24)', wScale);
+
+  const title = texts.mainTitle;
+  const sub = texts.subTitle;
+  if (!title && !sub) return;
+  const maxTextW = W * 0.90;
+  if (config.style === 'stroke') {
+    const grad = ctx.createLinearGradient(0, H * 0.62, 0, H);
+    grad.addColorStop(0, 'rgba(0,0,0,0)');
+    grad.addColorStop(1, `rgba(0,0,0,${(alpha * 0.85).toFixed(2)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, H * 0.60, W, H * 0.40);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    const baseY = H - Math.round(38 * (H / 720));
+    if (title) {
+      const sz = fitFontSize(
+        ctx,
+        title,
+        s => fontSpec(config.font === 'cinema' ? 'heavy' : config.font, s, 900),
+        72 * scale,
+        34 * scale,
+        maxTextW,
+      );
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = Math.max(7, Math.round((sz / 72) * 14));
+      ctx.strokeStyle = '#12131a';
+      ctx.shadowColor = 'rgba(0,0,0,0.88)';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 6;
+      const ty = baseY - (sub ? Math.round(44 * scale) : 4);
+      ctx.strokeText(title, W / 2, ty, maxTextW);
+      const tg = ctx.createLinearGradient(0, ty - sz, 0, ty);
+      tg.addColorStop(0, '#ffffff');
+      tg.addColorStop(1, config.accent);
+      ctx.fillStyle = tg;
+      ctx.fillText(title, W / 2, ty, maxTextW);
+    }
+    if (sub) {
+      ctx.font = `700 ${Math.round(26 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
+      ctx.lineWidth = Math.max(4, Math.round(6 * scale));
+      ctx.strokeStyle = 'rgba(10,12,18,0.92)';
+      ctx.strokeText(sub, W / 2, baseY, maxTextW);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(sub, W / 2, baseY, maxTextW);
+    }
+    ctx.shadowColor = 'transparent';
+  } else if (config.style === 'magazine') {
+    const grad = ctx.createLinearGradient(0, H * 0.48, 0, H);
+    grad.addColorStop(0, 'rgba(8,10,16,0)');
+    grad.addColorStop(0.55, `rgba(8,10,16,${(alpha * 0.68).toFixed(2)})`);
+    grad.addColorStop(1, `rgba(8,10,16,${Math.min(0.95, alpha * 1.18).toFixed(2)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, H * 0.45, W, H * 0.55);
+    const padX = Math.round(46 * wScale);
+    const baseY = H - Math.round(40 * (H / 720));
+    ctx.fillStyle = config.accent;
+    drawRoundedRect(ctx, padX, baseY - Math.round(108 * scale), Math.max(6, Math.round(8 * scale)), Math.round(104 * scale), 4);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const tx = padX + Math.round(24 * scale);
+    const mw = W - tx - padX;
+    if (sub) {
+      ctx.font = `500 ${Math.round(26 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
+      ctx.fillStyle = 'rgba(241,244,249,0.92)';
+      ctx.fillText(sub, tx, baseY, mw);
+    }
+    if (title) {
+      fitFontSize(ctx, title, s => fontSpec(config.font, s, 900), 62 * scale, 30 * scale, mw);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(title, tx, baseY - (sub ? Math.round(46 * scale) : 6), mw);
+    }
+  } else if (config.style === 'cinema') {
+    const rg = ctx.createRadialGradient(W / 2, H / 2, W * 0.12, W / 2, H / 2, W * 0.65);
+    rg.addColorStop(0, `rgba(8,10,16,${(alpha * 0.45).toFixed(2)})`);
+    rg.addColorStop(1, `rgba(8,10,16,${(alpha * 0.82).toFixed(2)})`);
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (title) {
+      fitFontSize(
+        ctx,
+        title,
+        s => fontSpec(config.font === 'heavy' ? 'serif' : config.font, s, 700),
+        66 * scale,
+        32 * scale,
+        maxTextW,
+      );
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(title, W / 2, H * 0.5 - (sub ? Math.round(20 * scale) : 0), maxTextW);
+    }
+    ctx.fillStyle = config.accent;
+    ctx.fillRect(W / 2 - Math.round(70 * scale), H * 0.5 + Math.round(18 * scale), Math.round(140 * scale), 3);
+    if (sub) {
+      ctx.font = `500 ${Math.round(24 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.fillText(sub, W / 2, H * 0.5 + Math.round(52 * scale), maxTextW);
+    }
+  } else if (config.style === 'glass') {
+    const padX = Math.round(34 * wScale);
+    const padY = Math.round(34 * (H / 720));
+    const tFont = fontSpec(config.font, Math.round(44 * scale), 800);
+    const sFont = `500 ${Math.round(22 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
+    ctx.font = tFont;
+    const tw = title ? ctx.measureText(title).width : 0;
+    ctx.font = sFont;
+    const sw = sub ? ctx.measureText(sub).width : 0;
+    const boxW = Math.min(W - padX * 2, Math.max(tw, sw) + Math.round(56 * scale));
+    const boxH = Math.round((title && sub ? 114 : 74) * scale);
+    const bx = padX, by = H - padY - boxH;
+    ctx.save();
+    ctx.fillStyle = `rgba(14,16,24,${Math.max(0.55, alpha).toFixed(2)})`;
+    drawRoundedRect(ctx, bx, by, boxW, boxH, 16);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = config.accent;
+    drawRoundedRect(ctx, bx + 14, by + 18, 5, boxH - 36, 3);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    if (title) {
+      ctx.font = tFont;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(title, bx + 32, by + Math.round(16 * scale), boxW - 48);
+    }
+    if (sub) {
+      ctx.font = sFont;
+      ctx.fillStyle = 'rgba(225,232,244,0.88)';
+      ctx.fillText(sub, bx + 32, by + Math.round((title ? 68 : 24) * scale), boxW - 48);
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Bake transparent PNG overlay(s) (typography, badges, scrim, banner watermark) in the browser
+ * so the server-side Pillow compositor reproduces the exact Chinese typography without Linux fonts.
+ */
+export function bakeCoverOverlayLayers(
+  config: CoverConfig,
+  vars: CoverVariables,
+): {overlayDataUrl?: string; underHeroWatermarkDataUrl?: string} {
+  const ratio = COVER_RATIOS.find(r => r.id === config.ratio) || COVER_RATIOS[0];
+  const W = ratio.w, H = ratio.h;
+  const texts = resolveAllCoverTexts(config, vars);
+  const hasUnderHeroWatermark = !!texts.watermark && !config.watermarkOnTop
+    && (config.layout === 'comic-hero' || config.layout === 'polaroid');
+  const hasTopWatermark = !!texts.watermark && !hasUnderHeroWatermark;
+  const hasTypography = config.style !== 'none'
+    && !!(texts.mainTitle || texts.subTitle || texts.topLeft || texts.topRight);
+
+  let overlayDataUrl: string | undefined;
+  if (hasTopWatermark || hasTypography) {
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      if (hasTopWatermark) drawBannerWatermark(ctx, texts.watermark, W, H, config.watermarkOnTop);
+      if (hasTypography) drawTypographyOverlay(ctx, config, texts, W, H);
+      overlayDataUrl = canvas.toDataURL('image/png');
+    }
+  }
+
+  let underHeroWatermarkDataUrl: string | undefined;
+  if (hasUnderHeroWatermark) {
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      drawBannerWatermark(ctx, texts.watermark, W, H, false);
+      underHeroWatermarkDataUrl = canvas.toDataURL('image/png');
+    }
+  }
+
+  return {overlayDataUrl, underHeroWatermarkDataUrl};
+}
+
 export function renderCoverCanvas(
   canvas: HTMLCanvasElement,
   chosen: RenderShot[],
@@ -917,150 +1113,7 @@ export function renderCoverCanvas(
     layoutInfo = {summary: `斜切动感分屏（${n} 张）`, used: n};
   }
 
-  if (config.style !== 'none') {
-    const wScale = W / 1280;
-    const scale = (config.sizeScale / 100) * wScale;
-    const alpha = config.scrim / 100;
-    const topPad = Math.round(28 * wScale);
-    if (texts.topLeft) drawPill(ctx, texts.topLeft, topPad, topPad, false, config.accent, '#111111', null, wScale);
-    if (texts.topRight) drawPill(ctx, texts.topRight, W - topPad, topPad, true, 'rgba(12,14,20,0.78)', '#ffffff', 'rgba(255,255,255,0.24)', wScale);
-
-    const title = texts.mainTitle;
-    const sub = texts.subTitle;
-    if (title || sub) {
-      const maxTextW = W * 0.90;
-      if (config.style === 'stroke') {
-        const grad = ctx.createLinearGradient(0, H * 0.62, 0, H);
-        grad.addColorStop(0, 'rgba(0,0,0,0)');
-        grad.addColorStop(1, `rgba(0,0,0,${(alpha * 0.85).toFixed(2)})`);
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, H * 0.60, W, H * 0.40);
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'alphabetic';
-        const baseY = H - Math.round(38 * (H / 720));
-        if (title) {
-          const sz = fitFontSize(
-            ctx,
-            title,
-            s => fontSpec(config.font === 'cinema' ? 'heavy' : config.font, s, 900),
-            72 * scale,
-            34 * scale,
-            maxTextW,
-          );
-          ctx.lineJoin = 'round';
-          ctx.lineWidth = Math.max(7, Math.round((sz / 72) * 14));
-          ctx.strokeStyle = '#12131a';
-          ctx.shadowColor = 'rgba(0,0,0,0.88)';
-          ctx.shadowBlur = 18;
-          ctx.shadowOffsetY = 6;
-          const ty = baseY - (sub ? Math.round(44 * scale) : 4);
-          ctx.strokeText(title, W / 2, ty, maxTextW);
-          const tg = ctx.createLinearGradient(0, ty - sz, 0, ty);
-          tg.addColorStop(0, '#ffffff');
-          tg.addColorStop(1, config.accent);
-          ctx.fillStyle = tg;
-          ctx.fillText(title, W / 2, ty, maxTextW);
-        }
-        if (sub) {
-          ctx.font = `700 ${Math.round(26 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
-          ctx.lineWidth = Math.max(4, Math.round(6 * scale));
-          ctx.strokeStyle = 'rgba(10,12,18,0.92)';
-          ctx.strokeText(sub, W / 2, baseY, maxTextW);
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(sub, W / 2, baseY, maxTextW);
-        }
-        ctx.shadowColor = 'transparent';
-      } else if (config.style === 'magazine') {
-        const grad = ctx.createLinearGradient(0, H * 0.48, 0, H);
-        grad.addColorStop(0, 'rgba(8,10,16,0)');
-        grad.addColorStop(0.55, `rgba(8,10,16,${(alpha * 0.68).toFixed(2)})`);
-        grad.addColorStop(1, `rgba(8,10,16,${Math.min(0.95, alpha * 1.18).toFixed(2)})`);
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, H * 0.45, W, H * 0.55);
-        const padX = Math.round(46 * wScale);
-        const baseY = H - Math.round(40 * (H / 720));
-        ctx.fillStyle = config.accent;
-        drawRoundedRect(ctx, padX, baseY - Math.round(108 * scale), Math.max(6, Math.round(8 * scale)), Math.round(104 * scale), 4);
-        ctx.fill();
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'alphabetic';
-        const tx = padX + Math.round(24 * scale);
-        const mw = W - tx - padX;
-        if (sub) {
-          ctx.font = `500 ${Math.round(26 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
-          ctx.fillStyle = 'rgba(241,244,249,0.92)';
-          ctx.fillText(sub, tx, baseY, mw);
-        }
-        if (title) {
-          fitFontSize(ctx, title, s => fontSpec(config.font, s, 900), 62 * scale, 30 * scale, mw);
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(title, tx, baseY - (sub ? Math.round(46 * scale) : 6), mw);
-        }
-      } else if (config.style === 'cinema') {
-        const rg = ctx.createRadialGradient(W / 2, H / 2, W * 0.12, W / 2, H / 2, W * 0.65);
-        rg.addColorStop(0, `rgba(8,10,16,${(alpha * 0.45).toFixed(2)})`);
-        rg.addColorStop(1, `rgba(8,10,16,${(alpha * 0.82).toFixed(2)})`);
-        ctx.fillStyle = rg;
-        ctx.fillRect(0, 0, W, H);
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        if (title) {
-          fitFontSize(
-            ctx,
-            title,
-            s => fontSpec(config.font === 'heavy' ? 'serif' : config.font, s, 700),
-            66 * scale,
-            32 * scale,
-            maxTextW,
-          );
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(title, W / 2, H * 0.5 - (sub ? Math.round(20 * scale) : 0), maxTextW);
-        }
-        ctx.fillStyle = config.accent;
-        ctx.fillRect(W / 2 - Math.round(70 * scale), H * 0.5 + Math.round(18 * scale), Math.round(140 * scale), 3);
-        if (sub) {
-          ctx.font = `500 ${Math.round(24 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
-          ctx.fillStyle = 'rgba(255,255,255,0.92)';
-          ctx.fillText(sub, W / 2, H * 0.5 + Math.round(52 * scale), maxTextW);
-        }
-      } else if (config.style === 'glass') {
-        const padX = Math.round(34 * wScale);
-        const padY = Math.round(34 * (H / 720));
-        const tFont = fontSpec(config.font, Math.round(44 * scale), 800);
-        const sFont = `500 ${Math.round(22 * scale)}px "Microsoft YaHei UI","PingFang SC",sans-serif`;
-        ctx.font = tFont;
-        const tw = title ? ctx.measureText(title).width : 0;
-        ctx.font = sFont;
-        const sw = sub ? ctx.measureText(sub).width : 0;
-        const boxW = Math.min(W - padX * 2, Math.max(tw, sw) + Math.round(56 * scale));
-        const boxH = Math.round((title && sub ? 114 : 74) * scale);
-        const bx = padX, by = H - padY - boxH;
-        ctx.save();
-        ctx.fillStyle = `rgba(14,16,24,${Math.max(0.55, alpha).toFixed(2)})`;
-        drawRoundedRect(ctx, bx, by, boxW, boxH, 16);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.22)';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-        ctx.fillStyle = config.accent;
-        drawRoundedRect(ctx, bx + 14, by + 18, 5, boxH - 36, 3);
-        ctx.fill();
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'top';
-        if (title) {
-          ctx.font = tFont;
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(title, bx + 32, by + Math.round(16 * scale), boxW - 48);
-        }
-        if (sub) {
-          ctx.font = sFont;
-          ctx.fillStyle = 'rgba(225,232,244,0.88)';
-          ctx.fillText(sub, bx + 32, by + Math.round((title ? 68 : 24) * scale), boxW - 48);
-        }
-        ctx.restore();
-      }
-    }
-  }
+  drawTypographyOverlay(ctx, config, texts, W, H);
 
   return {...layoutInfo, texts};
 }

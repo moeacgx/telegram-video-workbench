@@ -269,7 +269,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
                                   lambda: effective(settings, services.read(), 'api', directory=''), record_frame, files=files)
         app.add_event_handler('startup', preparation.start)
         app.add_event_handler('shutdown', preparation.shutdown)
-    app.include_router(publish_router(active, db, require_operator, preparation=preparation,
+    app.include_router(publish_router(active, db, require_operator, preparation=preparation, files=files,
                                      load_originals=lambda conn, draft: originals_for(conn, draft, sources=source_index)))
     app.include_router(login_router(db, on_saved=lambda: topics.clear() if topics is not None else None,
                                      authorize_owner=gate.session_owner, owner_valid=gate.session_active,

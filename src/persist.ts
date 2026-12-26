@@ -97,7 +97,15 @@ export async function withAttachments(draft:Draft):Promise<Draft>{
   }
   const photos=[];
   for(const photo of draft.photos??[])photos.push({...photo,image:photo.image?await uploadImage(photo.image):''});
-  return {...draft,frames,cover,...(draft.photos?{photos}:{})};
+  let autoCover=draft.autoCover;
+  if(autoCover){
+    autoCover={
+      ...autoCover,
+      ...(autoCover.overlayUrl?{overlayUrl:await uploadImage(autoCover.overlayUrl)}:{}),
+      ...(autoCover.underHeroWatermarkUrl?{underHeroWatermarkUrl:await uploadImage(autoCover.underHeroWatermarkUrl)}:{}),
+    };
+  }
+  return {...draft,frames,cover,...(draft.photos?{photos}:{}),...(autoCover!==undefined?{autoCover}:{})};
 }
 
 /** 视频草稿只保留被 photo frames 或封面实际引用的 Telegram 图片，避免未使用图片被提交。 */
