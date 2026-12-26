@@ -30,6 +30,7 @@ import {FieldRulesPage} from './pages/field-rules';
 import {ConnectionsPage,TelegramConnectionsPage} from './pages/connections';
 import {OperationsPage} from './pages/operations';
 import {WatermarkSettingsPage} from './pages/watermark-settings';
+import {EpisodeCoverPolicyCard} from './episode-cover-policy';
 import type {AssetFilter,DraftTarget as Target,IntakeStatus,Mode,ServerAsset,ServerSource,Slot,TopicFetchStatus} from './persist';
 import {ImageSettings,SharedImageSettings,WorkRoutes,loadSettings,summarizeDestination} from './routes';
 import type {Overrides} from './routes';
@@ -576,6 +577,7 @@ function App(){
       'settings/media':<div className="route-form service-connections-page">
         <div className="actions"><a href="#/settings/site">憋佬仔</a><a href="#/settings/stream">Bunny Stream</a><a href="#/settings/r2">Cloudflare R2 连接</a><a href="#/settings/watermark">水印设计</a></div>
         <SharedImageSettings onRead={acceptSharedSettings}/>
+        <EpisodeCoverPolicyCard/>
       </div>,
       'settings/watermark':<WatermarkSettingsPage/>,
       'settings/fields':<FieldRulesPage><a href="#/settings/media">封面与截图去向</a></FieldRulesPage>,
@@ -974,7 +976,12 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const [coverMakerOpen,setCoverMakerOpen]=useState(false);
   const [coverPresetStore,setCoverPresetStore]=useState<CoverPresetStore>(()=>loadCoverPresetStore());
   const coverPresets=useMemo(()=>allCoverPresets(coverPresetStore),[coverPresetStore]);
-  const [autoCoverEnabled,setAutoCoverEnabled]=useState<boolean>(()=>Boolean(D.autoCover));
+  const [autoCoverEnabled,setAutoCoverEnabled]=useState<boolean>(()=>{
+    if(!server)return false;
+    if(D.autoCover)return true;
+    if(D.cover&&!D.cover.frameId)return false;
+    return coverPresetStore.autoCoverByDefault;
+  });
   const [autoCoverPresetId,setAutoCoverPresetId]=useState<string>(()=>coverPresetStore.defaultPresetId);
   const [autoCoverCustom,setAutoCoverCustom]=useState<{config:CoverConfig;name:string}|null>(null);
   const [dropZone,setDropZone]=useState('');
@@ -989,6 +996,9 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     const found=coverPresets.find(p=>p.id===autoCoverPresetId)??coverPresets[0];
     return {config:found.config,name:found.name};
   },[autoCoverCustom,coverPresets,autoCoverPresetId]);
+  const hasPendingRawPoints=D.episodes.some(e=>Boolean(raw[e.id]?.text?.trim()));
+  const hasTimepoints=D.frames.some(f=>f.source!=='upload'&&f.source!=='photo')||hasPendingRawPoints;
+  const autoCoverActive=server&&autoCoverEnabled&&(D.frames.length>0||hasPendingRawPoints);
   const coverVars=buildCoverVariables({
     title:D.title,
     author:parts.author,
@@ -1004,7 +1014,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     tags:selectedNames('tag'),
   });
   const prepareAutoCoverDraft=(next:Draft):Draft=>{
-    if(!server||!autoCoverEnabled){
+    if(!server||!autoCoverEnabled||!next.frames.length){
       return next.autoCover?{...next,autoCover:null}:next;
     }
     const cfg=activeAutoCover.config;
@@ -1025,7 +1035,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   };
   const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,submitDraft,cleanupDraft,publicMode,choosePublicMode,
     review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields,
-      autoCoverName:server&&autoCoverEnabled?activeAutoCover.name:undefined},
+      autoCoverName:autoCoverActive?activeAutoCover.name:undefined},
     busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,single,
     autoCoverReady:server&&autoCoverEnabled,
     prepareDraft:prepareAutoCoverDraft,
@@ -1048,7 +1058,8 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     const nextPhotos=photos.some(photo=>photo.id===f.photoId)
       ?photos:[...photos,{id:f.photoId,asset:f.asset,image:f.image,name:f.name}];
     const frames=D.frames.filter(item=>item.id!==f.id);
-    edit({frames,photos:nextPhotos,cover:{
+    setAutoCoverEnabled(false);
+    edit({frames,photos:nextPhotos,autoCover:null,cover:{
       id:f.photoId,photoId:f.photoId,image:f.image,
       name:(f.name||cardOf(f.asset).title||'图片').slice(0,300),
     }});
@@ -1253,31 +1264,39 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
               single={single} durations={durations}
               onChange={changeWorkTitle} people={selectedNames('person')} outfits={selectedNames('outfit')} playstyles={selectedNames('playstyle')}/>
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
-            <div className="postcard"><div className="poster-art">{D.cover?.image?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')?'Telegram 原图':autoCoverEnabled?'后台自动合成':D.cover?'待截帧':'素材预览'):autoCoverEnabled?<>后台合成</>:D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{autoCoverEnabled&&server?`提交后后台自动合成封面 · ${activeAutoCover.name}${coverFrame?`（C位：第 ${number(coverFrame.episode)} 集 ${frameLabel(coverFrame)}）`:''}`:coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
+            <div className="postcard"><div className="poster-art">{D.cover?.image&&!autoCoverActive?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')&&!autoCoverActive?'Telegram 原图':autoCoverActive?'后台自动合成':D.cover?'待截帧':'素材预览'):autoCoverActive?<>后台合成</>:D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{autoCoverActive?`自动合成封面 · ${activeAutoCover.name}${coverFrame?`（C位：第 ${number(coverFrame.episode)} 集 ${frameLabel(coverFrame)}）`:''}`:coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button data-paste-target="cover" className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片或聚焦后 Ctrl+V 粘贴</small></span></Button>
               <Button type="button" className="small" disabled={busy} onClick={openCoverMaker}><Sparkles size={13}/>自动合成封面</Button>
-              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice(autoCoverEnabled?'已将该截图设为后台合成时的 C 位主图':'已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}</div>
-              {server&&<div className="auto-cover-box">
-                <label className="album-check">
-                  <input type="checkbox" disabled={busy} checked={autoCoverEnabled}
-                    onChange={e=>{setAutoCoverEnabled(e.target.checked);if(e.target.checked){setCoverPresetStore(loadCoverPresetStore());setIssue('');setNotice('已开启后台自动合成封面：无需等待下载截帧，提交后由后台直接截帧合成。')}else{edit({autoCover:null})}}}/>
-                  <span>提交后由后台截帧自动合成封面（免等待下载）</span>
-                </label>
-                {autoCoverEnabled&&<div className="auto-cover-controls">
-                  <select aria-label="后台自动合成封面预设" disabled={busy}
+              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice(autoCoverActive?'已将该截图设为自动合成封面时的 C 位主图':'已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}
+              {server&&!autoCoverEnabled&&(D.frames.length>0||hasPendingRawPoints)&&<Button type="button" className="small" variant="ghost" disabled={busy} onClick={()=>{setCoverPresetStore(loadCoverPresetStore());setAutoCoverEnabled(true);setIssue('');setNotice('已恢复后台自动合成封面：提交后将按所选预设自动拼图合成封面。')}}>恢复后台自动合成</Button>}</div>
+              {autoCoverActive&&<div className="auto-cover-box">
+                <div className="auto-cover-controls">
+                  <select aria-label="自动合成封面预设" disabled={busy}
                     value={autoCoverCustom?'__custom__':autoCoverPresetId}
                     onChange={e=>{
                       const val=e.target.value;
+                      if(val==='__off__'){
+                        setAutoCoverEnabled(false);
+                        if(!D.cover&&D.frames.length>0){
+                          const first=D.frames[0];
+                          edit({autoCover:null,cover:{frameId:first.id,image:first.image,name:`第 ${number(first.episode)} 集 · ${frameLabel(first)}`.slice(0,300)}});
+                        }else{
+                          edit({autoCover:null});
+                        }
+                        setNotice('已关闭本作品自动合成封面，将直接使用所选单图或海报作为封面。');
+                        return;
+                      }
                       if(val==='__custom__')return;
                       setAutoCoverCustom(null);
                       setAutoCoverPresetId(val);
                     }}>
                     {autoCoverCustom&&<option value="__custom__">自定义：{autoCoverCustom.name}</option>}
                     {coverPresets.map(p=><option key={p.id} value={p.id}>{p.name}{p.id===coverPresetStore.defaultPresetId?'（默认）':''}</option>)}
+                    <option value="__off__">不用自动合成（改用单图封面）</option>
                   </select>
                   <Button type="button" className="small" variant="ghost" disabled={busy} onClick={openCoverMaker}>调整样式与文字</Button>
-                  <small>后台下载原片并按时间点截帧后，将自动使用无水印截图拼图合成封面（单张截图仍按水印设置打章）；若已标记某帧为「封面」，它将自动作为 C 位主图。</small>
-                </div>}
+                  <small>{hasTimepoints?'提交后后台自动按时间点截帧放入作品截图，并连同已有截图一并拼图合成封面；未填时间点的分集不走服务器截帧。':'当前未填时间点，不走服务器截帧；提交后将直接用已上传截图合成封面（或切回单图封面 / 手传海报）。'}</small>
+                </div>
               </div>}
               <CoverMakerModal open={coverMakerOpen} onOpenChange={open=>{setCoverMakerOpen(open);if(!open)setCoverPresetStore(loadCoverPresetStore())}}
                 frames={D.frames} currentCover={D.cover} server={server} vars={coverVars}

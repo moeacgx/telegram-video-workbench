@@ -40,6 +40,7 @@ export type CoverPreset = {
 
 export type CoverPresetStore = {
   defaultPresetId: string;
+  autoCoverByDefault: boolean;
   customPresets: CoverPreset[];
 };
 
@@ -344,7 +345,11 @@ export function allCoverPresets(store: CoverPresetStore): CoverPreset[] {
 }
 
 export function loadCoverPresetStore(storage: StorageLike | null = defaultStorage()): CoverPresetStore {
-  const fallback: CoverPresetStore = {defaultPresetId: BUILTIN_COVER_PRESETS[0].id, customPresets: []};
+  const fallback: CoverPresetStore = {
+    defaultPresetId: BUILTIN_COVER_PRESETS[0].id,
+    autoCoverByDefault: true,
+    customPresets: [],
+  };
   if (!storage) return fallback;
   try {
     const parsed = JSON.parse(storage.getItem(COVER_PRESET_STORAGE_KEY) || 'null');
@@ -367,7 +372,8 @@ export function loadCoverPresetStore(storage: StorageLike | null = defaultStorag
     const defaultPresetId = typeof parsed.defaultPresetId === 'string' && allIds.has(parsed.defaultPresetId)
       ? parsed.defaultPresetId
       : BUILTIN_COVER_PRESETS[0].id;
-    return {defaultPresetId, customPresets};
+    const autoCoverByDefault = typeof parsed.autoCoverByDefault === 'boolean' ? parsed.autoCoverByDefault : true;
+    return {defaultPresetId, autoCoverByDefault, customPresets};
   } catch {
     return fallback;
   }
@@ -410,7 +416,7 @@ export function deleteCoverPreset(
 ): CoverPresetStore {
   const customPresets = store.customPresets.filter(p => p.id !== presetId);
   const defaultPresetId = store.defaultPresetId === presetId ? BUILTIN_COVER_PRESETS[0].id : store.defaultPresetId;
-  const next: CoverPresetStore = {defaultPresetId, customPresets};
+  const next: CoverPresetStore = {...store, defaultPresetId, customPresets};
   persistCoverPresetStore(next, storage);
   return next;
 }
@@ -423,6 +429,16 @@ export function setDefaultCoverPreset(
   const exists = allCoverPresets(store).some(p => p.id === presetId);
   if (!exists) return store;
   const next: CoverPresetStore = {...store, defaultPresetId: presetId};
+  persistCoverPresetStore(next, storage);
+  return next;
+}
+
+export function setAutoCoverByDefault(
+  store: CoverPresetStore,
+  enabled: boolean,
+  storage: StorageLike | null = defaultStorage(),
+): CoverPresetStore {
+  const next: CoverPresetStore = {...store, autoCoverByDefault: enabled};
   persistCoverPresetStore(next, storage);
   return next;
 }

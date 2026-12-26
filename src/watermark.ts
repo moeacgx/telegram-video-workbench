@@ -5,6 +5,7 @@ export type WatermarkFont = 'serif' | 'heavy' | 'italic' | 'brush';
 export type WatermarkMode = 'corner' | 'banner' | 'tile' | 'dual';
 export type WatermarkAnchor = 'tl' | 'tc' | 'tr' | 'ml' | 'mc' | 'mr' | 'bl' | 'bc' | 'br';
 export type WatermarkSceneKey = 'album' | 'shot';
+export type EpisodeCoverPolicy = 'collection' | 'first_shot';
 
 export type WatermarkStyle = {
   kind: WatermarkKind;
@@ -38,6 +39,7 @@ export type WatermarkConfig = {
   album: WatermarkSceneConfig;
   shot: WatermarkSceneConfig;
   singleCoverUsesShot: boolean;
+  episodeCoverPolicy: EpisodeCoverPolicy;
   presets: WatermarkPreset[];
 };
 
@@ -114,6 +116,7 @@ export function defaultWatermarkConfig(): WatermarkConfig {
     album: {enabled: false, ...BUILTIN_WATERMARK_PRESETS[0].config},
     shot: {enabled: false, ...BUILTIN_WATERMARK_PRESETS[1].config},
     singleCoverUsesShot: true,
+    episodeCoverPolicy: 'collection',
     presets: [],
   };
 }
@@ -338,7 +341,15 @@ async function apiDetail(res: Response): Promise<string> {
 export async function readWatermarkSettings(): Promise<WatermarkSettingsResponse> {
   const res = await fetch('/api/watermark/settings', {cache: 'no-store'});
   if (!res.ok) throw Error(await apiDetail(res));
-  return res.json();
+  const data = (await res.json()) as WatermarkSettingsResponse;
+  return {
+    revision: data.revision,
+    config: {
+      ...defaultWatermarkConfig(),
+      ...data.config,
+      episodeCoverPolicy: data.config?.episodeCoverPolicy === 'first_shot' ? 'first_shot' : 'collection',
+    },
+  };
 }
 
 export async function saveWatermarkSettings(payload: {

@@ -6,6 +6,7 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from ..publish_jobs import StepKey
+from ..publish_jobs.snapshot import episode_cover_urls
 from ..publish_jobs.service import SITE_PREFLIGHT_CONTRACT, SITE_WRITE_PHASES, request_digest
 from ..publish_media import MediaResult
 from ..publish_media._common import encode_webp
@@ -110,12 +111,15 @@ class VideoPublication:
         # 公开使用已保存的图片地址，避免再次上传。批准只对当前冻结版本生效。
         evidence = self.jobs.publish_payload(claim)
         urls = [image['url'] for image in evidence['images']]
+        episode_covers = episode_cover_urls(snapshot, urls[0], urls[1:])
         payload = {'sourceKey': snapshot.source_key, 'sourceName': 'telegram-video-workbench',
                    'title': snapshot.title, 'description': snapshot.note, 'isDraft': False,
                    'permission': snapshot.permission, 'coverUrl': urls[0], 'screenshots': urls[1:],
-                   'episodesMode': 'merge', 'episodes': [
-                       {'episodeNumber': ep.number, 'sourceEpisodeKey': str(ep.episode_id), 'title': ep.title,
-                        'bunnyVideoId': videos[str(ep.episode_id)], 'status': 'published'} for ep in snapshot.episodes],
+                   'episodesMode': 'merge', 'episodes': [{
+                       'episodeNumber': ep.number, 'sourceEpisodeKey': str(ep.episode_id), 'title': ep.title,
+                       'bunnyVideoId': videos[str(ep.episode_id)], 'status': 'published',
+                       **({'coverUrl': episode_covers[str(ep.episode_id)]} if str(ep.episode_id) in episode_covers else {}),
+                   } for ep in snapshot.episodes],
                    **snapshot.site_metadata}
         result = self._post(snapshot, claim, payload, [], save)
         self._validate_result(result, snapshot, 'published', videos, draft)
