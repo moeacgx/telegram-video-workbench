@@ -34,7 +34,8 @@ class PublishMedia:
         return self.r2
 
     def run(self, snapshot: FrozenSnapshot, claim: Claim, save: Checkpoint, *, file: BinaryIO | None = None,
-            source_receipt: Receipt | None = None, upload_receipt: Receipt | None = None) -> MediaResult:
+            source_receipt: Receipt | None = None, upload_receipt: Receipt | None = None,
+            stamp_bytes: bytes | None = None) -> MediaResult:
         """文件由调用方按原片版本或附件 ID 打开，须可定位且在调用期间保持不可变。
 
         save 同步保存检查点，可由调用方同时续租。回写状态时，succeeded 用 complete，
@@ -46,7 +47,7 @@ class PublishMedia:
             raise ValueError('媒体领取凭据与发布快照不匹配')
         kind, subject = claim.step.kind, claim.step.subject
         if kind == 'image':
-            return self._image(snapshot, claim, save, file)
+            return self._image(snapshot, claim, save, file, stamp_bytes=stamp_bytes)
         if kind not in ('bunny_upload', 'bunny_ready', 'r2_original'):
             raise ValueError('发布媒体适配器不支持该步骤')
         episode = next((e for e in snapshot.episodes if str(e.episode_id) == subject), None)
@@ -79,7 +80,7 @@ class PublishMedia:
         return self._storage(snapshot,claim,save).store(claim, save, snapshot.download_bucket, episode.object_key, info, file,
                              allow_completion=claim.checkpoint.get('completion_requested') is True)
 
-    def _image(self, snapshot, claim, save, file):
+    def _image(self, snapshot, claim, save, file, *, stamp_bytes: bytes | None = None):
         image = next((image for image in (snapshot.cover, *snapshot.gallery) if image.step_subject == claim.step.subject), None)
         if image is None:
             raise ValueError('发布快照中找不到该图片')
@@ -95,7 +96,7 @@ class PublishMedia:
                 return MediaResult.success(attachment_id=str(image.attachment_id), checksum=sha256(raw).hexdigest())
             if image.webp_quality:
                 try:
-                    raw = encode_webp(raw, image.webp_quality)
+                    raw = encode_webp(raw, image.webp_quality, watermark=image.watermark, stamp_bytes=stamp_bytes)
                 except ValueError as exc:
                     return MediaResult('retry', reason=str(exc))
             elif source_type != content_type:

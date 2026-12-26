@@ -232,6 +232,7 @@ export function AlbumEditor({draft:D,formal,busy:saving,notice,issue,cardOf,edit
           <label>定时公开<input type="datetime-local" value={schedule} disabled={locked} onChange={event=>edit({publishedAt:isoFromLocal(event.target.value)})}/></label>
           <small>留空表示立即公开；提交时按本机时区转为带时区的 ISO 时间。保存为站点草稿时不提交定时公开时间。</small>
           <label className="album-check"><input type="checkbox" disabled={locked} checked={D.forceNoindex===true} onChange={event=>edit({forceNoindex:event.target.checked?true:undefined})}/><span>禁止搜索引擎索引（forceNoindex）</span></label>
+          <label className="album-check"><input type="checkbox" disabled={locked} checked={D.skipWatermark===true} onChange={event=>edit({skipWatermark:event.target.checked?true:undefined})}/><span>本相册跳过水印（本次发布原图直出，不打画册水印）</span></label>
         </section>
         <section className="album-people-panel">
           <div className="section-title"><SlidersHorizontal size={15}/><h2>博主</h2><small>已选 {personIds.length} 位 · 至少 1 位</small></div>

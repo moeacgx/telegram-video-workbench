@@ -64,6 +64,18 @@ class Storage(FrozenModel):
     grant_id: UUID | None = None
 
 
+class FrozenWatermark(FrozenModel):
+    stamp_attachment_id: UUID
+    stamp_sha256: Checksum
+    mode: Literal['corner', 'banner', 'tile', 'dual']
+    anchor: Literal['tl', 'tc', 'tr', 'ml', 'mc', 'mr', 'bl', 'bc', 'br'] = 'br'
+    size: int = Field(strict=True, ge=10, le=95)
+    opacity: int = Field(strict=True, ge=5, le=100)
+    angle: int = Field(strict=True, ge=-45, le=45)
+    margin: int = Field(strict=True, ge=0, le=25)
+    density: int = Field(strict=True, ge=2, le=5)
+
+
 class Settings(FrozenModel):
     route_set_id: UUID | None = None
     storage: Storage | None = None
@@ -79,6 +91,9 @@ class Settings(FrozenModel):
     cover: Route = Field(default_factory=lambda: Route(mode='site', path=''))
     shots: Route = Field(default_factory=lambda: Route(mode='site', path=''))
     image_defaults_revision: int | None = None
+    album_watermark: FrozenWatermark | None = None
+    shot_watermark: FrozenWatermark | None = None
+    single_cover_uses_shot_watermark: bool = True
 
 
 class FrozenEpisode(FrozenModel):
@@ -114,6 +129,7 @@ class FrozenImage(FrozenModel):
     domain: str | None = None
     object_key: str | None = None
     url: str | None = None
+    watermark: FrozenWatermark | None = None
 
     @property
     def step_subject(self) -> str:
@@ -307,19 +323,21 @@ def r2_bucket(value: str | None) -> str | None:
 def _image(*, role: Literal['cover', 'shot'], image_id: UUID, attachment: str, route: Route, work_id: UUID,
            root: str, settings: Settings, frame: Frame | None = None, position: int | None = None,
            name: str | None = None, original: Original | None = None,
-           origin: FrameOrigin | None = None) -> FrozenImage:
+           origin: FrameOrigin | None = None, watermark: FrozenWatermark | None = None) -> FrozenImage:
     att_id = attachment_id(attachment)
     extension = attachment.rsplit('.', 1)[1]
     episode_id = frame.episode if frame else None
     info = dict(role=role, image_id=image_id, attachment_id=att_id, extension=extension, position=position, name=name,
                 frame_id=frame.id if frame else None, episode_id=episode_id, asset_id=frame.asset if frame else None,
-                ms=frame.ms if frame else None, origin=origin, mode=route.mode, path_template=route.path)
+                ms=frame.ms if frame else None, origin=origin, mode=route.mode, path_template=route.path,
+                watermark=watermark)
     if settings.download_bucket is None:
         # 同一作品的封面和截图放在同一个目录；封面固定 cover.webp，截图带内容版本避免覆盖旧图。
         follow = route.directory == 'work' or (route.quality is None and route.mode == 'site' and not route.path)
         prefix = image_directory(route, work_id, root, episode_id, follow_work=follow)
         quality = route.quality or 82
-        revision = sha256(f'{att_id}:{quality}:webp-2'.encode()).hexdigest()[:20]
+        wm_part = f':{sha256(watermark.model_dump_json().encode()).hexdigest()[:12]}' if watermark is not None else ''
+        revision = sha256(f'{att_id}:{quality}:webp-2{wm_part}'.encode()).hexdigest()[:20]
         name = 'cover.webp' if role == 'cover' else f'shot-{image_id}-{revision}.webp'
         info.update(extension='webp', webp_quality=quality, upload_directory=prefix, upload_name=name,
                     directory='work' if follow else 'custom')
@@ -421,9 +439,16 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
                     raise ValueError('截图来源素材缺少已登记的版本。')
                 if original is not None:
                     known[frame.asset] = original.pinned_by(origin)
+            if draft.skipWatermark:
+                img_watermark = None
+            elif role == 'cover':
+                synthesized = bool(draft.cover and draft.cover.synthesized)
+                img_watermark = None if synthesized else (settings.shot_watermark if settings.single_cover_uses_shot_watermark else None)
+            else:
+                img_watermark = settings.shot_watermark
             yield _image(role=role, image_id=image_id, attachment=attachment, route=route, work_id=draft.id,
                          root=root, settings=settings, frame=frame, position=position, name=name,
-                         original=original, origin=origin), None
+                         original=original, origin=origin, watermark=img_watermark), None
         except ValueError as exc:
             yield None, {'id': 'cover' if role == 'cover' else str(image_id), 'imageId': str(image_id),
                          'position': position, 'mode': route.mode, 'blocker': str(exc)}
@@ -464,7 +489,9 @@ def resolve_album_images(draft: Draft, settings: Settings):
             prefix = (fixed_directory(root) if follow
                       else fixed_directory(image_directory(route, draft.id, root, None, follow_work=False)))
             quality = route.quality or 82
-            revision = sha256(f'{att_id}:{quality}:webp-2'.encode()).hexdigest()[:20]
+            img_watermark = None if draft.skipWatermark else settings.album_watermark
+            wm_part = f':{sha256(img_watermark.model_dump_json().encode()).hexdigest()[:12]}' if img_watermark is not None else ''
+            revision = sha256(f'{att_id}:{quality}:webp-2{wm_part}'.encode()).hexdigest()[:20]
             if role == 'cover':
                 upload_directory = f'{prefix}/c-{revision[:8]}'
                 upload_name = 'cover.webp'
@@ -480,7 +507,7 @@ def resolve_album_images(draft: Draft, settings: Settings):
                               directory='work' if follow else 'custom', path_template=route.path,
                               webp_quality=quality, upload_directory=upload_directory, upload_name=upload_name,
                               bucket=bucket, domain=domain, object_key=key, url=url, storage=target,
-                              asset_id=photo.asset), None
+                              asset_id=photo.asset, watermark=img_watermark), None
         except ValueError as exc:
             yield None, {'id': 'cover' if index == cover_index else str(photo.id), 'imageId': str(photo.id),
                          'position': None if role == 'cover' else index + 1, 'mode': route.mode,
