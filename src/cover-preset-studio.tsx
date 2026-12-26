@@ -10,6 +10,7 @@ import {
   COVER_RATIOS,
   COVER_TEXT_STYLES,
   COVER_VARIABLES,
+  COVER_WATERMARK_COLORS,
   deleteCoverPreset,
   loadCoverPresetStore,
   MAX_COVER_SHOTS,
@@ -438,7 +439,7 @@ export function CoverPresetStudio() {
         </section>
 
         <section className="cover-maker-section">
-          <h3>文字样式、字体与变量文案</h3>
+          <h3>标题、角标与变量文案</h3>
           <div className="cover-maker-chips">
             {COVER_TEXT_STYLES.map(item => (
               <Button key={item.id} type="button" className="small" aria-pressed={config.style === item.id}
@@ -511,21 +512,10 @@ export function CoverPresetStudio() {
               {config.topRight.includes('{') && <small className="cover-maker-var-preview">预览：{resolvedTexts.topRight || '（空）'}</small>}
             </label>
           </div>
-          <label>可选横幅水印（留空不显示）
-            <input ref={el => { fieldRefs.current.watermark = el; }} type="text" value={config.watermark}
-              placeholder="例如：WWW.BIELAOZAI.TV"
-              onFocus={() => setActiveField('watermark')}
-              onChange={e => updateConfig('watermark', e.target.value)}/>
-          </label>
-          <label className="cover-maker-check">
-            <input type="checkbox" checked={config.watermarkOnTop}
-              onChange={e => updateConfig('watermarkOnTop', e.target.checked)}/>
-            <span>水印置顶显示（放在 C 位主图最前面，不被遮挡）</span>
-          </label>
         </section>
 
         <section className="cover-maker-section">
-          <h3>细节微调</h3>
+          <h3>画面与标题微调</h3>
           <div className="cover-maker-sliders">
             <label><span>间距 / 边框 <b>{config.gap}px</b></span>
               <input type="range" min={0} max={28} value={config.gap} onChange={e => updateConfig('gap', Number(e.target.value))}/>
@@ -536,8 +526,60 @@ export function CoverPresetStudio() {
             <label><span>底部压暗 <b>{config.scrim}%</b></span>
               <input type="range" min={0} max={95} value={config.scrim} onChange={e => updateConfig('scrim', Number(e.target.value))}/>
             </label>
-            <label><span>字号缩放 <b>{config.sizeScale}%</b></span>
+            <label><span>标题字号 <b>{config.sizeScale}%</b></span>
               <input type="range" min={65} max={140} value={config.sizeScale} onChange={e => updateConfig('sizeScale', Number(e.target.value))}/>
+            </label>
+          </div>
+        </section>
+
+        <section className="cover-maker-section">
+          <h3>封面横幅水印（独立设置）</h3>
+          <label>水印文案（留空不显示）
+            <input ref={el => { fieldRefs.current.watermark = el; }} type="text" value={config.watermark}
+              placeholder="例如：WWW.BIELAOZAI.TV"
+              onFocus={() => setActiveField('watermark')}
+              onChange={e => updateConfig('watermark', e.target.value)}/>
+          </label>
+          <label className="cover-maker-check">
+            <input type="checkbox" checked={config.watermarkOnTop}
+              onChange={e => updateConfig('watermarkOnTop', e.target.checked)}/>
+            <span>水印置顶显示（放在 C 位主图最前面，不被遮挡）</span>
+          </label>
+          <div className="cover-maker-row2">
+            <label>水印字体
+              <select value={config.watermarkFont} onChange={e => updateConfig('watermarkFont', e.target.value as CoverConfig['watermarkFont'])}>
+                {COVER_FONTS.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+              </select>
+            </label>
+            <div className="cover-maker-swatches-wrap">
+              <span>水印颜色</span>
+              <div className="cover-maker-swatches">
+                {COVER_WATERMARK_COLORS.map(color => (
+                  <button key={color.hex} type="button" className="cover-maker-swatch" title={color.name}
+                    aria-label={`水印颜色 ${color.name}`} aria-pressed={config.watermarkColor.toLowerCase() === color.hex.toLowerCase()}
+                    style={{background: color.hex}}
+                    onClick={() => updateConfig('watermarkColor', color.hex)}/>
+                ))}
+              </div>
+            </div>
+          </div>
+          <label className="cover-maker-check">
+            <input type="checkbox" checked={config.watermarkStroke}
+              onChange={e => updateConfig('watermarkStroke', e.target.checked)}/>
+            <span>自动对比描边与柔和阴影（亮底暗底都清晰）</span>
+          </label>
+          <div className="cover-maker-sliders">
+            <label><span>水印大小 <b>{config.watermarkSize}%</b></span>
+              <input type="range" min={35} max={150} value={config.watermarkSize} onChange={e => updateConfig('watermarkSize', Number(e.target.value))}/>
+            </label>
+            <label><span>透明度 <b>{config.watermarkOpacity}%</b></span>
+              <input type="range" min={10} max={100} value={config.watermarkOpacity} onChange={e => updateConfig('watermarkOpacity', Number(e.target.value))}/>
+            </label>
+            <label><span>垂直位置 <b>{config.watermarkY}%</b></span>
+              <input type="range" min={15} max={85} value={config.watermarkY} onChange={e => updateConfig('watermarkY', Number(e.target.value))}/>
+            </label>
+            <label><span>旋转角度 <b>{config.watermarkAngle}°</b></span>
+              <input type="range" min={-30} max={30} value={config.watermarkAngle} onChange={e => updateConfig('watermarkAngle', Number(e.target.value))}/>
             </label>
           </div>
         </section>
