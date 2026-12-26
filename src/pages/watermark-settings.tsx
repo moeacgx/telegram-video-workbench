@@ -1,6 +1,7 @@
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
-import {AlertCircle,Check,Copy,Download,ImagePlus,RefreshCw,Save,Trash2,Upload} from 'lucide-react';
+import {AlertCircle,Check,Copy,Download,ImagePlus,RefreshCw,Save,Sparkles,Trash2,Upload} from 'lucide-react';
 import {Button} from '../ui';
+import {CoverPresetStudio} from '../cover-preset-studio';
 import {
   bakeWatermarkStamp,
   BUILTIN_WATERMARK_PRESETS,
@@ -31,7 +32,8 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 }
 
 export function WatermarkSettingsPage() {
-  const [scene, setScene] = useState<WatermarkSceneKey>('album');
+  const [tab, setTab] = useState<WatermarkSceneKey | 'cover'>('album');
+  const scene: WatermarkSceneKey = tab === 'shot' ? 'shot' : 'album';
   const [revision, setRevision] = useState<number>(1);
   const [config, setConfig] = useState<WatermarkConfig>(() => defaultWatermarkConfig());
   const [loading, setLoading] = useState(true);
@@ -97,11 +99,12 @@ export function WatermarkSettingsPage() {
 
   // Re-render stamp preview + both landscape & portrait live previews whenever current config changes.
   useEffect(() => {
+    if (tab === 'cover') return;
     const stamp = bakeWatermarkStamp(current, logos[scene]);
     setStampPreviewUrl(stamp.toDataURL('image/png'));
     if (landCanvasRef.current) renderWatermarkPreview(landCanvasRef.current, landSource, current, stamp);
     if (portCanvasRef.current) renderWatermarkPreview(portCanvasRef.current, portSource, current, stamp);
-  }, [current, logos, scene, landSource, portSource]);
+  }, [tab, current, logos, scene, landSource, portSource]);
 
   const applyTestFile = useCallback(async (file: File | null | undefined) => {
     if (!file || !file.type.startsWith('image/')) return;
@@ -123,8 +126,9 @@ export function WatermarkSettingsPage() {
     }
   }, []);
 
-  // Support Ctrl+V pasting a test photo right on the Watermark Designer page.
+  // Support Ctrl+V pasting a test photo right on the Watermark Designer page (watermark tabs only).
   useEffect(() => {
+    if (tab === 'cover') return;
     const onPaste = (event: ClipboardEvent) => {
       const item = Array.from(event.clipboardData?.items ?? []).find(i => i.kind === 'file' && i.type.startsWith('image/'));
       if (!item) return;
@@ -136,7 +140,7 @@ export function WatermarkSettingsPage() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [applyTestFile]);
+  }, [tab, applyTestFile]);
 
   function updateScene<K extends keyof WatermarkSceneConfig>(key: K, value: WatermarkSceneConfig[K]) {
     setConfig(prev => ({...prev, [scene]: {...prev[scene], [key]: value}}));
@@ -271,27 +275,37 @@ export function WatermarkSettingsPage() {
 
   return <div className="watermark-page">
     <div className="watermark-toolbar panel">
-      <div className="segments" role="tablist" aria-label="水印适用场景">
-        <Button type="button" role="tab" aria-pressed={scene === 'album'} onClick={() => setScene('album')}>
+      <div className="segments" role="tablist" aria-label="水印与封面设计场景">
+        <Button type="button" role="tab" aria-pressed={tab === 'album'} onClick={() => setTab('album')}>
           <span className={`wm-dot${config.album.enabled ? ' on' : ''}`}/>画册（相册）水印
         </Button>
-        <Button type="button" role="tab" aria-pressed={scene === 'shot'} onClick={() => setScene('shot')}>
+        <Button type="button" role="tab" aria-pressed={tab === 'shot'} onClick={() => setTab('shot')}>
           <span className={`wm-dot${config.shot.enabled ? ' on' : ''}`}/>视频 / 合集截图水印
         </Button>
-      </div>
-      <div className="watermark-toolbar-actions">
-        <Button type="button" className="small" disabled={loading || saving} onClick={handleSyncOther}>
-          <Copy size={13}/>同步样式到{scene === 'album' ? '视频截图' : '画册'}
-        </Button>
-        <Button type="button" className="small" variant="ghost" disabled={loading || saving} onClick={() => void loadRemote()}>
-          <RefreshCw size={13}/>刷新
-        </Button>
-        <Button type="button" variant="primary" disabled={loading || saving} onClick={() => void handleSaveRemote()}>
-          <Save size={14}/>{saving ? '保存中…' : dirty ? '保存线上配置 *' : '保存线上配置'}
+        <Button type="button" role="tab" aria-pressed={tab === 'cover'} onClick={() => setTab('cover')}>
+          <Sparkles size={13}/>自动合成封面预设
         </Button>
       </div>
+      {tab === 'cover' ? (
+        <div className="watermark-toolbar-actions">
+          <small className="muted">保存的预设自动同步至编辑台「自动合成封面」与「后台自动合成封面」</small>
+        </div>
+      ) : (
+        <div className="watermark-toolbar-actions">
+          <Button type="button" className="small" disabled={loading || saving} onClick={handleSyncOther}>
+            <Copy size={13}/>同步样式到{scene === 'album' ? '视频截图' : '画册'}
+          </Button>
+          <Button type="button" className="small" variant="ghost" disabled={loading || saving} onClick={() => void loadRemote()}>
+            <RefreshCw size={13}/>刷新
+          </Button>
+          <Button type="button" variant="primary" disabled={loading || saving} onClick={() => void handleSaveRemote()}>
+            <Save size={14}/>{saving ? '保存中…' : dirty ? '保存线上配置 *' : '保存线上配置'}
+          </Button>
+        </div>
+      )}
     </div>
 
+    {tab === 'cover' ? <CoverPresetStudio/> : <>
     <div className="watermark-guard panel">
       <div>
         <strong>防双重水印机制：</strong>
@@ -484,5 +498,6 @@ export function WatermarkSettingsPage() {
         </div>
       </section>
     </div>
+    </>}
   </div>;
 }

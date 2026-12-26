@@ -70,10 +70,10 @@ export const COVER_VARIABLES: CoverVariableMeta[] = [
   {key: '总集数', token: '{总集数}', label: '总集数', hint: '纯集数数字（单集为 1，合集如 17）'},
   {key: '服装', token: '{服装}', label: '服装', hint: '已选服装标签'},
   {key: '姿势', token: '{姿势}', label: '姿势/玩法', hint: '已选玩法或姿势标签'},
-  {key: '年月', token: '{年月}', label: '年月', hint: '识别出的作品年月（如 26年12月作品）'},
+  {key: '年月', token: '{年月}', label: '年月', hint: '识别出的纯年月（如 24年10月 或 2024年10月）'},
   {key: '分类', token: '{分类}', label: '分类', hint: '已选站点分类'},
   {key: '标签', token: '{标签}', label: '标签', hint: '已选站点标签'},
-  {key: '类型', token: '{类型}', label: '作品类型', hint: '合集显示「精选合集」，单集显示「单集作品」'},
+  {key: '类型', token: '{类型}', label: '作品类型', hint: '合集显示「合集」，单集显示「单集」'},
 ];
 
 export const COVER_LAYOUTS: {id: CoverLayoutId; name: string; maxShots: number}[] = [
@@ -208,7 +208,7 @@ export function buildCoverVariables(source: CoverVariableSource): CoverVariables
   const author = source.people.filter(Boolean).join('、') || source.author.trim();
   const outfits = source.outfits.filter(Boolean).join('、');
   const playstyles = source.playstyles.filter(Boolean).join('、');
-  let month = source.month.trim();
+  let month = source.month.trim().replace(/作品$/u, '').trim();
   if (!month && source.date) {
     const m = /^(\d{4})-(\d{2})/.exec(source.date.trim());
     if (m) month = `${m[1]}年${Number(m[2])}月`;
@@ -226,7 +226,7 @@ export function buildCoverVariables(source: CoverVariableSource): CoverVariables
     年月: month,
     分类: source.categories.filter(Boolean).join('、'),
     标签: source.tags.filter(Boolean).join('、'),
-    类型: source.single ? '单集作品' : '精选合集',
+    类型: source.single ? '单集' : '合集',
   };
 }
 
