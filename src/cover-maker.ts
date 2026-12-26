@@ -17,6 +17,13 @@ export type CoverConfig = {
   topRight: string;
   watermark: string;
   watermarkOnTop: boolean;
+  watermarkFont: CoverFontId;
+  watermarkColor: string;
+  watermarkStroke: boolean;
+  watermarkSize: number;
+  watermarkOpacity: number;
+  watermarkY: number;
+  watermarkAngle: number;
   accent: string;
   gap: number;
   radius: number;
@@ -113,6 +120,24 @@ export const COVER_COLORS = [
   {name: '纯白', hex: '#ffffff', bg1: '#181b24', bg2: '#2c3242'},
 ] as const;
 
+export const COVER_WATERMARK_COLORS = [
+  {name: '纯白', hex: '#ffffff'},
+  {name: '樱花粉', hex: '#ff8fb8'},
+  {name: '流光金', hex: '#f5c16c'},
+  {name: '冰川青', hex: '#5ee7df'},
+  {name: '暗黑', hex: '#111827'},
+] as const;
+
+const DEFAULT_WATERMARK_STYLE = {
+  watermarkFont: 'serif' as CoverFontId,
+  watermarkColor: '#ffffff',
+  watermarkStroke: true,
+  watermarkSize: 100,
+  watermarkOpacity: 42,
+  watermarkY: 48,
+  watermarkAngle: 0,
+};
+
 export const MAX_COVER_SHOTS = 13;
 export const COVER_PRESET_STORAGE_KEY = 'winter-workbench-v1:cover-presets:v1';
 
@@ -132,6 +157,7 @@ export const BUILTIN_COVER_PRESETS: CoverPreset[] = [
       topRight: '{时长} · {集数}',
       watermark: 'WWW.BIELAOZAI.TV',
       watermarkOnTop: true,
+      ...DEFAULT_WATERMARK_STYLE,
       accent: '#ff8fb8',
       gap: 10,
       radius: 12,
@@ -154,6 +180,7 @@ export const BUILTIN_COVER_PRESETS: CoverPreset[] = [
       topRight: '{时长} · {集数}',
       watermark: '',
       watermarkOnTop: true,
+      ...DEFAULT_WATERMARK_STYLE,
       accent: '#f5c16c',
       gap: 10,
       radius: 12,
@@ -176,6 +203,7 @@ export const BUILTIN_COVER_PRESETS: CoverPreset[] = [
       topRight: '{时长} · {集数}',
       watermark: '',
       watermarkOnTop: true,
+      ...DEFAULT_WATERMARK_STYLE,
       accent: '#5ee7df',
       gap: 8,
       radius: 10,
@@ -272,6 +300,8 @@ export function normalizeCoverConfig(raw: Partial<CoverConfig> | null | undefine
   const style = COVER_TEXT_STYLES.some(item => item.id === raw.style) ? raw.style! : base.style;
   const font = COVER_FONTS.some(item => item.id === raw.font) ? raw.font! : base.font;
   const accent = typeof raw.accent === 'string' && /^#[0-9a-f]{6}$/i.test(raw.accent) ? raw.accent : base.accent;
+  const watermarkFont = COVER_FONTS.some(item => item.id === raw.watermarkFont) ? raw.watermarkFont! : base.watermarkFont;
+  const watermarkColor = typeof raw.watermarkColor === 'string' && /^#[0-9a-f]{6}$/i.test(raw.watermarkColor) ? raw.watermarkColor : base.watermarkColor;
   const str = (value: unknown, fallback: string) => typeof value === 'string' ? value.slice(0, 160) : fallback;
   return {
     layout,
@@ -284,6 +314,13 @@ export function normalizeCoverConfig(raw: Partial<CoverConfig> | null | undefine
     topRight: str(raw.topRight, base.topRight),
     watermark: str(raw.watermark, base.watermark),
     watermarkOnTop: typeof raw.watermarkOnTop === 'boolean' ? raw.watermarkOnTop : base.watermarkOnTop,
+    watermarkFont,
+    watermarkColor,
+    watermarkStroke: typeof raw.watermarkStroke === 'boolean' ? raw.watermarkStroke : base.watermarkStroke,
+    watermarkSize: clamp(Number(raw.watermarkSize ?? base.watermarkSize), 35, 150, base.watermarkSize),
+    watermarkOpacity: clamp(Number(raw.watermarkOpacity ?? base.watermarkOpacity), 10, 100, base.watermarkOpacity),
+    watermarkY: clamp(Number(raw.watermarkY ?? base.watermarkY), 15, 85, base.watermarkY),
+    watermarkAngle: clamp(Number(raw.watermarkAngle ?? base.watermarkAngle), -30, 30, base.watermarkAngle),
     accent,
     gap: clamp(Number(raw.gap ?? base.gap), 0, 28, base.gap),
     radius: clamp(Number(raw.radius ?? base.radius), 0, 28, base.radius),
@@ -645,19 +682,32 @@ function drawPolygonImage(ctx: CanvasRenderingContext2D, shot: RenderShot, pts: 
   ctx.restore();
 }
 
-function drawBannerWatermark(ctx: CanvasRenderingContext2D, text: string, W: number, H: number, onTop: boolean) {
+function drawBannerWatermark(ctx: CanvasRenderingContext2D, text: string, W: number, H: number, config: CoverConfig, onTop: boolean) {
   if (!text) return;
   ctx.save();
-  ctx.font = `700 ${Math.round(W * 0.082)}px "STZhongsong","Songti SC","Noto Serif SC",Georgia,serif`;
+  const fontSize = Math.max(16, Math.round(W * 0.082 * ((config.watermarkSize ?? 100) / 100)));
+  const alpha = Math.max(0.05, Math.min(1, ((config.watermarkOpacity ?? 42) / 100) * (onTop ? 1 : 0.85)));
+  const y = H * ((config.watermarkY ?? 48) / 100);
+  const angleRad = ((config.watermarkAngle ?? 0) * Math.PI) / 180;
+  const color = config.watermarkColor || '#ffffff';
+  const darkFill = color.toLowerCase() === '#111827' || color.toLowerCase() === '#000000';
+
+  ctx.translate(W / 2, y);
+  if (angleRad) ctx.rotate(angleRad);
+  ctx.globalAlpha = alpha;
+  ctx.font = fontSpec(config.watermarkFont || 'serif', fontSize, 700);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = onTop ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.34)';
-  ctx.strokeStyle = onTop ? 'rgba(0,0,0,0.38)' : 'rgba(0,0,0,0.28)';
-  ctx.lineWidth = 3;
-  ctx.shadowColor = onTop ? 'rgba(0,0,0,0.35)' : 'transparent';
-  ctx.shadowBlur = onTop ? 10 : 0;
-  ctx.strokeText(text, W / 2, H * 0.48, W * 0.94);
-  ctx.fillText(text, W / 2, H * 0.48, W * 0.94);
+  ctx.lineJoin = 'round';
+  if (config.watermarkStroke !== false) {
+    ctx.strokeStyle = darkFill ? 'rgba(255,255,255,0.78)' : 'rgba(0,0,0,0.72)';
+    ctx.lineWidth = Math.max(2, Math.round(fontSize * 0.055));
+    ctx.shadowColor = darkFill ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.55)';
+    ctx.shadowBlur = onTop ? 12 : 4;
+    ctx.strokeText(text, 0, 0, W * 0.94);
+  }
+  ctx.fillStyle = color;
+  ctx.fillText(text, 0, 0, W * 0.94);
   ctx.restore();
 }
 
@@ -746,7 +796,7 @@ function renderComicHero(ctx: CanvasRenderingContext2D, chosen: RenderShot[], co
   }
 
   if (watermarkText && !config.watermarkOnTop) {
-    drawBannerWatermark(ctx, watermarkText, W, H, false);
+    drawBannerWatermark(ctx, watermarkText, W, H, config, false);
   }
 
   const heroAr = Math.max(0.60, Math.min(1.48, hero.ratio || 1));
@@ -760,7 +810,7 @@ function renderComicHero(ctx: CanvasRenderingContext2D, chosen: RenderShot[], co
   drawTiltedFrame(ctx, hero, W * 0.5, H * 0.48, hw, hh, -1.2, heroBorder, '#ffffff', config.radius + 4, false);
 
   if (watermarkText && config.watermarkOnTop) {
-    drawBannerWatermark(ctx, watermarkText, W, H, true);
+    drawBannerWatermark(ctx, watermarkText, W, H, config, true);
   }
   return {summary, used: 1 + m};
 }
@@ -783,7 +833,7 @@ function renderPolaroid(ctx: CanvasRenderingContext2D, chosen: RenderShot[], con
   const border = Math.max(8, Math.round(W * 0.009));
   drawOrder.forEach((shot, i) => {
     if (watermarkText && !config.watermarkOnTop && i === drawOrder.length - 1) {
-      drawBannerWatermark(ctx, watermarkText, W, H, false);
+      drawBannerWatermark(ctx, watermarkText, W, H, config, false);
     }
     const p = slots[i];
     const ar = Math.max(0.60, Math.min(1.48, shot.ratio || 1));
@@ -793,7 +843,7 @@ function renderPolaroid(ctx: CanvasRenderingContext2D, chosen: RenderShot[], con
     drawTiltedFrame(ctx, shot, W * p.cx, H * p.cy, pw, fh, p.deg, border, 'rgba(255,255,255,0.95)', config.radius, true);
   });
   if (watermarkText && config.watermarkOnTop) {
-    drawBannerWatermark(ctx, watermarkText, W, H, true);
+    drawBannerWatermark(ctx, watermarkText, W, H, config, true);
   }
   return {summary: `暗夜拍立得（${list.length} 张自适应）`, used: list.length};
 }
@@ -1026,7 +1076,7 @@ export function bakeCoverOverlayLayers(
     canvas.height = H;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      if (hasTopWatermark) drawBannerWatermark(ctx, texts.watermark, W, H, config.watermarkOnTop);
+      if (hasTopWatermark) drawBannerWatermark(ctx, texts.watermark, W, H, config, config.watermarkOnTop);
       if (hasTypography) drawTypographyOverlay(ctx, config, texts, W, H);
       overlayDataUrl = canvas.toDataURL('image/png');
     }
@@ -1039,7 +1089,7 @@ export function bakeCoverOverlayLayers(
     canvas.height = H;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      drawBannerWatermark(ctx, texts.watermark, W, H, false);
+      drawBannerWatermark(ctx, texts.watermark, W, H, config, false);
       underHeroWatermarkDataUrl = canvas.toDataURL('image/png');
     }
   }
@@ -1086,7 +1136,7 @@ export function renderCoverCanvas(
       ctx.restore();
     }
     solved.pairs.forEach(({slot, shot}) => drawCoverImage(ctx, shot, slot.x, slot.y, slot.w, slot.h, config.radius));
-    if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config.watermarkOnTop);
+    if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config, config.watermarkOnTop);
     layoutInfo = {summary: `智能匹配「${solved.name}」· 保留率 ${solved.avgRetained}%`, used: solved.pairs.length};
   } else {
     const list = chosen.slice(0, 4);
@@ -1109,7 +1159,7 @@ export function renderCoverCanvas(
       ctx.stroke();
     }
     ctx.restore();
-    if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config.watermarkOnTop);
+    if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config, config.watermarkOnTop);
     layoutInfo = {summary: `斜切动感分屏（${n} 张）`, used: n};
   }
 
