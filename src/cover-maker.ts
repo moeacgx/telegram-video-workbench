@@ -16,6 +16,7 @@ export type CoverConfig = {
   topLeft: string;
   topRight: string;
   watermark: string;
+  watermarkOnTop: boolean;
   accent: string;
   gap: number;
   radius: number;
@@ -130,6 +131,7 @@ export const BUILTIN_COVER_PRESETS: CoverPreset[] = [
       topLeft: '{类型}',
       topRight: '{时长} · {集数}',
       watermark: 'WWW.BIELAOZAI.TV',
+      watermarkOnTop: true,
       accent: '#ff8fb8',
       gap: 10,
       radius: 12,
@@ -151,6 +153,7 @@ export const BUILTIN_COVER_PRESETS: CoverPreset[] = [
       topLeft: '{类型}',
       topRight: '{时长} · {集数}',
       watermark: '',
+      watermarkOnTop: true,
       accent: '#f5c16c',
       gap: 10,
       radius: 12,
@@ -172,6 +175,7 @@ export const BUILTIN_COVER_PRESETS: CoverPreset[] = [
       topLeft: '{类型}',
       topRight: '{时长} · {集数}',
       watermark: '',
+      watermarkOnTop: true,
       accent: '#5ee7df',
       gap: 8,
       radius: 10,
@@ -279,6 +283,7 @@ export function normalizeCoverConfig(raw: Partial<CoverConfig> | null | undefine
     topLeft: str(raw.topLeft, base.topLeft),
     topRight: str(raw.topRight, base.topRight),
     watermark: str(raw.watermark, base.watermark),
+    watermarkOnTop: typeof raw.watermarkOnTop === 'boolean' ? raw.watermarkOnTop : base.watermarkOnTop,
     accent,
     gap: clamp(Number(raw.gap ?? base.gap), 0, 28, base.gap),
     radius: clamp(Number(raw.radius ?? base.radius), 0, 28, base.radius),
@@ -640,6 +645,22 @@ function drawPolygonImage(ctx: CanvasRenderingContext2D, shot: RenderShot, pts: 
   ctx.restore();
 }
 
+function drawBannerWatermark(ctx: CanvasRenderingContext2D, text: string, W: number, H: number, onTop: boolean) {
+  if (!text) return;
+  ctx.save();
+  ctx.font = `700 ${Math.round(W * 0.082)}px "STZhongsong","Songti SC","Noto Serif SC",Georgia,serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = onTop ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.34)';
+  ctx.strokeStyle = onTop ? 'rgba(0,0,0,0.38)' : 'rgba(0,0,0,0.28)';
+  ctx.lineWidth = 3;
+  ctx.shadowColor = onTop ? 'rgba(0,0,0,0.35)' : 'transparent';
+  ctx.shadowBlur = onTop ? 10 : 0;
+  ctx.strokeText(text, W / 2, H * 0.48, W * 0.94);
+  ctx.fillText(text, W / 2, H * 0.48, W * 0.94);
+  ctx.restore();
+}
+
 function renderComicHero(ctx: CanvasRenderingContext2D, chosen: RenderShot[], config: CoverConfig, watermarkText: string, W: number, H: number) {
   const palette = COVER_COLORS.find(c => c.hex.toLowerCase() === config.accent.toLowerCase()) || COVER_COLORS[0];
   const bg = ctx.createLinearGradient(0, 0, W, H);
@@ -724,17 +745,8 @@ function renderComicHero(ctx: CanvasRenderingContext2D, chosen: RenderShot[], co
     });
   }
 
-  if (watermarkText) {
-    ctx.save();
-    ctx.font = `700 ${Math.round(W * 0.082)}px "STZhongsong","Songti SC","Noto Serif SC",Georgia,serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(255,255,255,0.34)';
-    ctx.strokeStyle = 'rgba(0,0,0,0.28)';
-    ctx.lineWidth = 3;
-    ctx.strokeText(watermarkText, W / 2, H * 0.48, W * 0.94);
-    ctx.fillText(watermarkText, W / 2, H * 0.48, W * 0.94);
-    ctx.restore();
+  if (watermarkText && !config.watermarkOnTop) {
+    drawBannerWatermark(ctx, watermarkText, W, H, false);
   }
 
   const heroAr = Math.max(0.60, Math.min(1.48, hero.ratio || 1));
@@ -746,6 +758,10 @@ function renderComicHero(ctx: CanvasRenderingContext2D, chosen: RenderShot[], co
   if (hw > maxHeroW) {hw = maxHeroW; hh = hw / heroAr;}
   const heroBorder = Math.max(9, Math.round(W * 0.01));
   drawTiltedFrame(ctx, hero, W * 0.5, H * 0.48, hw, hh, -1.2, heroBorder, '#ffffff', config.radius + 4, false);
+
+  if (watermarkText && config.watermarkOnTop) {
+    drawBannerWatermark(ctx, watermarkText, W, H, true);
+  }
   return {summary, used: 1 + m};
 }
 
@@ -766,6 +782,9 @@ function renderPolaroid(ctx: CanvasRenderingContext2D, chosen: RenderShot[], con
   const drawOrder = list.length >= 3 ? [...list.slice(1), list[0]] : list;
   const border = Math.max(8, Math.round(W * 0.009));
   drawOrder.forEach((shot, i) => {
+    if (watermarkText && !config.watermarkOnTop && i === drawOrder.length - 1) {
+      drawBannerWatermark(ctx, watermarkText, W, H, false);
+    }
     const p = slots[i];
     const ar = Math.max(0.60, Math.min(1.48, shot.ratio || 1));
     const ph = H * p.h;
@@ -773,14 +792,8 @@ function renderPolaroid(ctx: CanvasRenderingContext2D, chosen: RenderShot[], con
     const fh = pw / ar;
     drawTiltedFrame(ctx, shot, W * p.cx, H * p.cy, pw, fh, p.deg, border, 'rgba(255,255,255,0.95)', config.radius, true);
   });
-  if (watermarkText) {
-    ctx.save();
-    ctx.font = `700 ${Math.round(W * 0.052)}px "STZhongsong","Songti SC","Noto Serif SC",Georgia,serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(255,255,255,0.22)';
-    ctx.fillText(watermarkText, W / 2, H * 0.14, W * 0.9);
-    ctx.restore();
+  if (watermarkText && config.watermarkOnTop) {
+    drawBannerWatermark(ctx, watermarkText, W, H, true);
   }
   return {summary: `暗夜拍立得（${list.length} 张自适应）`, used: list.length};
 }
@@ -877,15 +890,7 @@ export function renderCoverCanvas(
       ctx.restore();
     }
     solved.pairs.forEach(({slot, shot}) => drawCoverImage(ctx, shot, slot.x, slot.y, slot.w, slot.h, config.radius));
-    if (texts.watermark) {
-      ctx.save();
-      ctx.font = `700 ${Math.round(W * 0.068)}px "STZhongsong","Songti SC","Noto Serif SC",Georgia,serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = 'rgba(255,255,255,0.24)';
-      ctx.fillText(texts.watermark, W / 2, H * 0.48, W * 0.92);
-      ctx.restore();
-    }
+    if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config.watermarkOnTop);
     layoutInfo = {summary: `智能匹配「${solved.name}」· 保留率 ${solved.avgRetained}%`, used: solved.pairs.length};
   } else {
     const list = chosen.slice(0, 4);
@@ -908,15 +913,7 @@ export function renderCoverCanvas(
       ctx.stroke();
     }
     ctx.restore();
-    if (texts.watermark) {
-      ctx.save();
-      ctx.font = `700 ${Math.round(W * 0.068)}px "STZhongsong","Songti SC","Noto Serif SC",Georgia,serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = 'rgba(255,255,255,0.24)';
-      ctx.fillText(texts.watermark, W / 2, H * 0.48, W * 0.92);
-      ctx.restore();
-    }
+    if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config.watermarkOnTop);
     layoutInfo = {summary: `斜切动感分屏（${n} 张）`, used: n};
   }
 

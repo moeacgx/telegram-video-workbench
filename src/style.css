@@ -768,6 +768,8 @@ main.auth-screen{min-height:100dvh;display:grid;place-items:center;padding:20px}
 .cover-maker-section{display:grid;gap:8px;padding:11px 12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2)}
 .cover-maker-section h3{font-size:12.5px;font-weight:700;color:var(--ink)}
 .cover-maker-section label{display:grid;gap:4px;font-size:11.5px;font-weight:600;color:var(--ink-2)}
+.cover-maker-section label.cover-maker-check{display:flex;align-items:center;gap:7px;font-weight:500;cursor:pointer}
+.cover-maker-section label.cover-maker-check input{width:15px;height:15px;accent-color:var(--primary)}
 .cover-maker-section input[type=text],.cover-maker-section select{height:32px;font-size:12.5px;padding:0 9px}
 .cover-maker-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .cover-maker-default-tag{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:650;

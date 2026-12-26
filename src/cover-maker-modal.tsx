@@ -578,6 +578,11 @@ export function CoverMakerModal({open, onOpenChange, frames, currentCover, serve
               onFocus={() => setActiveField('watermark')}
               onChange={e => updateConfig('watermark', e.target.value)}/>
           </label>
+          <label className="cover-maker-check">
+            <input type="checkbox" checked={config.watermarkOnTop}
+              onChange={e => updateConfig('watermarkOnTop', e.target.checked)}/>
+            <span>水印置顶显示（放在 C 位主图最前面，不被遮挡）</span>
+          </label>
         </section>
 
         <section className="cover-maker-section">
