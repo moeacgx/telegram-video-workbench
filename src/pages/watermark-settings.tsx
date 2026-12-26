@@ -15,6 +15,7 @@ import {
   WATERMARK_COLORS,
   WATERMARK_FONTS,
   WATERMARK_MODES,
+  type EpisodeCoverPolicy,
   type WatermarkConfig,
   type WatermarkPreset,
   type WatermarkSceneConfig,
@@ -54,6 +55,7 @@ export function WatermarkSettingsPage() {
   const logoInputRef = useRef<HTMLInputElement>(null);
   const testImgInputRef = useRef<HTMLInputElement>(null);
   const objectUrlsRef = useRef<string[]>([]);
+  const savedConfigRef = useRef<WatermarkConfig>(defaultWatermarkConfig());
 
   const revokeUrls = useCallback(() => {
     objectUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
@@ -69,6 +71,7 @@ export function WatermarkSettingsPage() {
       const data = await readWatermarkSettings();
       setRevision(data.revision);
       setConfig(data.config);
+      savedConfigRef.current = data.config;
       setDirty(false);
       setLogoDirty({album: false, shot: false});
       const loadedLogos: Record<WatermarkSceneKey, HTMLImageElement | null> = {album: null, shot: null};
@@ -255,11 +258,34 @@ export function WatermarkSettingsPage() {
       });
       setRevision(saved.revision);
       setConfig(saved.config);
+      savedConfigRef.current = saved.config;
       setDirty(false);
       setLogoDirty({album: false, shot: false});
       setNotice('已保存线上水印配置，后续新提交的画册和视频截图发布时自动生效。');
     } catch (err) {
       setIssue((err as Error).message || '保存水印配置失败');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleEpisodeCoverPolicyChange(nextPolicy: EpisodeCoverPolicy) {
+    setSaving(true);
+    setIssue('');
+    setNotice('');
+    try {
+      const saved = await saveWatermarkSettings({
+        baseRevision: revision,
+        config: {...savedConfigRef.current, episodeCoverPolicy: nextPolicy},
+      });
+      setRevision(saved.revision);
+      savedConfigRef.current = saved.config;
+      setConfig(prev => ({...prev, episodeCoverPolicy: saved.config.episodeCoverPolicy}));
+      setNotice(nextPolicy === 'first_shot'
+        ? '已保存：合集发布时将优先取各分集第 1 张截图作为分集封面。'
+        : '已保存：合集发布时各分集统一使用合集主封面。');
+    } catch (err) {
+      setIssue((err as Error).message || '保存合集分集封面策略失败');
     } finally {
       setSaving(false);
     }
@@ -305,7 +331,16 @@ export function WatermarkSettingsPage() {
       )}
     </div>
 
-    {tab === 'cover' ? <CoverPresetStudio/> : <>
+    {tab === 'cover' ? (
+      <>
+        {notice && <p className="watermark-feedback ok" role="status">{notice}</p>}
+        {issue && <p className="watermark-feedback err" role="alert"><AlertCircle size={14}/>{issue}</p>}
+        <CoverPresetStudio
+          episodeCoverPolicy={config.episodeCoverPolicy}
+          savingPolicy={loading || saving}
+          onChangeEpisodeCoverPolicy={handleEpisodeCoverPolicyChange}/>
+      </>
+    ) : <>
     <div className="watermark-guard panel">
       <div>
         <strong>防双重水印机制：</strong>

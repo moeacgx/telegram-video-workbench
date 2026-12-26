@@ -5,7 +5,7 @@ import re
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
-from typing import Annotated, Literal, Mapping
+from typing import Annotated, Literal, Mapping, Sequence
 from urllib.parse import quote
 from uuid import UUID, uuid5
 
@@ -94,6 +94,7 @@ class Settings(FrozenModel):
     album_watermark: FrozenWatermark | None = None
     shot_watermark: FrozenWatermark | None = None
     single_cover_uses_shot_watermark: bool = True
+    episode_cover_policy: Literal['collection', 'first_shot'] = 'collection'
 
 
 class FrozenEpisode(FrozenModel):
@@ -158,6 +159,7 @@ class FrozenSnapshot(FrozenModel):
     cover: FrozenImage
     gallery: tuple[FrozenImage, ...]
     image_defaults_revision: int | None = None
+    episode_cover_policy: Literal['collection', 'first_shot'] = 'collection'
 
     @property
     def source_key(self) -> str:
@@ -236,6 +238,20 @@ def is_album(snapshot) -> bool:
 def snapshot_images(snapshot):
     """按冻结顺序返回全部图片：相册为有序列表，视频为封面加图集。"""
     return snapshot.images if is_album(snapshot) else (snapshot.cover, *snapshot.gallery)
+
+
+def episode_cover_urls(snapshot: FrozenSnapshot, cover_url: str, gallery_urls: Sequence[str]) -> dict[str, str]:
+    """按合集分集封面策略计算每集封面地址；仅多集合集且策略为 first_shot 时下发分集独立封面。"""
+    if len(snapshot.episodes) <= 1 or snapshot.episode_cover_policy != 'first_shot':
+        return {}
+    first_by_ep: dict[str, str] = {}
+    for image, url in zip(snapshot.gallery, gallery_urls, strict=True):
+        if image.episode_id is None or not url:
+            continue
+        key = str(image.episode_id)
+        if key not in first_by_ep:
+            first_by_ep[key] = url
+    return {str(ep.episode_id): first_by_ep.get(str(ep.episode_id), cover_url) for ep in snapshot.episodes}
 
 
 def _path(template: str, work_id: UUID, episode_id: UUID | None = None) -> str:
@@ -615,4 +631,5 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
                           bunny_library=settings.bunny_library,
                           bunny_collection_id=collection,
                           episodes=tuple(episodes), cover=cover, gallery=gallery,
-                          image_defaults_revision=settings.image_defaults_revision)
+                          image_defaults_revision=settings.image_defaults_revision,
+                          episode_cover_policy=settings.episode_cover_policy)

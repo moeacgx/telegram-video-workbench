@@ -15,7 +15,7 @@ from pydantic import AwareDatetime, Field, JsonValue
 from ..drafts import Draft, FrameOrigin
 from .snapshot import (
     Checksum, FrozenImage, FrozenModel, FrozenSnapshot, Original, PositiveInt, Settings, SnapshotKey,
-    freeze, freeze_album, is_album, snapshot_images,
+    episode_cover_urls, freeze, freeze_album, is_album, snapshot_images,
 )
 
 Kind = Literal['source', 'r2_original', 'bunny_upload', 'bunny_ready', 'image', 'site_preflight',
@@ -822,14 +822,22 @@ def _frame_problem(snapshot, states, step) -> str | None:
 
 
 def _draft_payload(snapshot, states):
+    episode_covers = (
+        episode_cover_urls(snapshot, snapshot.cover.url, [image.url for image in snapshot.gallery])
+        if snapshot.cover.mode == 'r2' and snapshot.cover.url
+        and all(image.mode == 'r2' and image.url for image in snapshot.gallery)
+        else {}
+    )
     payload = {
         'sourceKey': snapshot.source_key, 'sourceName': 'telegram-video-workbench',
         'draftVersion': snapshot.key.version, 'isDraft': True, 'episodesMode': 'merge',
         'title': snapshot.title, 'description': snapshot.note, 'permission': snapshot.permission,
         'sourceUpdatedOn': snapshot.source_updated_on.isoformat() if snapshot.source_updated_on else None,
-        'episodes': [{'sourceEpisodeKey': str(e.episode_id), 'episodeNumber': e.number, 'title': e.title,
-                      'status': 'draft', 'bunnyVideoId': _data(states, snapshot.key, _s('bunny_ready', e.episode_id))['video_id']}
-                     for e in snapshot.episodes],
+        'episodes': [{
+            'sourceEpisodeKey': str(e.episode_id), 'episodeNumber': e.number, 'title': e.title,
+            'status': 'draft', 'bunnyVideoId': _data(states, snapshot.key, _s('bunny_ready', e.episode_id))['video_id'],
+            **({'coverUrl': episode_covers[str(e.episode_id)]} if str(e.episode_id) in episode_covers else {}),
+        } for e in snapshot.episodes],
         **snapshot.site_metadata,
     }
     if snapshot.cover.mode == 'site' and snapshot.cover.upload_directory:

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ..attachments import sniff
 from ..publish_jobs import DraftSubmission, FrozenImage, FrozenSnapshot, Receipt, SnapshotKey
+from ..publish_jobs.snapshot import episode_cover_urls
 from ..site_metadata import NoRedirect, SITE_USER_AGENT
 
 _DRAFT_PATH = '/api/script/videos/draft'
@@ -180,9 +181,18 @@ def _validate_submission(snapshot: FrozenSnapshot, submission: DraftSubmission) 
     episodes = payload.get('episodes')
     if not isinstance(episodes, list) or not 1 <= len(episodes) == len(snapshot.episodes) <= 50:
         raise SitePublishInputError('payload needs one explicit row for each frozen episode')
+    expected_episode_covers = (
+        episode_cover_urls(snapshot, snapshot.cover.url, [image.url for image in snapshot.gallery])
+        if snapshot.cover.mode == 'r2' and snapshot.cover.url
+        and all(image.mode == 'r2' and image.url for image in snapshot.gallery)
+        else {}
+    )
     for row, episode in zip(episodes, snapshot.episodes, strict=True):
         required = {'sourceEpisodeKey': str(episode.episode_id), 'episodeNumber': episode.number,
                     'title': episode.title, 'status': 'draft'}
+        expected_cover = expected_episode_covers.get(str(episode.episode_id))
+        if expected_cover is not None:
+            required['coverUrl'] = expected_cover
         if (not isinstance(row, dict) or row.keys() != (required.keys() | {'bunnyVideoId'})
                 or any(row[k] != v for k, v in required.items()) or type(row['episodeNumber']) is not int
                 or not episode.title.strip() or not _uuid(row['bunnyVideoId'])):

@@ -50,6 +50,9 @@ class WatermarkPreset(_Strict):
     config: WatermarkStyle
 
 
+EpisodeCoverPolicy = Literal['collection', 'first_shot']
+
+
 class WatermarkConfig(_Strict):
     album: WatermarkSceneConfig = Field(default_factory=lambda: WatermarkSceneConfig(
         enabled=False, mode='corner', anchor='br', size=26, opacity=55,
@@ -58,6 +61,7 @@ class WatermarkConfig(_Strict):
         enabled=False, mode='banner', anchor='mc', size=72, opacity=36,
     ))
     singleCoverUsesShot: bool = True
+    episodeCoverPolicy: EpisodeCoverPolicy = 'collection'
     presets: list[WatermarkPreset] = Field(default_factory=list, max_length=30)
 
 
@@ -114,13 +118,21 @@ def _scene_to_frozen(scene: WatermarkSceneConfig) -> FrozenWatermark | None:
     )
 
 
-def load_frozen_watermarks(conn) -> tuple[FrozenWatermark | None, FrozenWatermark | None, bool]:
-    """读取当前已启用的画册/视频截图水印冻结配置。"""
+def load_publish_image_policies(
+    conn,
+) -> tuple[FrozenWatermark | None, FrozenWatermark | None, bool, EpisodeCoverPolicy]:
+    """读取当前已启用的画册/视频截图水印冻结配置及合集分集封面策略。"""
     row = conn.execute('SELECT config FROM watermark_settings WHERE singleton').fetchone()
     if not row:
-        return None, None, True
+        return None, None, True, 'collection'
     cfg = _parse_config(row['config'])
-    return _scene_to_frozen(cfg.album), _scene_to_frozen(cfg.shot), bool(cfg.singleCoverUsesShot)
+    return _scene_to_frozen(cfg.album), _scene_to_frozen(cfg.shot), bool(cfg.singleCoverUsesShot), cfg.episodeCoverPolicy
+
+
+def load_frozen_watermarks(conn) -> tuple[FrozenWatermark | None, FrozenWatermark | None, bool]:
+    """读取当前已启用的画册/视频截图水印冻结配置。"""
+    album_wm, shot_wm, single_cover_wm, _ = load_publish_image_policies(conn)
+    return album_wm, shot_wm, single_cover_wm
 
 
 def watermark_router(db, files, authorize) -> APIRouter:

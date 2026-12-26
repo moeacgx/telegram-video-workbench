@@ -17,12 +17,15 @@ import {
   renderCoverCanvas,
   resolveAllCoverTexts,
   saveCoverPreset,
+  setAutoCoverByDefault,
   setDefaultCoverPreset,
   type CoverConfig,
   type CoverPreset,
   type CoverPresetStore,
   type RenderShot,
 } from './cover-maker';
+import {EpisodeCoverPolicyCard} from './episode-cover-policy';
+import type {EpisodeCoverPolicy} from './watermark';
 
 type TextFieldKey = 'mainTitle' | 'subTitle' | 'topLeft' | 'topRight' | 'watermark';
 
@@ -96,7 +99,11 @@ function createSampleDataUrl(spec: (typeof SAMPLE_SPECS)[number], index: number)
   return c.toDataURL('image/jpeg', 0.86);
 }
 
-export function CoverPresetStudio() {
+export function CoverPresetStudio(props: {
+  episodeCoverPolicy?: EpisodeCoverPolicy;
+  savingPolicy?: boolean;
+  onChangeEpisodeCoverPolicy?: (policy: EpisodeCoverPolicy) => void | Promise<void>;
+} = {}) {
   const [store, setStore] = useState<CoverPresetStore>(() => loadCoverPresetStore());
   const presets = useMemo(() => allCoverPresets(store), [store]);
   const [activePresetId, setActivePresetId] = useState<string>(() => store.defaultPresetId);
@@ -315,6 +322,14 @@ export function CoverPresetStudio() {
     setStatusMsg(target ? `已将「${target.name}」设为默认封面预设，编辑台与后台自动合成将默认套用。` : '');
   }
 
+  function handleToggleAutoCoverDefault(enabled: boolean) {
+    const next = setAutoCoverByDefault(store, enabled);
+    setStore(next);
+    setStatusMsg(enabled
+      ? '已开启默认自动合成封面：只要填写时间点或上传截图且未手动设海报，提交后自动按默认预设合成封面。'
+      : '已关闭默认自动合成封面：新建编辑台默认使用单图封面，也可随时点击「自动合成封面」。');
+  }
+
   function insertVariable(token: string) {
     const key = activeField;
     const input = fieldRefs.current[key];
@@ -373,7 +388,30 @@ export function CoverPresetStudio() {
     ? `全竖 ${portraitCount} 张`
     : `全横 ${landscapeCount} 张`;
 
-  return <div className="panel cover-preset-panel">
+  return <div className="cover-preset-wrap">
+    <div className="cover-policy-strip">
+      <section className="panel policy-card is-compact" aria-label="默认自动合成封面策略">
+        <div className="policy-card-head">
+          <div className="policy-card-title">
+            <Sparkles size={15}/>
+            <div>
+              <h3>提交时默认后台自动合成封面</h3>
+              <small>编辑台不再需要每次手动勾选：有时间点自动截帧并合成，只传截图则不走服务器截帧，都没填则不合成。</small>
+            </div>
+          </div>
+          <label className="watermark-check-pill">
+            <input type="checkbox" checked={store.autoCoverByDefault}
+              onChange={e => handleToggleAutoCoverDefault(e.target.checked)}/>
+            <span>{store.autoCoverByDefault ? '已开启默认自动合成' : '已关闭（手动触发）'}</span>
+          </label>
+        </div>
+      </section>
+      <EpisodeCoverPolicyCard compact
+        value={props.episodeCoverPolicy}
+        saving={props.savingPolicy}
+        onChange={props.onChangeEpisodeCoverPolicy}/>
+    </div>
+    <div className="panel cover-preset-panel">
     <div className="cover-maker-body is-embedded">
       <aside className="cover-maker-controls">
         <section className="cover-maker-section">
@@ -661,5 +699,6 @@ export function CoverPresetStudio() {
         </div>
       </section>
     </div>
+  </div>
   </div>;
 }
