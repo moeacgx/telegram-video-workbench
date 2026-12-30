@@ -188,6 +188,7 @@ class Draft(_Strict):
     publishedAt: str | None = None
     forceNoindex: bool | None = Field(default=None, strict=True)
     skipWatermark: bool | None = Field(default=None, strict=True)
+    mergeEpisodes: bool | None = Field(default=None, strict=True)
     fixedGalleryOrder: bool | None = None
     cover: Cover | None = None
     autoCover: AutoCoverPlan | None = None
@@ -246,6 +247,8 @@ class Draft(_Strict):
                 raise ValueError('相册封面由图片列表的封面选择决定。')
             if self.autoCover is not None:
                 raise ValueError('相册草稿不支持自动封面合成。')
+            if self.mergeEpisodes:
+                raise ValueError('相册草稿不支持合并视频。')
             if self.coverIndex is not None and self.photos and self.coverIndex >= len(self.photos):
                 raise ValueError('封面索引超出图片列表范围。')
         elif not self.episodes:
@@ -362,6 +365,7 @@ def to_rows(slot: str, draft: Draft) -> dict[str, Any]:
             'published_at': datetime.fromisoformat(draft.publishedAt.replace('Z', '+00:00')) if draft.publishedAt else None,
             'force_noindex': draft.forceNoindex,
             'skip_watermark': bool(draft.skipWatermark),
+            'merge_episodes': bool(draft.mergeEpisodes),
             'auto_cover': draft.autoCover.model_dump(mode='json', exclude_none=True) if draft.autoCover is not None else None,
         },
         'episodes': [
@@ -444,6 +448,8 @@ def from_rows(draft: dict, episodes: list[dict], frames: list[dict], media_types
         doc['forceNoindex'] = draft['force_noindex']
     if draft.get('skip_watermark') is True:
         doc['skipWatermark'] = True
+    if draft.get('merge_episodes') is True:
+        doc['mergeEpisodes'] = True
     if not photo_docs:
         doc.pop('photos', None)
     if not episodes:

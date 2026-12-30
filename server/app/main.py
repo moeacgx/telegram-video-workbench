@@ -132,7 +132,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
         try:
             try:
                 local_accounts=path=='/api/telegram/accounts' or path.startswith('/api/telegram/accounts/')
-                if persistent and not local_accounts and path.startswith(('/api/sources','/api/telegram/','/api/assets','/api/intake')):
+                if persistent and not local_accounts and path.startswith(('/api/sources','/api/telegram/','/api/assets','/api/intake','/api/video-merges')):
                     login_request=path.startswith('/api/telegram/login/')
                     tg_token=telegram_application.current.set(await run_in_threadpool(telegram_application.load,db,with_relay=not login_request))
                     if not login_request:
@@ -269,6 +269,11 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
                                   lambda: effective(settings, services.read(), 'api', directory=''), record_frame, files=files)
         app.add_event_handler('startup', preparation.start)
         app.add_event_handler('shutdown', preparation.shutdown)
+        from .video_merge import VideoMergeWorker, video_merge_router
+        video_merger = VideoMergeWorker(db, media, sources, source_store)
+        app.add_event_handler('startup', video_merger.start)
+        app.add_event_handler('shutdown', video_merger.shutdown)
+        app.include_router(video_merge_router(db, sources, require_operator, media))
     app.include_router(publish_router(active, db, require_operator, preparation=preparation, files=files,
                                      load_originals=lambda conn, draft: originals_for(conn, draft, sources=source_index)))
     app.include_router(login_router(db, on_saved=lambda: topics.clear() if topics is not None else None,
@@ -276,7 +281,7 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
                                      sources=lambda: source_store.all() if persistent else [(s,0) for s in sources.all()],
                                      latest_application=(lambda:telegram_application.load(db,with_relay=False)) if persistent else None))
     bot = BotOriginalClient(os.getenv('WVB_TELEGRAM_BOT_SOCKET'))
-    thumbnails = Thumbnails(db, sources, auth)
+    thumbnails = Thumbnails(db, sources, auth, media=media)
     if persistent:
         thumbnails.refresh_sources = source_store.all
     app.state.thumbnails = thumbnails
@@ -438,6 +443,9 @@ def create_app(settings: Settings | None = None, topic_fetcher: TopicFetcher | N
             return original_target(intake, sources, raw_chat_id(current_relay()), asset_id, verified=verified), verified
 
         def check_cached_original(intake, asset_id):
+            asset = intake.asset(asset_id)
+            if asset is not None and not asset.trashed and asset.origin == 'merged':
+                return
             with preview_errors():
                 validate_original(intake, asset_id)
 

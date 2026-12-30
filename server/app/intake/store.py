@@ -359,9 +359,10 @@ class PgIntakeStore:
             f'FROM intake_assets a WHERE {predicate}', params).fetchone()
         parsed_cursor = _parse_cursor(query.cursor) if query.cursor is not None else None
         legacy = parsed_cursor is not None and parsed_cursor[0] == '2'
-        kind_expr = 'CASE WHEN relay_group_id IS NOT NULL THEN 1 ELSE 0 END'
+        kind_expr = "CASE WHEN a.origin = 'merged' THEN 2 WHEN relay_group_id IS NOT NULL THEN 1 ELSE 0 END"
         value_expr = (
-            'CASE WHEN relay_group_id IS NOT NULL THEN -relay_group_id '
+            "CASE WHEN a.origin = 'merged' THEN (extract(epoch from a.created_at) * 1000000)::bigint "
+            'WHEN relay_group_id IS NOT NULL THEN -relay_group_id '
             'ELSE -(extract(epoch from album_created) * 1000000)::bigint END'
         )
         if legacy:

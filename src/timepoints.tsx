@@ -138,7 +138,7 @@ export function useTimepoints(options:Options){
 
   function validationIssues(next:Draft):string[]{
     const list:string[]=[];
-    if(!next.title.trim()||(!single&&next.episodes.some(e=>!e.title.trim())))list.push('请填写作品和分集标题。');
+    if(!next.title.trim()||(!single&&!next.mergeEpisodes&&next.episodes.some(e=>!e.title.trim())))list.push('请填写作品和分集标题。');
     if(options.review.siteCover&&next.frames.length<5)list.push('憋佬仔斜切封面至少需要 5 张截图，请补充截图或改用单图封面。');
     if(!next.cover&&!(options.autoCoverReady&&next.frames.length>0))list.push(options.autoCoverReady?'请先填写截图时间点、上传截图，或手动上传一张封面。':'请从截图时间点选择封面，或上传海报。');
     if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))list.push('请填写有效的站点价格。');

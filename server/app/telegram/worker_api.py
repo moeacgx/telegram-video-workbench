@@ -638,19 +638,36 @@ def worker_router(db, registry, *, operator=None, media_cache=None, open_user=au
         if operator is None:
             raise HTTPException(503, '工作台操作员会话尚未配置。')
         operator(request)
-        try:
-            relay = raw_chat_id(current_relay())
-        except ValueError:
-            relay = None
-        if not enabled() or relay is None or not isinstance(media_cache, CacheDirLocator):
-            raise HTTPException(503, '原片缓存或 Telegram 中转频道尚未配置。')
+        if not isinstance(media_cache, CacheDirLocator):
+            raise HTTPException(503, '原片缓存尚未配置。')
         with db() as conn:
+            intake = PgIntakeStore(conn)
+            asset = intake.asset(asset_id)
             jobs = PgOriginalJobs(conn)
+            if asset is not None and not asset.trashed and asset.origin == 'merged':
+                row = jobs.get(asset_id)
+                verified = row.get('verified') if row else None
+                try:
+                    frozen = jobs.frozen_identity(asset_id)
+                    original = media_cache.verified_content(asset_id, verified, frozen)
+                except (OriginalDamaged, OriginalUnverified, OriginalEvidenceConflict) as exc:
+                    return {'state': 'blocked', 'error': str(exc), 'verifiedChannel': None}
+                except OSError:
+                    raise HTTPException(503, '暂时无法核验原片缓存，请稍后重试。') from None
+                if original is None:
+                    return {'state': 'blocked', 'error': '本地合并视频的原片缓存已丢失，无法从 Telegram 重取。', 'verifiedChannel': None}
+                return {'state': 'ready', 'error': None, 'verifiedChannel': 'local'}
+            try:
+                relay = raw_chat_id(current_relay())
+            except ValueError:
+                relay = None
+            if not enabled() or relay is None:
+                raise HTTPException(503, '原片缓存或 Telegram 中转频道尚未配置。')
             with jobs.recovery_request(asset_id) if recover else nullcontext():
                 row = jobs.get(asset_id)
                 verified = row.get('verified') if row else None
                 try:
-                    original_target(PgIntakeStore(conn), registry, relay, asset_id, verified=verified)
+                    original_target(intake, registry, relay, asset_id, verified=verified)
                 except LookupError as exc:
                     raise HTTPException(404, str(exc)) from None
                 except SourceDenied as exc:

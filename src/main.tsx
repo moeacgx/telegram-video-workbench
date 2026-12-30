@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import type {ChangeEvent, DragEvent, KeyboardEvent, ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
-import {AlertCircle,ArrowDown,ArrowUp,Check,ChevronDown,ChevronUp,Film,GripVertical,ImagePlus,Images,Maximize2,Pencil,Search,Send,SlidersHorizontal,Sparkles,Trash2,Upload,X} from 'lucide-react';
+import {AlertCircle,ArrowDown,ArrowUp,Check,ChevronDown,ChevronUp,Film,GripVertical,ImagePlus,Images,Layers,Maximize2,Pencil,Search,Send,SlidersHorizontal,Sparkles,Trash2,Upload,X} from 'lucide-react';
 import {channels,groups,itemIds,library,reorder,sampleCard,sourceById,sourceName,time,topicName,loadTopics,frameLabel} from './model';
 import type {Card,Draft,Frame,Topic} from './model';
 import {Button,Modal} from './ui';
@@ -48,13 +48,14 @@ import type {AssetTitleSnapshot,KnownAsset} from './asset-title-state';
 import {AlbumEditor} from './album-editor';
 import {mergePhotos,pendingPhotosFromItems} from './album-photos';
 import type {PhotoImportItem,PhotoImportOption} from './album-photos';
+import {VideoMergeDialog,VideoMergeStatusBar} from './video-merge';
 import {allCoverPresets,bakeCoverOverlayLayers,buildCoverVariables,loadCoverPresetStore,type CoverConfig,type CoverPresetStore} from './cover-maker';
 import {CoverMakerModal} from './cover-maker-modal';
 
 type Dimension='all'|'channel'|'group';
 type AssetStatus='idle'|'loading'|'ready'|'more'|'auth_required'|'auth_not_configured'|'error';
 type TopicState={key:string;items:Topic[];status:TopicFetchStatus|'ready';message:string;stale:boolean};
-const ORIGIN_LABEL:Record<string,string>={bot_dm:'Bot 私聊收件',relay:'直接投到中转频道',source:'来源采集'};
+const ORIGIN_LABEL:Record<string,string>={bot_dm:'Bot 私聊收件',relay:'直接投到中转频道',source:'来源采集',merged:'本地合并视频'};
 const DELIVERY:Record<string,string>={pending:'投递中',unknown:'结果未知，待核对',absent:'核对为未送达',permission_denied:'权限拒绝',content_protected:'内容受保护',unsupported_form:'发送形式不支持'};
 function cardOfAsset(a:ServerAsset):Card{
   const d=a.delivery;
@@ -63,7 +64,7 @@ function cardOfAsset(a:ServerAsset):Card{
     received:a.receivedAt?a.receivedAt.slice(0,10):'',still:'',
     duration:(a.media.durationMs??0)/1000,real:true,mediaKind:a.media.kind as Card['mediaKind'],
     album:a.album?{groupId:a.album.groupId,index:a.album.index,size:a.album.size,key:a.album.key??null}:null,
-    note:d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
+    note:a.origin==='merged'?'本地合并成片':d?(d.status==='sent'?'已进中转频道':`中转：${DELIVERY[d.status]??d.status}`):'尚未投递'};
 }
 const unloaded=(id:string):Card=>({id,title:`素材 ${id.slice(0,8)}`,source:'',sourceName:'未在当前列表中',kind:null,received:'',still:'',duration:0,real:true});
 const photoLightboxItems=(cards:Card[]):PhotoLightboxItem[]=>albumPhotoMembers(cards).flatMap(card=>{
@@ -552,7 +553,7 @@ function App(){
         }}
         {...{visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId:(id:string)=>{setGroupId(id);setTopicState(null);setAttempt(0)},
         topicId,setTopicId,topics,topicStatus,topicError,topicStale,topicLabel,hasTopicPicker,channelOptions,groupOptions,retry:()=>setAttempt(n=>n+1),
-        picked,setPicked,openTarget,notice,issue,server,formal,
+        picked,setPicked,openTarget,cardOf,notice,issue,setNotice,server,formal,
         onCreateAlbum:createAlbumFromPhotos,onEditVideoWithPhotos:editVideoWithPhotos,onCreateVideoPost:createVideoPost,
         mediaKindOf:(id:string)=>(server?known.get(id)?.asset?.media.kind:cardOf(id).mediaKind)??(server?undefined:'video'),
         unavailable:mode.kind==='server'&&!mode.ok?mode.reason:'',assetStatus,assetError,hasMore:!!assetNext,loadMore,retryAssets:refreshAssets,intake}}
@@ -620,16 +621,18 @@ type LibraryProps={visible:Card[];dimension:Dimension;setDimension:(d:Dimension)
   topicStatus:'idle'|'loading'|'ready'|TopicFetchStatus;topicError:string;topicStale:boolean;retry:()=>void;hasTopicPicker:boolean;
   channelOptions:{id:string;name:string}[];groupOptions:{id:string;name:string}[];topicLabel:(groupId:string,topicId?:string)=>string;
   picked:string[];setPicked:(p:string[])=>void;
-  openTarget:(t:Target)=>void;notice:string;issue:string;
+  openTarget:(t:Target)=>void;cardOf:(id:string)=>Card;notice:string;issue:string;setNotice:(s:string)=>void;
   onCreateAlbum:(photoIds:string[])=>void;onEditVideoWithPhotos:(videoId:string,photoIds:string[])=>void;
   onCreateVideoPost:(videoIds:string[],photoIds:string[])=>void;mediaKindOf:(id:string)=>string|undefined;
   server:boolean;formal:boolean;unavailable:string;assetStatus:AssetStatus;assetError:string;hasMore:boolean;loadMore:()=>void;retryAssets:()=>void;intake:IntakeStatus|null;intakeTools:ReactNode;fieldTools:ReactNode};
 
-function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId,topicId,setTopicId,topics,topicStatus,topicError,topicStale,retry,hasTopicPicker,channelOptions,groupOptions,topicLabel,picked,setPicked,openTarget,notice,issue,
+function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,setGroupId,topicId,setTopicId,topics,topicStatus,topicError,topicStale,retry,hasTopicPicker,channelOptions,groupOptions,topicLabel,picked,setPicked,openTarget,cardOf,notice,issue,setNotice,
   onCreateAlbum,onEditVideoWithPhotos,onCreateVideoPost,mediaKindOf,
   counts,filtered,describe,cacheState,afterCleanup,
   server,formal,unavailable,assetStatus,assetError,hasMore,loadMore,retryAssets,intake,intakeTools,fieldTools}:LibraryProps){
   const cleanup=useLibraryCleanup(picked,describe,afterCleanup);
+  const [mergeOpen,setMergeOpen]=useState(false);
+  const [mergeRefresh,setMergeRefresh]=useState(0);
   const heartbeatTimes=(['source','bot'] as const).flatMap(role=>{
     const time=intake?.workerLastSeenAt?.[role];
     return time?[`${role==='source'?'采集 Worker':'Bot'} 最近心跳 ${new Date(time).toLocaleString('zh-CN')}`]:[];
@@ -833,6 +836,7 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
       </div>
     </div>
     <Feedback notice={notice} issue={issue}/>
+    {formal&&<VideoMergeStatusBar enabled={formal} refreshKey={mergeRefresh} onReady={retryAssets} onEditAsset={id=>openTarget({kind:'single',id})}/>}
     {intakeTools}
 
     <section className="panel library" aria-label="素材网格">
@@ -874,12 +878,20 @@ function Library({visible,dimension,setDimension,channelId,setChannelId,groupId,
       <div className="library-foot">
         <span className="hint-inline"><Search size={13}/>{dimension==='all'?'全部来源':dimension==='channel'?'频道':'群组 / 论坛话题'} · {groups.length} 张卡片 · {visible.length} 条</span>
         <span className="grow"/>
+        {formal&&pickedVideos.length>=2&&<Button onClick={()=>setMergeOpen(true)}><Layers size={15}/>合并为新视频（{pickedVideos.length}）</Button>}
         <Button variant="primary" disabled={!picked.length} onClick={runBulk}><Images size={15}/>{bulkMode==='album'?'创建图片相册':bulkMode==='post'?'创建图文视频帖子':'创建小合集'}</Button>
       </div>
       {!!picked.length&&<div className="bulk-bar"><span role="status">已勾选 <b>{picked.length}</b> 条{pickedPhotos.length>0?` · 图片 ${pickedPhotos.length}`:''}{pickedVideos.length>0?` · 视频 ${pickedVideos.length}`:''} · 切换筛选也会保留</span>{fieldTools}<Button className="small ghost" onClick={()=>setPicked([])}>清空勾选</Button>
         {formal&&cleanup.batch}
+        {formal&&pickedVideos.length>=2&&<Button className="small" onClick={()=>setMergeOpen(true)}><Layers size={13}/>合并为新视频（{pickedVideos.length}）</Button>}
         <Button className="small" variant="primary" onClick={runBulk}><Images size={13}/>{bulkMode==='album'?'创建图片相册':bulkMode==='post'?'创建图文视频帖子':`用这 ${picked.length} 条建小合集`}</Button></div>}
       {formal&&cleanup.overlay}
+      {formal&&<VideoMergeDialog open={mergeOpen} onOpenChange={setMergeOpen} assetIds={pickedVideos} cardOf={cardOf} cacheState={cacheState}
+        onSubmitted={job=>{
+          setPicked([]);
+          setMergeRefresh(n=>n+1);
+          setNotice(`已提交「${job.title}」的后台视频合并任务，完成后将自动出现在素材库顶部。`);
+        }}/>}
     </section>
     <PhotoLightbox items={lightbox?.items??[]} index={lightbox?.index??0} open={!!lightbox}
       onOpenChange={open=>{if(!open)setLightbox(null)}}
@@ -1212,6 +1224,11 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
           {hasCustomEpisodeTitles&&<Button className="small" variant="ghost" disabled={busy} onClick={syncAllEpisodeTitles}>同步合集标题</Button>}
         </div>
         <p className="hint">拖动把手或用箭头调集序，不改变图序与对象键。</p>
+        {server&&D.episodes.length>=2&&<label className="album-check merge-episodes-check">
+          <input type="checkbox" disabled={busy} checked={D.mergeEpisodes===true}
+            onChange={e=>edit({mergeEpisodes:e.target.checked?true:undefined})}/>
+          <span>合并为单集发布（提交后按当前顺序自动拼接为 1 个视频，画幅不一致自动补黑边，未缓存原片将自动拉取）</span>
+        </label>}
         <ol data-testid="episodes">{D.episodes.map((e,i)=><li key={e.id} data-asset={e.asset} data-episode={e.id} className={`episode ${ep?.id===e.id?'current':''}`} {...sortable('episode',e.id,from=>moveEpisode(D.episodes.findIndex(x=>x.id===from),i))}><span draggable={!busy} className="handle" title="拖动分集"><GripVertical size={14}/></span><button className="episode-pick" disabled={busy} aria-pressed={ep?.id===e.id} onClick={()=>selectEpisode(e.id)}>
           {cardOf(e.asset).real?<TelegramThumbnail assetId={e.asset} className="thumb-blank small" size={14}/>:cardOf(e.asset).still?<img alt="" src={cardOf(e.asset).still}/>:<span className="thumb-blank small"><Film size={14}/></span>}
           <span><small>第 {i+1} 集 · {cardOf(e.asset).duration?time(cardOf(e.asset).duration*1000):'时长未知'}</small><b>{e.title}</b><i>{D.frames.filter(f=>f.episode===e.id).length} 张图或时间点{raw[e.id]?.frameId?' · 待更新':raw[e.id]?' · 待添加':''}</i></span></button><Controls name={`第 ${i+1} 集`} index={i} count={D.episodes.length} move={to=>{if(!busy)moveEpisode(i,to)}}/></li>)}</ol>

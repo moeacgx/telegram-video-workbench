@@ -945,3 +945,37 @@ main.auth-screen{min-height:100dvh;display:grid;place-items:center;padding:20px}
   .cover-maker-body.is-embedded{height:auto;min-height:0;max-height:none;overflow:visible}
   .policy-options{grid-template-columns:minmax(0,1fr)}
 }
+
+.merge-dialog{width:min(640px,calc(100vw - 32px))}
+.merge-dialog-body{display:grid;gap:12px;margin-top:12px}
+.merge-title-field{display:grid;gap:6px;font-size:12.5px;font-weight:600;color:var(--ink-2)}
+.merge-list-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.merge-list-head strong{font-size:13px}
+.merge-list-head small{font-size:12px;color:var(--ink-3)}
+.merge-order-list{list-style:none;margin:0;padding:0;display:grid;gap:6px;max-height:42dvh;overflow:auto}
+.merge-order-item{display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2)}
+.merge-order-item.is-dragging{opacity:.55;border-style:dashed}
+.merge-seq{min-width:20px;height:20px;border-radius:6px;background:var(--surface);border:1px solid var(--line);display:grid;place-items:center;font-size:11.5px;font-weight:700;color:var(--ink-2);flex-shrink:0}
+.merge-thumb{width:40px;height:28px;border-radius:6px;overflow:hidden;background:var(--surface);display:grid;place-items:center;flex-shrink:0;color:var(--ink-3)}
+.merge-thumb img{width:100%;height:100%;object-fit:cover}
+.merge-item-info{min-width:0;flex:1;display:grid;gap:2px}
+.merge-item-info strong{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.merge-item-info small{font-size:11.5px;color:var(--ink-3)}
+.merge-item-actions{display:flex;align-items:center;gap:2px;flex-shrink:0}
+.merge-note{margin:0;font-size:12px;color:var(--ink-3);line-height:1.5}
+.merge-error{margin:0;display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--danger)}
+.merge-dialog-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}
+.merge-status-strip{display:grid;gap:8px;padding:10px 12px;margin-bottom:10px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.merge-status-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.merge-status-head strong{display:flex;align-items:center;gap:6px;font-size:13px}
+.merge-status-err{color:var(--danger);font-size:12px}
+.merge-status-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.merge-status-item{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:7px 10px;border-radius:9px;background:var(--surface-2);border:1px solid var(--line)}
+.merge-status-item.is-ready{border-color:color-mix(in oklch,var(--success) 45%,var(--line))}
+.merge-status-item.is-failed{border-color:color-mix(in oklch,var(--danger) 45%,var(--line))}
+.merge-status-main{display:flex;align-items:center;gap:7px;min-width:0;flex:1;flex-wrap:wrap}
+.merge-status-main strong{font-size:12.5px;max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.merge-status-stage{font-size:12px;color:var(--ink-3)}
+.merge-status-item.is-failed .merge-status-stage{color:var(--danger)}
+.merge-status-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.merge-episodes-check{margin:6px 0 10px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);font-size:12px;line-height:1.45}
