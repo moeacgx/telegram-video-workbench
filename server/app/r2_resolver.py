@@ -116,6 +116,8 @@ def resolve(conn, base, key, draft, defaults, revision, intent=None):
             'episode_cover_policy': ep_cover_policy,
         })
         roles = ('cover',) if draft.mode == 'album' else ('cover', 'shots')
+        if draft.compose_cover:
+            roles = ('shots',)
         for role in roles:
             pick = (draft.routes and getattr(draft.routes, role)) or getattr(defaults, role)
             if pick.mode != 'r2' or (role == 'shots' and not draft.frames):

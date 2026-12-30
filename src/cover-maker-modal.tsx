@@ -18,6 +18,7 @@ import {
   exportCoverDataUrl,
   loadCoverPresetStore,
   MAX_COVER_SHOTS,
+  MAX_DIAGONAL_SHOTS,
   renderCoverCanvas,
   resolveAllCoverTexts,
   saveCoverPreset,
@@ -90,7 +91,7 @@ async function loadTelegramPreview(assetId: string, signal: AbortSignal): Promis
 }
 
 function defaultPickedIds(shots: LoadedShot[], layout: CoverConfig['layout']): string[] {
-  const limit = layout === 'comic-hero' ? 7 : layout === 'polaroid' ? 5 : layout === 'diagonal' ? 4 : 6;
+  const limit = layout === 'comic-hero' ? 7 : layout === 'polaroid' ? 5 : layout === 'diagonal' ? MAX_DIAGONAL_SHOTS : 6;
   const frameShots = shots.filter(s => s.sourceKind === 'frame');
   const pool = frameShots.length ? frameShots : shots;
   return pool.slice(0, Math.min(limit, pool.length)).map(s => s.id);

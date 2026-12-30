@@ -11,7 +11,7 @@ from ..publish_jobs.service import SITE_PREFLIGHT_CONTRACT, SITE_WRITE_PHASES, r
 from ..publish_media import MediaResult
 from ..publish_media._common import encode_webp
 from .draft import (
-    MAX_DRAFT_REQUEST_BYTES, DraftOutcomeUnknown, SitePublishInputError, _https, _identifier,
+    MAX_DRAFT_REQUEST_BYTES, DraftOutcomeUnknown, SitePublishInputError, SiteWriteRejected, _https, _identifier,
     _multipart, _validate_images, _validate_submission, write_data,
 )
 from .script import expected_images
@@ -40,6 +40,17 @@ def _bindings(row, snapshot, status, videos=None):
 def _videos(snapshot, receipts):
     return {str(e.episode_id): receipts[StepKey(kind='bunny_ready', subject=str(e.episode_id))].data['video_id']
             for e in snapshot.episodes}
+
+
+def _cover_ratio(snapshot, receipts):
+    episode_id = snapshot.gallery[0].episode_id
+    video = receipts[StepKey(kind='bunny_ready', subject=str(episode_id))].data
+    width, height = video['width'], video['height']
+    if width * 100 > height * 156:
+        return '16:9'
+    if width * 100 < height * 104:
+        return '3:4'
+    return '4:3'
 
 
 def _check_images(snapshot, media, identities):
@@ -89,10 +100,18 @@ class VideoPublication:
                 if not draft:
                     return MediaResult('manual', reason='站点草稿写入结果待核对，缺少完整的图片回执，已暂停重复上传。')
             else:
-                prior = self._preflight(snapshot, claim, current)
-                if prior.receipt is None or prior.receipt.data != receipts[StepKey(kind='site_preflight')].data:
-                    return MediaResult('retry', reason='站点作品在提交期间已变更，请重新核对。')
-                draft = self._draft(snapshot, claim, receipts, save, videos)
+                staged = claim.checkpoint.get('staged_draft')
+                if staged:
+                    if _bindings(current, snapshot, 'draft', videos) != staged['episode_ids']:
+                        return MediaResult('retry', reason='截图上传后站点分集已变更，请重新核对。')
+                else:
+                    prior = self._preflight(snapshot, claim, current)
+                    if prior.receipt is None or prior.receipt.data != receipts[StepKey(kind='site_preflight')].data:
+                        return MediaResult('retry', reason='站点作品在提交期间已变更，请重新核对。')
+                if snapshot.compose_cover:
+                    draft = self._composed_draft(snapshot, claim, receipts, save, videos, staged)
+                else:
+                    draft = self._draft(snapshot, claim, receipts, save, videos)
                 save({'saved_draft': draft})
                 current = self.site._source(snapshot)
             if _bindings(current, snapshot, 'draft', videos) != draft['episode_ids']:
@@ -110,20 +129,71 @@ class VideoPublication:
             raise SitePublishInputError('当前作品没有该发布步骤。')
         # 公开使用已保存的图片地址，避免再次上传。批准只对当前冻结版本生效。
         evidence = self.jobs.publish_payload(claim)
-        urls = [image['url'] for image in evidence['images']]
-        episode_covers = episode_cover_urls(snapshot, urls[0], urls[1:])
-        payload = {'sourceKey': snapshot.source_key, 'sourceName': 'telegram-video-workbench',
-                   'title': snapshot.title, 'description': snapshot.note, 'isDraft': False,
-                   'permission': snapshot.permission, 'coverUrl': urls[0], 'screenshots': urls[1:],
-                   'episodesMode': 'merge', 'episodes': [{
-                       'episodeNumber': ep.number, 'sourceEpisodeKey': str(ep.episode_id), 'title': ep.title,
-                       'bunnyVideoId': videos[str(ep.episode_id)], 'status': 'published',
-                       **({'coverUrl': episode_covers[str(ep.episode_id)]} if str(ep.episode_id) in episode_covers else {}),
-                   } for ep in snapshot.episodes],
-                   **snapshot.site_metadata}
+        payload = self._video_payload(snapshot, videos, evidence['images'], is_draft=False)
         result = self._post(snapshot, claim, payload, [], save)
         self._validate_result(result, snapshot, 'published', videos, draft)
         return self._published(snapshot, self.site._source(snapshot), draft, videos)
+
+    @staticmethod
+    def _video_payload(snapshot, videos, images, *, is_draft):
+        urls = [image['url'] for image in images]
+        episode_covers = episode_cover_urls(snapshot, urls[0], urls[1:])
+        return {
+            'sourceKey': snapshot.source_key, 'sourceName': 'telegram-video-workbench',
+            'title': snapshot.title, 'description': snapshot.note, 'isDraft': is_draft,
+            'permission': snapshot.permission, 'coverUrl': urls[0], 'screenshots': urls[1:],
+            'episodesMode': 'merge', 'episodes': [{
+                'episodeNumber': ep.number, 'sourceEpisodeKey': str(ep.episode_id), 'title': ep.title,
+                'bunnyVideoId': videos[str(ep.episode_id)], 'status': 'draft' if is_draft else 'published',
+                **({'coverUrl': episode_covers[str(ep.episode_id)]} if str(ep.episode_id) in episode_covers else {}),
+            } for ep in snapshot.episodes],
+            **snapshot.site_metadata,
+        }
+
+    def _compose_cover(self, snapshot, receipts, shots, save):
+        payload = {
+            'images': [shot['url'] for shot in shots[:8]],
+            'layout': 'split', 'ratio': _cover_ratio(snapshot, receipts),
+            'title': ' '.join(snapshot.title.splitlines()).strip()[:80],
+            'titleAlign': 'center', 'mode': 'skip',
+        }
+        try:
+            data = self.site._write('/api/script/media/compose-cover', 'POST', payload,
+                                    lambda: save({'phase': 'compose_cover'}))
+        except SiteWriteRejected as exc:
+            raise SitePublishInputError(f'封面合成失败，请核对脚本的 script.media 权限和截图域名。{exc}') from None
+        url, key = data.get('url'), data.get('key')
+        if (not isinstance(url, str) or not url or len(url) > 2048 or not self.site._valid_image_url(url)
+                or not isinstance(key, str) or not key.strip()):
+            raise DraftOutcomeUnknown('封面合成回执缺少有效的图片地址或存储键。')
+        cover = {'kind': 'composed', 'value': key, 'url': url}
+        save({'composed_cover': cover, 'phase': None})
+        return cover
+
+    def _composed_draft(self, snapshot, claim, receipts, save, videos, staged):
+        # 本站截图随草稿上传，R2 截图在图片步骤完成时已有公开地址。
+        if snapshot.gallery[0].mode == 'site':
+            if not staged:
+                staged = self._draft(snapshot, claim, receipts, save, videos)
+                save({'staged_draft': staged, 'phase': None, 'request_digest': None})
+            shots = staged['image_proof'][1:]
+            previous = staged
+        else:
+            submission = self.jobs.draft_submission(claim)
+            _validate_submission(snapshot, submission)
+            _validate_images(snapshot, submission)
+            shots = [{'kind': 'url', 'value': url, 'url': url} for url in submission.payload['screenshots']]
+            previous = receipts[StepKey(kind='site_preflight')].data
+        cover = claim.checkpoint.get('composed_cover') or self._compose_cover(snapshot, receipts, shots, save)
+        proof = [cover, *shots]
+        payload = self._video_payload(snapshot, videos, proof, is_draft=True)
+        result = self._post(snapshot, claim, payload, [], save)
+        work_id, bindings = self._validate_result(result, snapshot, 'draft', videos, previous)
+        media = result.get('uploadedMedia')
+        if media is not None and (not isinstance(media, dict) or media.get('coverUrl') != cover['url']
+                                  or media.get('screenshots') != payload['screenshots']):
+            raise DraftOutcomeUnknown('站点草稿回传的合成封面或截图顺序不符。')
+        return self._draft_receipt(snapshot, work_id, bindings, videos, proof)
 
     def _preflight(self, snapshot, claim, current):
         if current is None:
@@ -174,9 +244,13 @@ class VideoPublication:
         work_id, bindings = self._validate_result(result, snapshot, 'draft', videos, previous)
         identities = expected_images(snapshot, receipts)
         proof = _check_images(snapshot, result.get('uploadedMedia'), identities)
+        return self._draft_receipt(snapshot, work_id, bindings, videos, proof)
+
+    @staticmethod
+    def _draft_receipt(snapshot, work_id, bindings, videos, proof):
         return dict(is_draft=True, site_work_id=work_id, episode_ids=bindings, bunny_videos=videos,
                     draft_version=snapshot.key.version, source_updated_on_synced=False,
-                    images=[key for key, _, _ in identities], image_proof=proof)
+                    images=[image.step_subject for image in (snapshot.cover, *snapshot.gallery)], image_proof=proof)
 
     def _post(self, snapshot, claim, payload, files, save):
         request = self.site._request('/api/script/videos/publish', method='POST', payload=payload)

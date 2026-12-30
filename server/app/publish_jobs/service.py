@@ -933,7 +933,11 @@ def _validate(snapshot, states, state, data):
                 if not isinstance(row, dict):
                     raise ValueError('site draft image proof is invalid')
                 _required_text(row, 'url')
-                if image.mode == 'r2':
+                if snapshot.compose_cover and image.role == 'cover':
+                    _expect(row, kind='composed')
+                    _required_text(row, 'value')
+                    _expect(state.checkpoint, composed_cover=row)
+                elif image.mode == 'r2':
                     _expect(row, kind='url', value=image.url, url=image.url)
                 else:
                     local = _data(states, key, _s('image', image.step_subject))
@@ -1010,6 +1014,9 @@ def _validate(snapshot, states, state, data):
     elif kind == 'bunny_ready':
         upload = _data(states, key, _s('bunny_upload', step.subject))
         _expect(data, library=snapshot.bunny_library, video_id=upload['video_id'], status=4)
+        if snapshot.compose_cover and step.subject == str(snapshot.gallery[0].episode_id):
+            _positive(data, 'width')
+            _positive(data, 'height')
     elif kind == 'download':
         r2 = _data(states, key, _s('r2_original', step.subject))
         _expect(data, site_episode_id=site['episode_ids'][step.subject], object_key=episode.object_key, size=r2['size'])

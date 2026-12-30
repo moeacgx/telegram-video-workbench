@@ -84,11 +84,13 @@ export const COVER_VARIABLES: CoverVariableMeta[] = [
   {key: '类型', token: '{类型}', label: '作品类型', hint: '合集显示「合集」，单集显示「单集」'},
 ];
 
+export const MAX_DIAGONAL_SHOTS = 8;
+
 export const COVER_LAYOUTS: {id: CoverLayoutId; name: string; maxShots: number}[] = [
   {id: 'comic-hero', name: '漫拼 C 位主图', maxShots: 13},
   {id: 'polaroid', name: '暗夜拍立得叠层', maxShots: 5},
   {id: 'auto', name: '智能横竖无裁切', maxShots: 6},
-  {id: 'diagonal', name: '斜切动感分屏', maxShots: 4},
+  {id: 'diagonal', name: '斜切动感分屏', maxShots: MAX_DIAGONAL_SHOTS},
 ];
 
 export const COVER_RATIOS: {id: CoverRatioId; name: string; w: number; h: number}[] = [
@@ -698,6 +700,46 @@ function drawPolygonImage(ctx: CanvasRenderingContext2D, shot: RenderShot, pts: 
   ctx.restore();
 }
 
+function renderDiagonal(ctx: CanvasRenderingContext2D, chosen: RenderShot[], gap: number, width: number, height: number) {
+  const used = Math.min(chosen.length, MAX_DIAGONAL_SHOTS);
+  const rows = used <= 4 ? 1 : height > width && used >= 7 ? 3 : 2;
+  const tilt = Math.round(width * 0.065) / 2;
+  let index = 0;
+  ctx.save();
+  ctx.strokeStyle = '#0d0f14';
+  ctx.lineWidth = Math.max(4, gap);
+  const dividers = new Path2D();
+  for (let row = 0; row < rows; row++) {
+    // 按选图顺序均分，多出的图从第一行开始分配。
+    const columns = Math.ceil((used - index) / (rows - row));
+    const top = Math.round(height * row / rows);
+    const bottom = Math.round(height * (row + 1) / rows);
+    if (row > 0) {
+      dividers.moveTo(0, top);
+      dividers.lineTo(width, top);
+    }
+    for (let col = 0; col < columns; col++) {
+      const left = width * col / columns;
+      const right = width * (col + 1) / columns;
+      const leftTilt = col === 0 ? 0 : tilt;
+      const rightTilt = col === columns - 1 ? 0 : tilt;
+      drawPolygonImage(ctx, chosen[index], [
+        [left + leftTilt, top], [right + rightTilt, top],
+        [right - rightTilt, bottom], [left - leftTilt, bottom],
+      ]);
+      if (col > 0) {
+        dividers.moveTo(left + tilt, top);
+        dividers.lineTo(left - tilt, bottom);
+      }
+      index++;
+    }
+  }
+  ctx.stroke(dividers);
+  ctx.restore();
+  const count = chosen.length > used ? `取前 ${used} 张` : `${used} 张`;
+  return {summary: `斜切动感分屏（${count} · ${rows} 行）`, used};
+}
+
 function drawBannerWatermark(ctx: CanvasRenderingContext2D, text: string, W: number, H: number, config: CoverConfig, onTop: boolean) {
   if (!text) return;
   ctx.save();
@@ -1155,28 +1197,8 @@ export function renderCoverCanvas(
     if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config, config.watermarkOnTop);
     layoutInfo = {summary: `智能匹配「${solved.name}」· 保留率 ${solved.avgRetained}%`, used: solved.pairs.length};
   } else {
-    const list = chosen.slice(0, 4);
-    const n = list.length;
-    const slant = Math.round(W * 0.065);
-    for (let i = 0; i < n; i++) {
-      const x1T = i === 0 ? 0 : (W / n) * i + slant / 2;
-      const x1B = i === 0 ? 0 : (W / n) * i - slant / 2;
-      const x2T = i === n - 1 ? W : (W / n) * (i + 1) + slant / 2;
-      const x2B = i === n - 1 ? W : (W / n) * (i + 1) - slant / 2;
-      drawPolygonImage(ctx, list[i], [[x1T, 0], [x2T, 0], [x2B, H], [x1B, H]]);
-    }
-    ctx.save();
-    ctx.strokeStyle = '#0d0f14';
-    ctx.lineWidth = Math.max(4, config.gap);
-    for (let i = 1; i < n; i++) {
-      ctx.beginPath();
-      ctx.moveTo((W / n) * i + slant / 2, 0);
-      ctx.lineTo((W / n) * i - slant / 2, H);
-      ctx.stroke();
-    }
-    ctx.restore();
+    layoutInfo = renderDiagonal(ctx, chosen, config.gap, W, H);
     if (texts.watermark) drawBannerWatermark(ctx, texts.watermark, W, H, config, config.watermarkOnTop);
-    layoutInfo = {summary: `斜切动感分屏（${n} 张）`, used: n};
   }
 
   drawTypographyOverlay(ctx, config, texts, W, H);

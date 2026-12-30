@@ -103,7 +103,7 @@ export type Episode={id:string,asset:string,title:string};
 export type Frame={id:string,episode:string,asset:string,ms:number|null,image:string,originId?:string,source?:'frame'|'upload'|'photo',name?:string,photoId?:string};
 export const frameLabel=(f:Frame)=>f.source==='upload'?`手传 · ${f.name||'图片'}`:f.source==='photo'?`Telegram 图片 · ${f.name||'图片'}`:`${time(f.ms,true)} · ${f.image?'已截图':'待截帧'}`;
 export type DraftPhoto={id:string;asset:string;image:string;name?:string};
-export type AutoCoverPlan={
+export type AutoCoverPlan={layout:'split'}|{
   layout:'comic-hero'|'polaroid'|'auto'|'diagonal';
   ratio:'16:9'|'3:4'|'4:3';
   accent:string;

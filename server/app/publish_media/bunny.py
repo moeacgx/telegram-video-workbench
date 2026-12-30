@@ -31,6 +31,8 @@ class BunnyVideo:
     title: str
     status: int
     progress: int | None = None
+    width: int | None = None
+    height: int | None = None
 
 
 class BunnyClient(Protocol):
@@ -103,7 +105,8 @@ class BunnyStreamMediaClient:
             collection = row.get('collectionId')
             progress = row.get('encodeProgress')
             return BunnyVideo(str(UUID(row['guid'])), str(library), str(UUID(collection)) if collection else None,
-                              title, status, progress if type(progress) is int and 0 <= progress <= 100 else None)
+                              title, status, progress if type(progress) is int and 0 <= progress <= 100 else None,
+                              row.get('width'), row.get('height'))
         except (KeyError, TypeError, ValueError, AttributeError):
             raise RemoteError('Bunny 视频详情缺少可验证的标识或状态') from None
 
@@ -328,7 +331,7 @@ class BunnyMedia:
             raise RemoteError('Bunny TUS 偏移与已确认进度不符')
         return offset
 
-    def ready(self, snapshot: FrozenSnapshot, upload: Receipt, save: Checkpoint) -> MediaResult:
+    def ready(self, snapshot: FrozenSnapshot, upload: Receipt, save: Checkpoint, *, need_dimensions=False) -> MediaResult:
         library, collection = snapshot.bunny_library, snapshot.bunny_collection_id
         video_id = upload.data['video_id']
         if upload.data.get('library') != library or (collection is not None and upload.data.get('collection_id') != collection):
@@ -342,6 +345,11 @@ class BunnyMedia:
             return MediaResult('retry', reason='Bunny 视频详情与上传回执不匹配')
         save({'status': video.status, 'encode_progress': video.progress})
         if video.status == 4:
+            if need_dimensions:
+                if any(type(n) is not int or n <= 0 for n in (video.width, video.height)):
+                    return MediaResult('retry', reason='等待 Bunny 返回首张截图所在分集的视频宽高。')
+                return MediaResult.success(library=library, video_id=video_id, status=4,
+                                           width=video.width, height=video.height)
             return MediaResult.success(library=library, video_id=video_id, status=4)
         if video.status in _PROCESSING_FAILED:
             return MediaResult('failed', reason=f'Bunny 处理失败（状态 {video.status}）。请检查同一视频的转码状态，处理后重新核验。')

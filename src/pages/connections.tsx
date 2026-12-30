@@ -119,7 +119,7 @@ function ConnectionForm({section,data,busy,dirty,mark,save,check,validation,depe
   }}>
     <fieldset disabled={busy||!data.writable} className="connection-fields"><legend>{title}</legend>
       {pair&&<>
-          <small>{name==='site'?'一把站点操作令牌用于目录读取和发布。读取目录需获准的 script.publish 或 metadata.write；创建元数据才需要 metadata.write。':'同一把视频库 API key 用于读取目录及上传视频。代码对目录接口和上传客户端使用同一密钥；Pull Zone 是分发地址，无需填写。'}</small>
+          <small>{name==='site'?'发布作品需 script.publish，憋佬仔斜切封面另需 script.media。读取目录可用 script.publish 或 metadata.write，创建元数据需 metadata.write。':'同一把视频库 API key 用于读取目录及上传视频。代码对目录接口和上传客户端使用同一密钥；Pull Zone 是分发地址，无需填写。'}</small>
           <small>目录凭据{data.configured[first]?'已保存':'待补充'}，{name==='site'?'发布':'上传'}凭据{data.configured[second]?'已保存':'待补充'}。</small>
           {Boolean(data.configured[first])!==Boolean(data.configured[second])&&<small>请重新填写并保存{sharedLabel}，补齐两项凭据。</small>}
           <small>填写一次即可分别加密保存。留空保留已有凭据。</small>

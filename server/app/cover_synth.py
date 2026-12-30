@@ -28,6 +28,7 @@ PALETTES: dict[str, tuple[str, str]] = {
 }
 
 MAX_COVER_SHOTS = 13
+MAX_DIAGONAL_SHOTS = 8
 MAX_WEBP_BYTES = 1_900_000
 
 
@@ -425,18 +426,11 @@ def _render_auto(
     return canvas
 
 
-def _render_diagonal(
-    shots: list[_Shot],
-    w: int,
-    h: int,
-    gap: int,
-    under_wm: Image.Image | None,
-) -> Image.Image:
-    canvas = Image.new('RGBA', (w, h), (10, 12, 17, 255))
-    picked = shots[:4]
-    n = len(picked)
+def _draw_diagonal_row(canvas: Image.Image, shots: list[_Shot], top: int, bottom: int, gap: int) -> None:
+    w, h = canvas.width, bottom - top
+    n = len(shots)
     slant = round(w * 0.065)
-    for i, shot in enumerate(picked):
+    for i, shot in enumerate(shots):
         x1t = 0.0 if i == 0 else (w / n) * i + slant / 2.0
         x1b = 0.0 if i == 0 else (w / n) * i - slant / 2.0
         x2t = float(w) if i == n - 1 else (w / n) * (i + 1) + slant / 2.0
@@ -452,16 +446,39 @@ def _render_diagonal(
         ImageDraw.Draw(hi_mask).polygon(rel_pts, fill=255)
         mask = hi_mask.resize((rw, h), Image.Resampling.LANCZOS)
         fitted.putalpha(mask)
-        canvas.alpha_composite(fitted, dest=(min_x, 0))
+        canvas.alpha_composite(fitted, dest=(min_x, top))
     if n > 1:
         draw = ImageDraw.Draw(canvas)
         line_w = max(4, gap)
         for i in range(1, n):
             draw.line(
-                [((w / n) * i + slant / 2.0, 0), ((w / n) * i - slant / 2.0, h)],
+                [((w / n) * i + slant / 2.0, top), ((w / n) * i - slant / 2.0, bottom)],
                 fill=(13, 15, 20, 255),
                 width=line_w,
             )
+
+
+def _render_diagonal(
+    shots: list[_Shot],
+    w: int,
+    h: int,
+    gap: int,
+    under_wm: Image.Image | None,
+) -> Image.Image:
+    canvas = Image.new('RGBA', (w, h), (10, 12, 17, 255))
+    # 和编辑台预览一致，横版 7 张分为 4+3，竖版分为 3+2+2。
+    count = len(shots)
+    rows = 1 if count <= 4 else 3 if h > w and count >= 7 else 2
+    start = 0
+    draw = ImageDraw.Draw(canvas)
+    for row in range(rows):
+        columns = math.ceil((count - start) / (rows - row))
+        top = round(h * row / rows)
+        bottom = round(h * (row + 1) / rows)
+        _draw_diagonal_row(canvas, shots[start:start + columns], top, bottom, gap)
+        if row:
+            draw.line([(0, top), (w, top)], fill=(13, 15, 20, 255), width=max(4, gap))
+        start += columns
     if under_wm is not None:
         canvas.alpha_composite(under_wm)
     return canvas
@@ -490,7 +507,8 @@ def synthesize_cover_webp(
         raise ValueError('没有可用于自动合成封面的截图。')
     w, h = RATIOS.get(ratio, RATIOS['16:9'])
     shots: list[_Shot] = []
-    for raw in shot_bytes_list[:MAX_COVER_SHOTS]:
+    limit = MAX_DIAGONAL_SHOTS if layout == 'diagonal' else MAX_COVER_SHOTS
+    for raw in shot_bytes_list[:limit]:
         im = _open_rgba(raw)
         iw, ih = im.size
         if iw <= 0 or ih <= 0:

@@ -98,7 +98,7 @@ export async function withAttachments(draft:Draft):Promise<Draft>{
   const photos=[];
   for(const photo of draft.photos??[])photos.push({...photo,image:photo.image?await uploadImage(photo.image):''});
   let autoCover=draft.autoCover;
-  if(autoCover){
+  if(autoCover&&autoCover.layout!=='split'){
     autoCover={
       ...autoCover,
       ...(autoCover.overlayUrl?{overlayUrl:await uploadImage(autoCover.overlayUrl)}:{}),
