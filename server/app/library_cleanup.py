@@ -62,7 +62,7 @@ def reader(db, asset_id):
         yield
 
 
-def _check_use(conn, asset_id, row, *, removing, drop_drafts=False):
+def _check_use(conn, asset_id, row, *, action: Action, removing):
     chat, message = row['source_chat_id'], row['source_message_id']
     if chat is not None:
         account = row.get('source_account') or ''
@@ -102,7 +102,7 @@ def _check_use(conn, asset_id, row, *, removing, drop_drafts=False):
                     "WHERE e.kind='dm' AND e.state='queued' AND r.asset_id=%s LIMIT 1",
                     (asset_id, asset_id, asset_id)).fetchone():
         raise Skip('收片、回执核对或标题同步中')
-    if not removing and row.get('origin') == 'merged':
+    if action == 'cache' and row.get('origin') == 'merged':
         raise Skip('本地合并视频不能只清理原片缓存，如需释放空间请移除素材')
     if conn.execute(
         "SELECT 1 FROM video_merge_jobs WHERE state IN ('queued','running') "
@@ -132,7 +132,7 @@ def _check_use(conn, asset_id, row, *, removing, drop_drafts=False):
         raise Skip('发布任务尚未完成')
     pending_drafts = []
     for draft in references:
-        if draft['pending'] and drop_drafts and not (draft['prepared'] or draft['queued']):
+        if draft['pending'] and action == 'remove' and not (draft['prepared'] or draft['queued']):
             pending_drafts.append((draft['id'], draft['version'], draft['title']))
     return [(d['id'], d['version']) for d in references if d['failed']], pending_drafts
 
@@ -148,10 +148,8 @@ def _pending_drafts_for(conn, asset_id):
     ).fetchall()]
 
 
-def _lock(conn, asset_id, *, removing, drop_drafts=False):
+def _lock(conn, asset_id, *, action: Action, removing):
     # Never compete with a queued worker's nonblocking claim or promotion lock.
-    if not removing and row.get('origin') == 'merged':
-        raise Skip('本地合并视频不能只清理原片缓存，如需释放空间请移除素材')
     if conn.execute(
         "SELECT 1 FROM video_merge_jobs WHERE state IN ('queued','running') "
         'AND (waiting_for = %s OR source_asset_ids @> to_jsonb(ARRAY[%s::text])) LIMIT 1',
@@ -173,7 +171,7 @@ def _lock(conn, asset_id, *, removing, drop_drafts=False):
     if row['trashed_at'] is not None:
         raise Skip('素材已移除')
     row['failed_preparations'], row['pending_drafts'] = _check_use(
-        conn, asset_id, row, removing=removing, drop_drafts=drop_drafts)
+        conn, asset_id, row, action=action, removing=removing)
     if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked',
                         (f'wvb-telegram-original:{asset_id}',)).fetchone()['locked']:
         raise Skip('原片正在下载')
@@ -289,7 +287,7 @@ def _one(conn, auth, cache, target, action, apply, *, expected_drafts=None, dele
     asset_id = target.id
     deleted_now = []
     with conn.transaction(), ExitStack() as stack:
-        row = _lock(conn, asset_id, removing=apply and action == 'remove', drop_drafts=action == 'remove')
+        row = _lock(conn, asset_id, action=action, removing=apply and action == 'remove')
         candidate = None
         if row['media_kind'] == 'video':
             candidate = stack.enter_context(_cache_file(cache, asset_id, PgOriginalJobs(conn), optional=action == 'remove'))
