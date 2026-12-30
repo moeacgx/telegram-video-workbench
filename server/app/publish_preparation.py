@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 
 from . import store, telegram_application
-from .cover_synth import MAX_COVER_SHOTS, synthesize_cover_webp
+from .cover_synth import MAX_COVER_SHOTS, MAX_DIAGONAL_SHOTS, synthesize_cover_webp
 from .drafts import attachment_id
 from .frames import NoFrameError, frame_jpeg
 from .intake import PgIntakeStore
@@ -148,7 +148,7 @@ class Preparation:
             return
         _, _, draft = loaded
         plan = draft.autoCover
-        if plan is None:
+        if plan is None or draft.compose_cover:
             return
         if self.files is None:
             raise HTTPException(503, '附件存储未配置，无法后台自动合成封面。')
@@ -168,7 +168,8 @@ class Preparation:
                 raise HTTPException(409, '自动合成封面所需附件不存在。')
             return self.files.verify(att['storage_key'], att['sha256']).read_bytes()
 
-        shot_bytes = [read_att(f.image) for f in frames_with_img[:MAX_COVER_SHOTS]]
+        limit = MAX_DIAGONAL_SHOTS if plan.layout == 'diagonal' else MAX_COVER_SHOTS
+        shot_bytes = [read_att(f.image) for f in frames_with_img[:limit]]
         overlay_bytes = read_att(plan.overlayUrl) if plan.overlayUrl else None
         under_wm_bytes = read_att(plan.underHeroWatermarkUrl) if plan.underHeroWatermarkUrl else None
         cover_bytes = synthesize_cover_webp(

@@ -56,7 +56,8 @@ class PublishMedia:
         if kind == 'bunny_ready':
             if upload_receipt is None or claim.action != 'execute':
                 raise ValueError('Bunny 就绪核验需要已验证的上传回执和执行凭据')
-            return self.bunny.ready(snapshot, upload_receipt, save)
+            need_dimensions = snapshot.compose_cover and snapshot.gallery[0].episode_id == episode.episode_id
+            return self.bunny.ready(snapshot, upload_receipt, save, need_dimensions=need_dimensions)
 
         source = source_receipt.data if source_receipt is not None else {}
         if source and source.get('source_version') != episode.original.version:

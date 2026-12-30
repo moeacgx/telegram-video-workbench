@@ -145,7 +145,10 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
         if any(not photo.image for photo in draft.photos):
             if problem := telegram_read_problem():
                 reasons.append(problem)
-        if draft.autoCover is not None:
+        if draft.compose_cover:
+            if problem := draft.compose_cover_problem():
+                reasons.append(problem)
+        elif draft.autoCover is not None:
             if not draft.frames:
                 reasons.append('开启后台自动合成封面时，请至少添加 1 个截图时间点或截图。')
             else:
@@ -333,6 +336,13 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                 'imageDomain': snapshot.image_domain,
             }
 
+        images = [image_view(image, att_types) for image in all_images]
+        if not album and snapshot.compose_cover and snapshot.cover.frame_id is not None:
+            proof = draft_evidence.get('image_proof')
+            url = proof[0]['url'] if proof else None
+            if url and url.startswith('/'):
+                url = key.site + url
+            images[0].update(previewUrl=url, directory=None, quality=None)
         return {
             'workId': str(key.work_id), 'version': key.version, 'title': snapshot.title,'site':key.site,'readonly':readonly,
             'confirmedAt': confirmed_at,
@@ -341,7 +351,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
             'episodes': [{'id': str(ep.episode_id), 'number': ep.number, 'title': ep.title,
                           'assetId': ep.asset_id, 'originalCacheUrl': f'/api/assets/{ep.asset_id}/original-cache'}
                          for ep in snapshot.episodes],
-            'images': [image_view(image, att_types) for image in all_images],
+            'images': images,
             'superseded': status.superseded, 'published': status.published,
             'workUrl': public.state.receipt.data['url'] if status.published else None,
             'sourceDateUnsynced': (getattr(snapshot, 'source_updated_on', None) is not None
@@ -609,6 +619,8 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                         or body.defaultsRevision != revision or (prior and prior['service_revision'] != current.revision)):
                     raise HTTPException(409, '发布配置已变更，请核对后保存新版本。')
                 if not album:
+                    if problem := draft.compose_cover_problem():
+                        raise HTTPException(422, problem)
                     has_cover_or_auto = bool(draft.cover) or bool(draft.autoCover and draft.frames)
                     if not has_cover_or_auto or (draft.mode != 'single' and any(not ep.title.strip() for ep in draft.episodes)):
                         raise HTTPException(422, '请填写合集分集标题并选择封面（或开启后台自动合成封面）。')
@@ -817,10 +829,11 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                     'origin': None,
                     'name': '自动合成封面.webp',
                 })
-                updated_snapshot = snapshot.model_copy(update={'cover': updated_cover})
+                # 只替换封面，防止新版本的默认字段改变历史快照的其他内容。
                 conn.execute(
-                    'UPDATE publish_jobs SET snapshot = %s WHERE site = %s AND work_id = %s AND version = %s',
-                    (Jsonb(updated_snapshot.model_dump(mode='json')), key.site, key.work_id, key.version),
+                    """UPDATE publish_jobs SET snapshot = jsonb_set(snapshot, '{cover}', %s)
+                       WHERE site = %s AND work_id = %s AND version = %s""",
+                    (Jsonb(updated_cover.model_dump(mode='json')), key.site, key.work_id, key.version),
                 )
                 conn.execute(
                     'INSERT INTO publish_attachment_pins (site, work_id, version, attachment_id) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING',

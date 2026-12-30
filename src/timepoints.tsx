@@ -70,8 +70,8 @@ export function useTimepoints(options:Options){
     const photoId=frame.source==='photo'?frame.photoId:undefined;
     const frames=draft.frames.filter(f=>f.id!==frame.id);
     let cover=draft.cover;
-    // A Telegram photo keeps working as a direct photo cover when its gallery position is removed.
-    if(isCover)cover=photoId?{name:(draft.cover?.name||frame.name||'图片').slice(0,300),image:frame.image,photoId}:null;
+    // 单图封面可继续引用移出图集的 Telegram 图片，站点拼图只使用当前图集。
+    if(isCover)cover=photoId&&!options.review.siteCover?{name:(draft.cover?.name||frame.name||'图片').slice(0,300),image:frame.image,photoId}:null;
     let photos=draft.photos;
     if(photoId&&photos){
       const used=frames.some(f=>f.photoId===photoId)||cover?.photoId===photoId
@@ -80,7 +80,8 @@ export function useTimepoints(options:Options){
     }
     edit({frames,...(cover!==draft.cover?{cover}:{}),...(photos!==draft.photos?{photos}:{})});
     setIssue('');
-    if(isCover&&!photoId)setNotice('已移除封面时间点，请重新选择封面。');
+    if(options.review.siteCover)setNotice('已移除该图片位置。');
+    else if(isCover&&!photoId)setNotice('已移除封面时间点，请重新选择封面。');
     else if(photoId)setNotice(isCover?'已移除图片位置，封面仍使用这张 Telegram 图片。':'已移除该图片位置。');
   }
 
@@ -128,7 +129,7 @@ export function useTimepoints(options:Options){
     const order=(id:string)=>draft.episodes.findIndex(e=>e.id===id);
     if(!draft.fixedGalleryOrder)frames.sort((a,b)=>order(a.episode)-order(b.episode)||(a.ms??0)-(b.ms??0));
     const first=frames[0];
-    cover??={frameId:first.id,image:first.image,name:`第 ${order(first.episode)+1} 集 · ${first.source==='photo'?frameLabel(first):time(first.ms,true)}`};
+    if(!options.review.siteCover)cover??={frameId:first.id,image:first.image,name:`第 ${order(first.episode)+1} 集 · ${first.source==='photo'?frameLabel(first):time(first.ms,true)}`};
     const next={...draft,frames,cover,revision:crypto.randomUUID()};
     edit(next);
     if(only)setNotice(updated?'已更新时间点，提交后重新截帧。':`已添加 ${frames.length-draft.frames.length} 个时间点，提交后截帧。`);
@@ -138,6 +139,7 @@ export function useTimepoints(options:Options){
   function validationIssues(next:Draft):string[]{
     const list:string[]=[];
     if(!next.title.trim()||(!single&&next.episodes.some(e=>!e.title.trim())))list.push('请填写作品和分集标题。');
+    if(options.review.siteCover&&next.frames.length<5)list.push('憋佬仔斜切封面至少需要 5 张截图，请补充截图或改用单图封面。');
     if(!next.cover&&!(options.autoCoverReady&&next.frames.length>0))list.push(options.autoCoverReady?'请先填写截图时间点、上传截图，或手动上传一张封面。':'请从截图时间点选择封面，或上传海报。');
     if(next.permission==='付费'&&!(Number(next.metadata?.price)>0))list.push('请填写有效的站点价格。');
     if(options.review.bunnyIssue)list.push(options.review.bunnyIssue);

@@ -17,6 +17,7 @@ export type ReviewDetails={
   images:ImageRoutes|null;
   fields:{name:string;values:string[]}[];
   autoCoverName?:string;
+  siteCover?:boolean;
 };
 
 type SourceCheck={ready:boolean;downloading?:boolean;error?:string};
@@ -142,13 +143,13 @@ type PreviewProps=ReviewDetails&{
   close:()=>void;
 };
 
-export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,autoCoverName,makePublic,issues,children,close}:PreviewProps){
+export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,autoCoverName,siteCover,makePublic,issues,children,close}:PreviewProps){
   const {media,refresh,retrieve,retrieving,retrievalError}=usePreviewMedia(draft);
   const [playing,setPlaying]=useState('');
   const [playError,setPlayError]=useState(false);
   const [expanded,setExpanded]=useState('');
   const [lightbox,setLightbox]=useState<{items:PhotoLightboxItem[];index:number}|null>(null);
-  const cover=draft.frames.find(f=>f.id===draft.cover?.frameId);
+  const cover=siteCover?undefined:draft.frames.find(f=>f.id===draft.cover?.frameId);
   const coverPhoto=draft.cover?.photoId?(draft.photos??[]).find(p=>p.id===draft.cover?.photoId):undefined;
   const episodeNumbers=new Map(draft.episodes.map((episode,index)=>[episode.id,index+1]));
   const checking=draft.episodes.some(e=>!media.sources[e.asset]);
@@ -193,7 +194,10 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,auto
   return <>
     <div className="review-content">
       <section className="review-summary">
-        <figure>{picture(cover,'作品封面')}<figcaption>{autoCoverName?`后台自动合成封面 · ${autoCoverName}${cover?`（C位：第 ${episodeNumbers.get(cover.episode)} 集）`:''}`:`封面${cover?` · 第 ${episodeNumbers.get(cover.episode)} 集`:''}`}</figcaption></figure>
+        <figure>
+          {siteCover?<span className="review-placeholder">按图集顺序取前 {Math.min(draft.frames.length,8)} 张</span>:picture(cover,'作品封面')}
+          <figcaption>{autoCoverName?`后台自动合成封面 · ${autoCoverName}${cover?`（C位：第 ${episodeNumbers.get(cover.episode)} 集）`:''}`:`封面${cover?` · 第 ${episodeNumbers.get(cover.episode)} 集`:''}`}</figcaption>
+        </figure>
         <div>
           <h3>{draft.title.trim()||'未填写标题'}</h3>
           <p className="review-note">{draft.note||'未填写简介'}</p>
@@ -250,8 +254,8 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,auto
         </li>)}</ol>
       </section>
       <section>
-        <dl><dt>封面上传</dt><dd>{destination(coverRoute)}</dd><dt>图集上传</dt><dd>{destination(shotRoute)}</dd></dl>
-        {(coverRoute?.mode==='r2'||shotRoute?.mode==='r2')&&<p>上传到公开 R2 桶的图片可能先于作品公开。</p>}
+        <dl><dt>封面上传</dt><dd>{siteCover?'憋佬仔站点合成':destination(coverRoute)}</dd><dt>图集上传</dt><dd>{destination(shotRoute)}</dd></dl>
+        {((!siteCover&&coverRoute?.mode==='r2')||shotRoute?.mode==='r2')&&<p>上传到公开 R2 桶的图片可能先于作品公开。</p>}
       </section>
     </div>
     <div className="review-actions">

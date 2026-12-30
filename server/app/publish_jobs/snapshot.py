@@ -158,6 +158,7 @@ class FrozenSnapshot(FrozenModel):
     episodes: tuple[FrozenEpisode, ...]
     cover: FrozenImage
     gallery: tuple[FrozenImage, ...]
+    compose_cover: bool = False
     image_defaults_revision: int | None = None
     episode_cover_policy: Literal['collection', 'first_shot'] = 'collection'
 
@@ -426,7 +427,11 @@ def resolve_images(draft: Draft, originals: Mapping[str, Original], settings: Se
     cover_route = draft.routes.cover if draft.routes and draft.routes.cover else settings.cover
     shot_route = draft.routes.shots if draft.routes and draft.routes.shots else settings.shots
     entries = []
-    if draft.cover:
+    if draft.compose_cover and draft.frames:
+        # 站点托管的截图随草稿上传，首图只用作取得截图地址前的临时封面。
+        first = draft.frames[0]
+        entries.append(('cover', first.id, first.image, Route(mode='site', path=''), first, None, '憋佬仔斜切封面'))
+    elif draft.cover:
         cover_frame = next((f for f in draft.frames if f.id == draft.cover.frameId), None)
         cover_id = draft.cover.id or (cover_frame.id if cover_frame else (draft.cover.photoId if not draft.cover.image else attachment_id(draft.cover.image)))
         entries.append(('cover', cover_id, draft.cover.image, cover_route, cover_frame, None, draft.cover.name))
@@ -593,7 +598,9 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
     site_metadata = draft.metadata if draft.metadata is not None else DraftSiteMetadata.model_validate(metadata or {})
     if problem := price_blocker(draft.permission, site_metadata.price):
         raise ValueError(problem)
-    if not draft.cover:
+    if problem := draft.compose_cover_problem():
+        raise ValueError(problem)
+    if not draft.cover and not draft.compose_cover:
         raise ValueError('choose a cover before confirming publication')
     if any(e.asset not in originals for e in draft.episodes):
         raise ValueError('each episode needs a pinned original locator and version')
@@ -630,6 +637,6 @@ def freeze(key: SnapshotKey, draft: Draft, originals: Mapping[str, Original], se
                           image_bucket=r2_bucket(settings.image_bucket), image_domain=settings.image_domain,
                           bunny_library=settings.bunny_library,
                           bunny_collection_id=collection,
-                          episodes=tuple(episodes), cover=cover, gallery=gallery,
+                          episodes=tuple(episodes), cover=cover, gallery=gallery, compose_cover=draft.compose_cover,
                           image_defaults_revision=settings.image_defaults_revision,
                           episode_cover_policy=settings.episode_cover_policy)

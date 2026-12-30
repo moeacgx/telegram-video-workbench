@@ -140,7 +140,7 @@ class Cover(_Strict):
 
 
 class AutoCoverPlan(_Strict):
-    layout: Literal['comic-hero', 'polaroid', 'auto', 'diagonal'] = 'comic-hero'
+    layout: Literal['split', 'comic-hero', 'polaroid', 'auto', 'diagonal'] = 'split'
     ratio: Literal['16:9', '3:4', '4:3'] = '16:9'
     accent: str = Field(default='#ff8fb8', pattern=r'^#[0-9a-fA-F]{6}$')
     gap: int = Field(default=10, strict=True, ge=0, le=28)
@@ -191,6 +191,15 @@ class Draft(_Strict):
     fixedGalleryOrder: bool | None = None
     cover: Cover | None = None
     autoCover: AutoCoverPlan | None = None
+
+    @property
+    def compose_cover(self) -> bool:
+        return self.autoCover is not None and self.autoCover.layout == 'split'
+
+    def compose_cover_problem(self) -> str | None:
+        if self.compose_cover and len(self.frames) < 5:
+            return '憋佬仔斜切封面至少需要 5 张截图，请补充截图或改用单图封面。'
+        return None
 
     @field_validator('publishedAt')
     @classmethod

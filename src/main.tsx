@@ -982,7 +982,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     if(D.cover&&!D.cover.frameId)return false;
     return coverPresetStore.autoCoverByDefault;
   });
-  const [autoCoverPresetId,setAutoCoverPresetId]=useState<string>(()=>coverPresetStore.defaultPresetId);
+  const [autoCoverPresetId,setAutoCoverPresetId]=useState('split');
   const [autoCoverCustom,setAutoCoverCustom]=useState<{config:CoverConfig;name:string}|null>(null);
   const [dropZone,setDropZone]=useState('');
   const imageOperation=useRef(false),alive=useRef(true),latest=useRef(D);
@@ -999,6 +999,8 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const hasPendingRawPoints=D.episodes.some(e=>Boolean(raw[e.id]?.text?.trim()));
   const hasTimepoints=D.frames.some(f=>f.source!=='upload'&&f.source!=='photo')||hasPendingRawPoints;
   const autoCoverActive=server&&autoCoverEnabled&&(D.frames.length>0||hasPendingRawPoints);
+  const siteCover=autoCoverActive&&!autoCoverCustom&&autoCoverPresetId==='split';
+  const autoCoverName=siteCover?'憋佬仔斜切':activeAutoCover.name;
   const coverVars=buildCoverVariables({
     title:D.title,
     author:parts.author,
@@ -1017,6 +1019,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     if(!server||!autoCoverEnabled||!next.frames.length){
       return next.autoCover?{...next,autoCover:null}:next;
     }
+    if(siteCover)return {...next,autoCover:{layout:'split'}};
     const cfg=activeAutoCover.config;
     const baked=bakeCoverOverlayLayers(cfg,coverVars);
     return {
@@ -1035,7 +1038,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   };
   const points=useTimepoints({draft:D,raw,setRaw,switchTo,setIssue,setNotice,edit,submitDraft,cleanupDraft,publicMode,choosePublicMode,
     review:{bunnyName:bunny.collection?.name,bunnyIssue:bunny.issue,images:imageSettings,fields,
-      autoCoverName:autoCoverActive?activeAutoCover.name:undefined},
+      autoCoverName:autoCoverActive?autoCoverName:undefined,siteCover},
     busy:saving||readingImages,formal,defaults:sharedSettings?.defaultsRevision,single,
     autoCoverReady:server&&autoCoverEnabled,
     prepareDraft:prepareAutoCoverDraft,
@@ -1043,12 +1046,14 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
   const busy=saving||points.locked||readingImages;
   function chooseFrameCover(f:Frame){
     if(busy)return;
+    if(siteCover)setAutoCoverEnabled(false);
     const photos=D.photos??[];
     const photoId=f.source==='photo'?f.photoId:undefined;
     const nextPhotos=photoId&&!photos.some(photo=>photo.id===photoId)
       ?[...photos,{id:photoId,asset:f.asset,image:f.image,name:f.name}]
       :photos;
     edit({cover:{frameId:f.id,image:f.image,name:`第 ${number(f.episode)} 集 · ${frameLabel(f)}`.slice(0,300)},
+      ...(siteCover?{autoCover:null}:{}),
       ...(nextPhotos!==photos?{photos:nextPhotos}:{})});
     setIssue('');
   }
@@ -1149,7 +1154,7 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
     onDrop:(e:DragEvent)=>{e.preventDefault();e.stopPropagation();setDropZone('');if(busy)return;if(e.dataTransfer.types.includes('Files')){void addImages(Array.from(e.dataTransfer.files),poster);return}if(poster){const id=e.dataTransfer.getData('application/x-winter-frame'),f=D.frames.find(f=>f.id===id);if(f)chooseFrameCover(f)}}
   }}
   const input=ep?raw[ep.id]:undefined;
-  const coverFrame=D.frames.find(f=>f.id===D.cover?.frameId);
+  const coverFrame=siteCover?undefined:D.frames.find(f=>f.id===D.cover?.frameId);
   const coverPhoto=D.cover?.photoId?(D.photos??[]).find(p=>p.id===D.cover?.photoId):undefined;
   const coverAsset=coverFrame?.asset??coverPhoto?.asset??current?.id;
   const openCoverMaker=()=>{
@@ -1184,14 +1189,14 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
       {...sortable('frame',f.id,from=>moveFrame(D.frames.findIndex(x=>x.id===from),i))} onKeyDown={keySort(i,D.frames.length,to=>moveFrame(i,to))}>
       <button className="frame-pick" draggable={!busy} onClick={()=>selectEpisode(f.episode)} disabled={busy} aria-label={`定位图 ${i+1} 至${cardOf(f.asset).title} ${frameLabel(f)}`}>
         {f.image?<img draggable={false} src={f.image} alt={`${cardOf(f.asset).title} ${frameLabel(f)}`}/>:pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}
-        <span>{String(i+1).padStart(2,'0')}</span>{D.cover?.frameId===f.id&&<em>封面</em>}
+        <span>{String(i+1).padStart(2,'0')}</span>{coverFrame===f&&<em>封面</em>}
       </button>
       <div className="frame-info"><strong>第 {number(f.episode)} 集 · {frameLabel(f)}</strong><small>{cardOf(f.asset).title}</small></div>
       <div className="frame-actions"><span draggable={!busy} className="handle" title="拖动图片"><GripVertical size={14}/></span>
          <Controls name={`图 ${i+1}`} index={i} count={D.frames.length} move={to=>moveFrame(i,to)}/>
-          <Button className="small" variant="ghost" disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>chooseFrameCover(f)}>{D.cover?.frameId===f.id?'封面':'设封面'}</Button>
+          <Button className="small" variant="ghost" disabled={busy} aria-pressed={coverFrame===f} onClick={()=>chooseFrameCover(f)}>{coverFrame===f?'封面':'设封面'}</Button>
           {f.source==='photo'&&<Button className="small" variant="ghost" disabled={busy} onClick={()=>choosePhotoCoverOnly(f)}>仅作封面</Button>}
-         <Button className="icon danger" variant="ghost" disabled={busy||(D.cover?.frameId===f.id&&f.source!=='photo')} title={D.cover?.frameId===f.id?(f.source==='photo'?'移除图片（封面改为该图片直用）':'请先更换封面'):'移除图片'} aria-label={`移除图 ${i+1}`} onClick={()=>points.removePoint(f)}><X size={13}/></Button>
+         <Button className="icon danger" variant="ghost" disabled={busy||(coverFrame===f&&f.source!=='photo')} title={coverFrame===f?(f.source==='photo'?'移除图片（封面改为该图片直用）':'请先更换封面'):'移除图片'} aria-label={`移除图 ${i+1}`} onClick={()=>points.removePoint(f)}><X size={13}/></Button>
       </div>
     </li>)}</ol>
   </details>;
@@ -1264,10 +1269,10 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
               single={single} durations={durations}
               onChange={changeWorkTitle} people={selectedNames('person')} outfits={selectedNames('outfit')} playstyles={selectedNames('playstyle')}/>
             <label>简介<textarea rows={2} value={D.note} disabled={busy} placeholder="写一段作品介绍" onChange={e=>edit({note:e.target.value})}/></label>
-            <div className="postcard"><div className="poster-art">{D.cover?.image&&!autoCoverActive?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')&&!autoCoverActive?'Telegram 原图':autoCoverActive?'后台自动合成':D.cover?'待截帧':'素材预览'):autoCoverActive?<>后台合成</>:D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{autoCoverActive?`自动合成封面 · ${activeAutoCover.name}${coverFrame?`（C位：第 ${number(coverFrame.episode)} 集 ${frameLabel(coverFrame)}）`:''}`:coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
+            <div className="postcard"><div className="poster-art">{D.cover?.image&&!autoCoverActive?<img src={D.cover.image} alt="作品封面"/>:server&&coverAsset?pendingPreview(coverAsset,(D.cover?.photoId||coverFrame?.source==='photo')&&!autoCoverActive?'Telegram 原图':autoCoverActive?'后台自动合成':D.cover?'待截帧':'素材预览'):autoCoverActive?<>后台合成</>:D.cover?<>待截帧</>:<ImagePlus size={20}/>}</div><div className="postcard-body"><h3>{autoCoverActive?`自动合成封面 · ${autoCoverName}${coverFrame?`（C位：第 ${number(coverFrame.episode)} 集 ${frameLabel(coverFrame)}）`:''}`:coverFrame?`封面取自第 ${number(coverFrame.episode)} 集 · ${frameLabel(coverFrame)}`:D.cover?.name||'未选封面'}</h3>
               <div className="postcard-actions"><input hidden ref={posterInput} type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择本地海报" onChange={(e:ChangeEvent<HTMLInputElement>)=>{const files=Array.from(e.target.files??[]);e.target.value='';void addImages(files,true)}}/><Button data-paste-target="cover" className={`image-drop ${dropZone==='cover'?'drag-over':''}`} disabled={busy} {...imageDrop(true)} onClick={()=>posterInput.current?.click()}><Upload size={18}/><span><strong>拖入一张海报或点击选择</strong><small>JPG、PNG、WebP · 最多 2 MB · 也可拖入图集图片或聚焦后 Ctrl+V 粘贴</small></span></Button>
               <Button type="button" className="small" disabled={busy} onClick={openCoverMaker}><Sparkles size={13}/>自动合成封面</Button>
-              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={D.cover?.frameId===f.id} onClick={()=>{chooseFrameCover(f);setNotice(autoCoverActive?'已将该截图设为自动合成封面时的 C 位主图':'已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}
+              {!!D.frames.length&&<Modal label="从截图选封面" description="选择一张截图作为主封面，图集顺序和张数保持不变。" trigger={<Button className="small" disabled={busy}>从截图选封面</Button>}><div className="cover-options">{D.frames.map((f,i)=><Button key={f.id} disabled={busy} aria-pressed={coverFrame===f} onClick={()=>{chooseFrameCover(f);setNotice(autoCoverActive&&!siteCover?'已将该截图设为自动合成封面时的 C 位主图':'已选用截图作为封面')}}>{f.image?<img src={f.image} alt=""/>:server&&pendingPreview(f.asset,f.source==='photo'?'Telegram 原图':'待截帧')}第 {number(f.episode)} 集 · 图 {i+1} · {frameLabel(f)}</Button>)}</div></Modal>}
               {server&&!autoCoverEnabled&&(D.frames.length>0||hasPendingRawPoints)&&<Button type="button" className="small" variant="ghost" disabled={busy} onClick={()=>{setCoverPresetStore(loadCoverPresetStore());setAutoCoverEnabled(true);setIssue('');setNotice('已恢复后台自动合成封面：提交后将按所选预设自动拼图合成封面。')}}>恢复后台自动合成</Button>}</div>
               {autoCoverActive&&<div className="auto-cover-box">
                 <div className="auto-cover-controls">
@@ -1291,11 +1296,12 @@ function Editor({draft:D,target,server,formal,importOptions,onSubmitted,publicMo
                       setAutoCoverPresetId(val);
                     }}>
                     {autoCoverCustom&&<option value="__custom__">自定义：{autoCoverCustom.name}</option>}
-                    {coverPresets.map(p=><option key={p.id} value={p.id}>{p.name}{p.id===coverPresetStore.defaultPresetId?'（默认）':''}</option>)}
+                    <option value="split">憋佬仔斜切（默认）</option>
+                    {coverPresets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
                     <option value="__off__">不用自动合成（改用单图封面）</option>
                   </select>
-                  <Button type="button" className="small" variant="ghost" disabled={busy} onClick={openCoverMaker}>调整样式与文字</Button>
-                  <small>{hasTimepoints?'提交后后台自动按时间点截帧放入作品截图，并连同已有截图一并拼图合成封面；未填时间点的分集不走服务器截帧。':'当前未填时间点，不走服务器截帧；提交后将直接用已上传截图合成封面（或切回单图封面 / 手传海报）。'}</small>
+                  {!siteCover&&<Button type="button" className="small" variant="ghost" disabled={busy} onClick={openCoverMaker}>调整样式与文字</Button>}
+                  <small>{siteCover?'按图集顺序取前 5～8 张截图，跟随首图所在分集的画幅，居中显示作品标题（最多 80 字）。':hasTimepoints?'提交后后台按时间点截帧，与已有截图一起合成封面。':'提交后使用已上传截图合成封面。'}</small>
                 </div>
               </div>}
               <CoverMakerModal open={coverMakerOpen} onOpenChange={open=>{setCoverMakerOpen(open);if(!open)setCoverPresetStore(loadCoverPresetStore())}}

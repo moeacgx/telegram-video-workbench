@@ -319,14 +319,14 @@ export function CoverPresetStudio(props: {
     const next = setDefaultCoverPreset(store, presetId);
     setStore(next);
     const target = allCoverPresets(next).find(p => p.id === presetId);
-    setStatusMsg(target ? `已将「${target.name}」设为默认封面预设，编辑台与后台自动合成将默认套用。` : '');
+    setStatusMsg(target ? `已将「${target.name}」设为本地封面编辑器的默认预设。` : '');
   }
 
   function handleToggleAutoCoverDefault(enabled: boolean) {
     const next = setAutoCoverByDefault(store, enabled);
     setStore(next);
     setStatusMsg(enabled
-      ? '已开启默认自动合成封面：只要填写时间点或上传截图且未手动设海报，提交后自动按默认预设合成封面。'
+      ? '已开启后台自动合成，提交时默认由憋佬仔生成斜切封面。'
       : '已关闭默认自动合成封面：新建编辑台默认使用单图封面，也可随时点击「自动合成封面」。');
   }
 
@@ -396,7 +396,7 @@ export function CoverPresetStudio(props: {
             <Sparkles size={15}/>
             <div>
               <h3>提交时默认后台自动合成封面</h3>
-              <small>编辑台不再需要每次手动勾选：有时间点自动截帧并合成，只传截图则不走服务器截帧，都没填则不合成。</small>
+              <small>默认由憋佬仔按图集顺序取 5～8 张截图，斜切拼接并居中显示作品标题。也可在编辑台另选本地预设。</small>
             </div>
           </div>
           <label className="watermark-check-pill">
@@ -453,7 +453,7 @@ export function CoverPresetStudio(props: {
               <Button type="button" className="small" variant="ghost" onClick={handleUpdateSelectedCustom}>更新当前</Button>
             )}
           </div>
-          <small className="muted">保存后与编辑台「自动合成封面」及「后台截帧自动合成」实时共用；带星标的预设将作为默认模板。</small>
+          <small className="muted">带星标的预设用于本地封面编辑器。后台合成默认用憋佬仔斜切，可在作品中另选预设。</small>
         </section>
 
         <section className="cover-maker-section">
