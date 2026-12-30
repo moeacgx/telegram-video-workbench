@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ from fastapi import HTTPException
 from pydantic import SecretStr
 from telethon import errors
 
+
+_log = logging.getLogger('uvicorn.error')
 
 TWO_FACTOR_SECONDS = 120
 MAX_SCAN_SECONDS = 120
@@ -196,8 +199,9 @@ class QrLogin:
                 record.telegram_id = str(user.id)
                 record.status = 'signed_in'
                 self.on_saved()
-        except (TimeoutError, errors.AuthTokenExpiredError):
+        except (TimeoutError, errors.AuthTokenExpiredError) as exc:
             if record.status == 'starting':
+                _log.warning('Telegram 扫码登录超时 status=%s error=%s', record.status, type(exc).__name__)
                 failure = HTTPException(502, 'Telegram login timed out')
             else:
                 record.status = 'expired'
@@ -208,7 +212,8 @@ class QrLogin:
             failure = rate_limited(exc.seconds)
         except HTTPException as exc:
             failure = HTTPException(exc.status_code, exc.detail, headers=exc.headers)
-        except Exception:
+        except Exception as exc:
+            _log.warning('Telegram 扫码登录失败 status=%s error=%s', record.status, type(exc).__name__)
             failure = HTTPException(502, 'Telegram login or session storage failed')
         finally:
             if failure and record.status in ACTIVE:

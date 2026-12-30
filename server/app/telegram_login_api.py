@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import secrets
 import time
@@ -13,6 +14,9 @@ from .session_crypto import SessionCipher, SessionKeyError
 from .sessions import save_session
 from .telegram_qr_login import QrLogin, operator_fingerprint
 from .telegram.runtime import client, enabled
+
+
+_log = logging.getLogger('uvicorn.error')
 
 
 class LoginInput(BaseModel):
@@ -50,7 +54,12 @@ async def login_input(request: Request) -> LoginInput:
         raise HTTPException(422, 'Invalid login input') from None
 
 
-def login_router(db, factory=client, *, on_saved=lambda: None, authorize_owner=None, owner_valid=None,
+def login_client(session=''):
+    # Telethon 切换到账号所在的 DC 后，需要重试才能完成登录请求。
+    return client(session, request_retries=2)
+
+
+def login_router(db, factory=login_client, *, on_saved=lambda: None, authorize_owner=None, owner_valid=None,
                  sources=lambda: (), latest_application=None):
     def app_fingerprint(application):
         return sha256(f'{application.revision}\0{application.enabled}\0{application.api_id}\0{application.api_hash}'.encode()).hexdigest().encode()
@@ -246,6 +255,7 @@ def login_router(db, factory=client, *, on_saved=lambda: None, authorize_owner=N
                     if step == 'send':
                         next_send = max(next_send, time.monotonic() + seconds)
                     raise HTTPException(429, 'Telegram rate limit', headers={'Retry-After': str(seconds)}) from None
+                _log.warning('Telegram 手机号登录失败 step=%s error=%s', step, name)
                 raise HTTPException(502, 'Telegram login or session storage failed') from None
             finally:
                 await tg.disconnect()

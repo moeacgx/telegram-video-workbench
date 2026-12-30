@@ -57,7 +57,7 @@ async def relay_peer(tg, marked_id):
         return await tg.get_input_entity(marked_id)
 
 
-def client(session='', *, auto_reconnect=True):
+def client(session='', *, auto_reconnect=True, request_retries=0):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
@@ -67,7 +67,7 @@ def client(session='', *, auto_reconnect=True):
     if not enabled() or not api_id.isdecimal() or not int(api_id) or not api_hash:
         raise ValueError('Telegram not configured')
     return TelegramClient(StringSession(session), int(api_id), api_hash, auto_reconnect=auto_reconnect,
-                          flood_sleep_threshold=0, request_retries=0)
+                          flood_sleep_threshold=0, request_retries=request_retries)
 
 
 def lock_session(conn, account):
