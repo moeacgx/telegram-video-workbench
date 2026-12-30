@@ -216,7 +216,7 @@ def _run_transcode_pad(inputs: Sequence[Path], probes: Sequence[VideoProbe], tmp
     width, height, fps = _pick_canvas(probes)
     any_audio = any(p.has_audio for p in probes)
 
-    cmd: list[str] = [ffmpeg, '-nostdin', '-v', 'error']
+    cmd: list[str] = [ffmpeg, '-nostdin', '-v', 'error', '-threads', '2', '-filter_threads', '1']
     for path in inputs:
         cmd.extend(['-i', str(path.absolute())])
 
@@ -254,6 +254,7 @@ def _run_transcode_pad(inputs: Sequence[Path], probes: Sequence[VideoProbe], tmp
         cmd.extend(['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'])
     cmd.extend([
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+        '-threads:v', '2', '-x264-params', 'rc-lookahead=10:ref=1',
         '-movflags', '+faststart', '-y', str(tmp_out),
     ])
 
