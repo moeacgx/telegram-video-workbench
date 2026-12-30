@@ -2,12 +2,14 @@
 import asyncio
 import logging
 import subprocess
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
 from . import store, telegram_application
+from .assets_api import CacheDirLocator
 from .cover_synth import MAX_COVER_SHOTS, MAX_DIAGONAL_SHOTS, synthesize_cover_webp
 from .drafts import attachment_id
 from .frames import NoFrameError, frame_jpeg
@@ -18,6 +20,7 @@ from .telegram.jobs import PgOriginalJobs
 from .telegram.originals import CacheRejected, ProtectedOriginal, original_target, relay_channel
 from .telegram.photos import PhotoRejected, PhotoUnavailable, fetch_photo_original
 from .telegram.runtime import AccountBusy, SourceDenied
+from .video_merge import VideoMergeError, create_merged_asset
 
 
 class Preparation:
@@ -68,7 +71,7 @@ class Preparation:
                 except Exception as exc:
                     if isinstance(exc, HTTPException):
                         reason = str(exc.detail)
-                    elif isinstance(exc, (CacheRejected, SourceDenied, PreviewFailed, NoFrameError)):
+                    elif isinstance(exc, (VideoMergeError, CacheRejected, SourceDenied, PreviewFailed, NoFrameError)):
                         reason = str(exc)
                     elif isinstance(exc, LookupError):
                         reason = '素材或原片记录不存在，请核对素材库。'
@@ -200,6 +203,80 @@ class Preparation:
                             WHERE id = %s''',
                          (uuid4(), label[:300], att['id'], draft.id))
 
+    def _merge_draft_episodes(self, conn, slot: str, stage) -> None:
+        loaded = store.load_draft(conn, slot)
+        if loaded is None:
+            return
+        _, _, draft = loaded
+        if not draft.mergeEpisodes or len(draft.episodes) < 2:
+            return
+        if not isinstance(self.media, CacheDirLocator):
+            raise HTTPException(503, '原片缓存目录未配置，无法合并分集视频。')
+        jobs = PgOriginalJobs(conn)
+        asset_ids = [UUID(ep.asset) for ep in draft.episodes]
+        unique_ids = sorted(set(asset_ids), key=str)
+        with ExitStack() as leases:
+            verified_paths = {}
+            for aid in unique_ids:
+                leases.enter_context(reader(self.db, aid))
+                job = jobs.get(aid)
+                verified = job['verified'] if job else None
+                original = None
+                if job and job['state'] == 'ready':
+                    try:
+                        original = self.media.verified_content(aid, verified, jobs.frozen_identity(aid))
+                    except (OriginalDamaged, OriginalUnverified):
+                        pass
+                if original is None:
+                    raise HTTPException(409, '合并分集时部分原片缓存不可读，请重试。')
+                verified_paths[aid] = original.path
+            stage(f'正在拼接 {len(draft.episodes)} 个分集为单集视频')
+            created = create_merged_asset(
+                conn,
+                self.media.root,
+                [verified_paths[aid] for aid in asset_ids],
+                title=draft.title,
+                submitted=True,
+            )
+
+        first_ep = draft.episodes[0]
+        merged_id = str(created['asset_id'])
+        with conn.transaction():
+            conn.execute(
+                '''INSERT INTO editor_image_uploads(attachment_id)
+                   SELECT image_attachment_id FROM frames
+                   WHERE draft_id = %s AND source_kind = 'frame' AND image_attachment_id IS NOT NULL
+                   ON CONFLICT DO NOTHING''',
+                (draft.id,),
+            )
+            conn.execute(
+                '''UPDATE frames
+                   SET episode_id = %s,
+                       asset_id = %s,
+                       ms = NULL,
+                       origin_id = NULL,
+                       source_kind = 'upload',
+                       file_name = COALESCE(file_name, '合并截帧-' || (position + 1) || '.jpg')
+                   WHERE draft_id = %s AND source_kind = 'frame' ''',
+                (first_ep.id, merged_id, draft.id),
+            )
+            conn.execute(
+                '''UPDATE frames
+                   SET episode_id = %s, asset_id = %s
+                   WHERE draft_id = %s AND source_kind = 'upload' ''',
+                (first_ep.id, merged_id, draft.id),
+            )
+            conn.execute(
+                '''UPDATE frames
+                   SET episode_id = %s
+                   WHERE draft_id = %s AND source_kind = 'photo' ''',
+                (first_ep.id, draft.id),
+            )
+            conn.execute('DELETE FROM episodes WHERE draft_id = %s AND id <> %s', (draft.id, first_ep.id))
+            conn.execute('UPDATE episodes SET asset_id = %s, title = %s WHERE id = %s',
+                         (merged_id, draft.title, first_ep.id))
+            conn.execute('UPDATE drafts SET merge_episodes = false WHERE id = %s', (draft.id,))
+
     def process(self, conn, row, key):
         if not row.get('storage_plan'):
             raise HTTPException(409,'历史准备任务缺少冻结的存储身份，待核对。')
@@ -233,11 +310,12 @@ class Preparation:
             finally:
                 self.active.current.reset(token)
             return
-        app = telegram_application.load(self.db)
-        if not app.enabled or not app.relay or self.media is None:
-            raise HTTPException(503, '请先启用 Telegram 并配置中转频道和原片缓存。')
-        relay = relay_channel(int(app.relay))
+        if self.media is None:
+            raise HTTPException(503, '请先配置原片缓存目录。')
+        intake = PgIntakeStore(conn)
         self.sources.refresh(self.source_store.all())
+        app = None
+        relay = None
         for number, episode in enumerate(draft.episodes, 1):
             if self.stop.is_set():
                 return
@@ -248,11 +326,13 @@ class Preparation:
                 raise HTTPException(422, '分集未绑定有效的服务端素材。') from None
             if str(asset) != episode.asset:
                 raise HTTPException(422, '请重新选择已登记的素材。')
+            asset_obj = intake.asset(asset)
+            if asset_obj is None or asset_obj.trashed:
+                raise LookupError('素材不存在或已移除。')
             with reader(self.db, asset):
-                with jobs.recovery_request(asset):
+                if asset_obj.origin == 'merged':
                     job = jobs.get(asset)
                     verified = job['verified'] if job else None
-                    original_target(PgIntakeStore(conn), self.sources, relay, asset, verified=verified)
                     original = None
                     if job and job['state'] == 'ready':
                         try:
@@ -260,16 +340,35 @@ class Preparation:
                         except (OriginalDamaged, OriginalUnverified):
                             pass
                     if original is None:
-                        if row['waiting_for'] == asset:
-                            if not job or job['state'] not in ('queued', 'claimed'):
-                                raise HTTPException(409, (job or {}).get('error') or '原片获取失败，核对中转回执后重试。')
-                        else:
-                            jobs.request(asset)
-                        conn.execute("""UPDATE publish_preparations SET waiting_for=%s,
-                                        waiting_since=CASE WHEN waiting_for=%s THEN waiting_since ELSE now() END,
-                                        due=now()+interval '4 seconds' WHERE work_id=%s AND version=%s""",
-                                     (asset, asset, *key))
-                        return
+                        raise HTTPException(409, f'第 {number} 集本地合并视频的原片缓存已丢失，请重新合并。')
+                else:
+                    if app is None:
+                        app = telegram_application.load(self.db)
+                    if not app.enabled or not app.relay:
+                        raise HTTPException(503, '请先启用 Telegram 并配置中转频道和原片缓存。')
+                    if relay is None:
+                        relay = relay_channel(int(app.relay))
+                    with jobs.recovery_request(asset):
+                        job = jobs.get(asset)
+                        verified = job['verified'] if job else None
+                        original_target(intake, self.sources, relay, asset, verified=verified)
+                        original = None
+                        if job and job['state'] == 'ready':
+                            try:
+                                original = self.media.verified_content(asset, verified, jobs.frozen_identity(asset))
+                            except (OriginalDamaged, OriginalUnverified):
+                                pass
+                        if original is None:
+                            if row['waiting_for'] == asset:
+                                if not job or job['state'] not in ('queued', 'claimed'):
+                                    raise HTTPException(409, (job or {}).get('error') or '原片获取失败，核对中转回执后重试。')
+                            else:
+                                jobs.request(asset)
+                            conn.execute("""UPDATE publish_preparations SET waiting_for=%s,
+                                            waiting_since=CASE WHEN waiting_for=%s THEN waiting_since ELSE now() END,
+                                            due=now()+interval '4 seconds' WHERE work_id=%s AND version=%s""",
+                                         (asset, asset, *key))
+                            return
                 checksum = original.verify_checksum(reuse=True)
                 for frame in draft.frames:
                     if frame.episode != episode.id or frame.originId or frame.source in ('upload', 'photo'):
@@ -292,15 +391,26 @@ class Preparation:
                                     WHERE draft_id=%s AND id=%s AND origin_id IS NULL''',
                                  (UUID(origin), attachment_id(url), draft.id, frame.id))
         self._synthesize_auto_cover(conn, row['slot'], stage)
+        self._merge_draft_episodes(conn, row['slot'], stage)
         stage('核对图片去向与发布配置')
-        latest = telegram_application.load(self.db)
-        if not latest.enabled or latest.relay != app.relay:
-            raise HTTPException(409, '中转配置发生变化，请重新核对原片。')
+        _, _, draft = store.load_draft(conn, row['slot'])
+        if app is not None:
+            latest = telegram_application.load(self.db)
+            if not latest.enabled or latest.relay != app.relay:
+                raise HTTPException(409, '中转配置发生变化，请重新核对原片。')
         self.sources.refresh(self.source_store.all())
         for episode in draft.episodes:
             asset = UUID(episode.asset)
+            asset_obj = intake.asset(asset)
+            if asset_obj is not None and asset_obj.origin == 'merged':
+                continue
+            if relay is None:
+                latest_app = telegram_application.load(self.db)
+                if not latest_app.enabled or not latest_app.relay:
+                    raise HTTPException(503, '请先启用 Telegram 并配置中转频道和原片缓存。')
+                relay = relay_channel(int(latest_app.relay))
             job = jobs.get(asset)
-            original_target(PgIntakeStore(conn), self.sources, relay, asset, verified=job['verified'] if job else None)
+            original_target(intake, self.sources, relay, asset, verified=job['verified'] if job else None)
         token = self.active.current.set(self.load_settings())
         try:
             self.finish(row)

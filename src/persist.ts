@@ -219,7 +219,7 @@ export async function loadServerTopics(sourceId:string,refresh=false,signal?:Abo
 /** One asset the server registered from intake. Nothing here is a sample: no bundled clip stands in for it. */
 export type ServerAsset={
   cacheState?:'ready'|'missing'|'queued'|'claimed'|'failed'|'unavailable';
-  id:string;origin:'source'|'bot_dm'|'relay';title:string;
+  id:string;origin:'source'|'bot_dm'|'relay'|'merged';title:string;
   titleSync?:import('./asset-title-state').AssetTitleSync|null;
   sourceId:string|null;sourceName:string|null;sourceKind:'channel'|'group'|null;groupId:string|null;topicId:string|null;
   topicName:string|null;messageId:number|null;

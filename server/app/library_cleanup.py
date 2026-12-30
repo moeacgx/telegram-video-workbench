@@ -102,6 +102,14 @@ def _check_use(conn, asset_id, row, *, removing, drop_drafts=False):
                     "WHERE e.kind='dm' AND e.state='queued' AND r.asset_id=%s LIMIT 1",
                     (asset_id, asset_id, asset_id)).fetchone():
         raise Skip('收片、回执核对或标题同步中')
+    if not removing and row.get('origin') == 'merged':
+        raise Skip('本地合并视频不能只清理原片缓存，如需释放空间请移除素材')
+    if conn.execute(
+        "SELECT 1 FROM video_merge_jobs WHERE state IN ('queued','running') "
+        'AND (waiting_for = %s OR source_asset_ids @> to_jsonb(ARRAY[%s::text])) LIMIT 1',
+        (asset_id, str(asset_id)),
+    ).fetchone():
+        raise Skip('素材正在参与视频合并')
     if conn.execute("SELECT 1 FROM telegram_original_jobs WHERE asset_id=%s AND state IN ('queued','claimed')",
                     (asset_id,)).fetchone():
         raise Skip('原片正在下载或等待下载')
@@ -142,6 +150,14 @@ def _pending_drafts_for(conn, asset_id):
 
 def _lock(conn, asset_id, *, removing, drop_drafts=False):
     # Never compete with a queued worker's nonblocking claim or promotion lock.
+    if not removing and row.get('origin') == 'merged':
+        raise Skip('本地合并视频不能只清理原片缓存，如需释放空间请移除素材')
+    if conn.execute(
+        "SELECT 1 FROM video_merge_jobs WHERE state IN ('queued','running') "
+        'AND (waiting_for = %s OR source_asset_ids @> to_jsonb(ARRAY[%s::text])) LIMIT 1',
+        (asset_id, str(asset_id)),
+    ).fetchone():
+        raise Skip('素材正在参与视频合并')
     if conn.execute("SELECT 1 FROM telegram_original_jobs WHERE asset_id=%s AND state IN ('queued','claimed')",
                     (asset_id,)).fetchone():
         raise Skip('原片正在下载或等待下载')
@@ -150,7 +166,7 @@ def _lock(conn, asset_id, *, removing, drop_drafts=False):
     if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked',
                         (f'wvb-library-reader:{asset_id}',)).fetchone()['locked']:
         raise Skip('素材正在读取')
-    row = conn.execute('SELECT trashed_at, cleanup_revision, source_chat_id, source_message_id, source_account, media_kind '
+    row = conn.execute('SELECT origin, trashed_at, cleanup_revision, source_chat_id, source_message_id, source_account, media_kind '
                        'FROM intake_assets WHERE id=%s FOR UPDATE NOWAIT', (asset_id,)).fetchone()
     if not row:
         raise Skip('素材不存在')

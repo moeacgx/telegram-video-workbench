@@ -113,7 +113,7 @@ export type AutoCoverPlan={layout:'split'}|{
   underHeroWatermarkUrl?:string;
   presetName?:string;
 };
-export type Draft={id:string,mode?:'single'|'collection'|'album',revision?:string,routes?:import('./routes').Overrides,metadata?:import('./push').SiteIds,bunnyPersonId?:string,title:string,note:string,date:string,permission:string,episodes:Episode[],frames:Frame[],photos?:DraftPhoto[],coverIndex?:number,publishedAt?:string,forceNoindex?:boolean,skipWatermark?:boolean,fixedGalleryOrder?:boolean,cover:{name:string,image:string,id?:string,frameId?:string,photoId?:string,synthesized?:boolean}|null,autoCover?:AutoCoverPlan|null};
+export type Draft={id:string,mode?:'single'|'collection'|'album',revision?:string,routes?:import('./routes').Overrides,metadata?:import('./push').SiteIds,bunnyPersonId?:string,title:string,note:string,date:string,permission:string,episodes:Episode[],frames:Frame[],photos?:DraftPhoto[],coverIndex?:number,publishedAt?:string,forceNoindex?:boolean,skipWatermark?:boolean,mergeEpisodes?:boolean,fixedGalleryOrder?:boolean,cover:{name:string,image:string,id?:string,frameId?:string,photoId?:string,synthesized?:boolean}|null,autoCover?:AutoCoverPlan|null};
 export const storageKey='winter-workbench-v1';
 export const draftKey=(id:string|null)=>id?`${storageKey}:single:${id}`:storageKey;
 export function restore(id:string|null=null):Draft|null {try{return JSON.parse(localStorage.getItem(draftKey(id)) || 'null')}catch{return null}}

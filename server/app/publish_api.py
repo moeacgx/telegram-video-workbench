@@ -622,7 +622,7 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                     if problem := draft.compose_cover_problem():
                         raise HTTPException(422, problem)
                     has_cover_or_auto = bool(draft.cover) or bool(draft.autoCover and draft.frames)
-                    if not has_cover_or_auto or (draft.mode != 'single' and any(not ep.title.strip() for ep in draft.episodes)):
+                    if not has_cover_or_auto or (draft.mode != 'single' and not draft.mergeEpisodes and any(not ep.title.strip() for ep in draft.episodes)):
                         raise HTTPException(422, '请填写合集分集标题并选择封面（或开启后台自动合成封面）。')
                     if not draft.bunny_route and not draft.bunnyPersonId:
                         raise HTTPException(422, '请在「发布选项」选择 Bunny 合集。')
@@ -690,6 +690,8 @@ def publish_router(settings, db, authorize, *, repository=PostgresPublishStore, 
                             raise HTTPException(409, '请重新预检共享图片默认值，核对图片去向后再确认。')
                         config = r2_resolver.resolve(conn,settings,key,draft,defaults,revision,intent)
                         r2_resolver.require_delivery_mode(config, make_public)
+                        if not album and draft.mergeEpisodes and len(draft.episodes) >= 2:
+                            raise ValueError('勾选「合并为单集发布」的作品需通过后台处理完成视频拼接。')
                         if not album and any(not frame.image or (prepared is not None and frame.source not in ('upload', 'photo') and not frame.originId) for frame in draft.frames):
                             raise ValueError('仍有待截帧时间点，请提交后台处理。')
                         originals, _, blockers, reasons, pending = plan(repo, conn, draft, config, current)

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 # 素材最早由哪个入口登记。它是「谁先看见」，不是素材身份。
-Origin = Literal['source', 'bot_dm', 'relay']
+Origin = Literal['source', 'bot_dm', 'relay', 'merged']
 # 一条回执属于哪一次投递尝试。
 Lane = Literal['forward', 'resend', 'dm', 'relay', 'titlecopy']
 MediaKind = Literal['video', 'photo', 'document']
@@ -21,7 +21,7 @@ Status = Literal[
 Decision = Literal['done', 'resend', 'stop_permission', 'stop_protected', 'stop_unsupported', 'reconcile']
 SourceKind = Literal['channel', 'group']
 
-ORIGINS: tuple[str, ...] = ('source', 'bot_dm', 'relay')
+ORIGINS: tuple[str, ...] = ('source', 'bot_dm', 'relay', 'merged')
 LANES: tuple[str, ...] = ('forward', 'resend', 'dm', 'relay', 'titlecopy')
 OUTCOMES: tuple[str, ...] = ('sent', 'unsupported_form', 'permission_denied', 'content_protected', 'unknown')
 STATUSES: tuple[str, ...] = ('pending',) + OUTCOMES + ('absent',)

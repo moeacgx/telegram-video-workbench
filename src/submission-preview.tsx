@@ -203,6 +203,7 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,auto
           <p className="review-note">{draft.note||'未填写简介'}</p>
           <dl>
             {makePublic!==undefined&&<><dt>发布方式</dt><dd>{makePublic?'公开发布':'保存为站点草稿'}</dd></>}
+            {draft.mergeEpisodes&&draft.episodes.length>=2&&<><dt>视频合成</dt><dd>合并为单集发布（{draft.episodes.length} 段按序拼接，画幅不一致自动补黑边）</dd></>}
             <dt>观看权限</dt><dd>{draft.permission}{draft.permission==='付费'&&` · ${draft.metadata?.price||'未填价格'}`}</dd>
             {draft.date&&<><dt>源更新日</dt><dd>{draft.date}</dd></>}
             <dt>Bunny 合集</dt><dd>{bunnyName||'未选择'}</dd>
@@ -216,7 +217,7 @@ export function SubmissionPreview({draft,bunnyName,bunnyIssue,images,fields,auto
         <img src={expanded} alt="大图预览"/><span>点击收起</span>
       </button>}
       <section>
-        <div className="review-heading"><h3>视频 · {draft.episodes.length} 集</h3>
+        <div className="review-heading"><h3>{draft.mergeEpisodes&&draft.episodes.length>=2?`视频 · ${draft.episodes.length} 段将合并为 1 集`:`视频 · ${draft.episodes.length} 集`}</h3>
           <Button className="small" disabled={checking||!!retrieving} onClick={refresh}>重新检查原片</Button>
         </div>
         <ol className="review-episodes">{draft.episodes.map((episode,index)=>{

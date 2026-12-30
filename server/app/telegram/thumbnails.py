@@ -221,9 +221,10 @@ def _get(cache, key):
 
 
 class Thumbnails:
-    def __init__(self, db, registry, auth, *, open_user=authorized_user):
+    def __init__(self, db, registry, auth, *, open_user=authorized_user, media=None):
         self.db, self.registry, self.auth = db, registry, auth
         self.open_user = open_user
+        self.media = media
         self.refresh_sources = None
         self.tickets, self.cache, self.cooldowns = OrderedDict(), OrderedDict(), OrderedDict()
         self.previews = OrderedDict()
@@ -302,6 +303,13 @@ class Thumbnails:
         owner = self.auth.session_owner(request)
         full = variant == 'full'
 
+        # 本地合并生成的视频直接从本地原片缓存截帧生成缩略图，不依赖 Telegram。
+        local_merged = await asyncio.to_thread(self._merged_thumbnail, asset_id, full)
+        if local_merged is not None:
+            if local_merged == b'':
+                return Response(status_code=204, headers=HEADERS)
+            return Response(local_merged, media_type='image/jpeg', headers=HEADERS)
+
         def resolve(conn):
             app = telegram_application.get()
             relay = relay_channel(int(app.relay))
@@ -327,6 +335,40 @@ class Thumbnails:
             return identity, sessions, document
 
         return await self._serve(request, owner, resolve, asset_id, full=full)
+
+    def _merged_thumbnail(self, asset_id: UUID, full: bool) -> bytes | None:
+        from ..assets_api import CacheDirLocator
+        from ..frames import NoFrameError, frame_jpeg
+        with self.db() as conn:
+            row = conn.execute(
+                'SELECT origin, duration_ms, trashed_at, retired FROM intake_assets WHERE id=%s',
+                (asset_id,),
+            ).fetchone()
+            if not row or row['origin'] != 'merged':
+                return None
+            if row['trashed_at'] is not None or row['retired'] or full:
+                return b''
+            cache_key = ('merged-thumb', str(asset_id))
+            try:
+                return _get(self.cache, cache_key)
+            except KeyError:
+                pass
+            if not isinstance(self.media, CacheDirLocator):
+                return b''
+            path = self.media.path(asset_id)
+            if path is None:
+                return b''
+            duration_ms = int(row['duration_ms'] or 0)
+            target_ms = min(1000, duration_ms // 4) if duration_ms > 0 else 0
+            try:
+                data = frame_jpeg(path, target_ms)
+            except (NoFrameError, ValueError, subprocess.SubprocessError, OSError):
+                try:
+                    data = frame_jpeg(path, 0)
+                except (NoFrameError, ValueError, subprocess.SubprocessError, OSError):
+                    return b''
+            _put(self.cache, cache_key, data, 600, 256)
+            return data
 
     @staticmethod
     def _cached(conn, asset_id, identity, sessions, *, full=False):
